@@ -1,0 +1,144 @@
+-- One step of each scan of the twin (//rfc9112 specs/Bytes.antt), at a count of the form b − i
+-- that a loop keeps: the facts that the loop answers of Lib.antt cite. They cite no goal.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use get_or, get_elem?, drop_of_length-le, take-nil
+from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_next
+from std.Path use ap, subst, sym, ◌∙◌
+from std.Bool use and-false
+from Rattle.rfc9112.specs.Bytes use
+    Class, all_in_n, byte_at, crlf_at, ends_head, find_n, find_crlf_n, in_class, rskip_n, search_n, skip_n, uri_n,
+    is_hex, same, Element, ListInfo, add_element, list_n, skip, rskip, find, Ows, list_info
+
+pub all_in-step : (k : Class) (buf : List ℕ) (i b : ℕ) → i < b →
+    all_in_n k buf i (b - i) ≡ (in_class k (byte_at buf i) && all_in_n k buf (i + 1) (b - (i + 1)))
+all_in-step k buf i b lt =
+    let e : b - i ≡ suc (b - (i + 1)) = omega in
+    let f : suc i ≡ i + 1 = omega in
+    ap (λ n. all_in_n k buf i n) e ∙ ap (λ j. in_class k (byte_at buf i) && all_in_n k buf j (b - (i + 1))) f
+
+pub all_in-done : (k : Class) (buf : List ℕ) (i b : ℕ) → b ≤ i → all_in_n k buf i (b - i) ≡ true
+all_in-done k buf i b le =
+    let e : b - i ≡ zero = omega in
+    ap (λ n. all_in_n k buf i n) e
+
+pub find-step : (x : ℕ) (buf : List ℕ) (i b : ℕ) → i < b →
+    find_n x buf i (b - i) ≡ cond (eqb (byte_at buf i) x) i (find_n x buf (i + 1) (b - (i + 1)))
+find-step x buf i b lt =
+    let e : b - i ≡ suc (b - (i + 1)) = omega in
+    let f : suc i ≡ i + 1 = omega in
+    ap (λ n. find_n x buf i n) e ∙ ap (λ j. cond (eqb (byte_at buf i) x) i (find_n x buf j (b - (i + 1)))) f
+
+pub find-done : (x : ℕ) (buf : List ℕ) (i b : ℕ) → b ≤ i → find_n x buf i (b - i) ≡ i
+find-done x buf i b le =
+    let e : b - i ≡ zero = omega in
+    ap (λ n. find_n x buf i n) e
+
+pub find_crlf-step : (buf : List ℕ) (i b : ℕ) → i < b →
+    find_crlf_n buf i (b - i) ≡ cond (crlf_at buf i) i (find_crlf_n buf (i + 1) (b - (i + 1)))
+find_crlf-step buf i b lt =
+    let e : b - i ≡ suc (b - (i + 1)) = omega in
+    let f : suc i ≡ i + 1 = omega in
+    ap (λ n. find_crlf_n buf i n) e ∙ ap (λ j. cond (crlf_at buf i) i (find_crlf_n buf j (b - (i + 1)))) f
+
+pub find_crlf-done : (buf : List ℕ) (i b : ℕ) → b ≤ i → find_crlf_n buf i (b - i) ≡ i
+find_crlf-done buf i b le =
+    let e : b - i ≡ zero = omega in
+    ap (λ n. find_crlf_n buf i n) e
+
+pub skip-step : (k : Class) (buf : List ℕ) (i b : ℕ) → i < b →
+    skip_n k buf i (b - i) ≡ cond (in_class k (byte_at buf i)) (skip_n k buf (i + 1) (b - (i + 1))) i
+skip-step k buf i b lt =
+    let e : b - i ≡ suc (b - (i + 1)) = omega in
+    let f : suc i ≡ i + 1 = omega in
+    ap (λ n. skip_n k buf i n) e ∙ ap (λ j. cond (in_class k (byte_at buf i)) (skip_n k buf j (b - (i + 1))) i) f
+
+pub skip-done : (k : Class) (buf : List ℕ) (i b : ℕ) → b ≤ i → skip_n k buf i (b - i) ≡ i
+skip-done k buf i b le =
+    let e : b - i ≡ zero = omega in
+    ap (λ n. skip_n k buf i n) e
+
+pub rskip-step : (k : Class) (buf : List ℕ) (a j : ℕ) → a < j →
+    rskip_n k buf j (j - a) ≡ cond (in_class k (byte_at buf (j - 1))) (rskip_n k buf (j - 1) ((j - 1) - a)) j
+rskip-step k buf a j lt =
+    let e : j - a ≡ suc ((j - 1) - a) = omega in
+    ap (λ n. rskip_n k buf j n) e
+
+pub rskip-done : (k : Class) (buf : List ℕ) (a j : ℕ) → j ≤ a → rskip_n k buf j (j - a) ≡ j
+rskip-done k buf a j le =
+    let e : j - a ≡ zero = omega in
+    ap (λ n. rskip_n k buf j n) e
+
+pub search-step : (buf : List ℕ) (e m : ℕ) → e ≤ m →
+    search_n buf e (suc m - e) ≡ cond (ends_head buf e) (Some e) (search_n buf (e + 1) (suc m - (e + 1)))
+search-step buf e m le =
+    let d : suc m - e ≡ suc (suc m - (e + 1)) = omega in
+    let f : suc e ≡ e + 1 = omega in
+    ap (λ n. search_n buf e n) d ∙ ap (λ j. cond (ends_head buf e) (Some e) (search_n buf j (suc m - (e + 1)))) f
+
+pub search-done : (buf : List ℕ) (e m : ℕ) → m < e → search_n buf e (suc m - e) ≡ None
+search-done buf e m lt =
+    let d : suc m - e ≡ zero = omega in
+    ap (λ n. search_n buf e n) d
+
+pub uri-step : (k : Class) (buf : List ℕ) (i b fuel : ℕ) → 0 < fuel →
+    uri_n k buf i b fuel ≡
+      cond (leb b i) true
+        (cond (eqb (byte_at buf i) 37)
+          (ltb (i + 2) b && is_hex (byte_at buf (i + 1)) && is_hex (byte_at buf (i + 2)) && uri_n k buf (i + 3) b (fuel - 1))
+          (in_class k (byte_at buf i) && uri_n k buf (i + 1) b (fuel - 1)))
+uri-step k buf i b fuel nz =
+    let d : fuel ≡ suc (fuel - 1) = omega in
+    let f : suc i ≡ i + 1 = omega in
+    ap (λ n. uri_n k buf i b n) d
+      ∙ ap (λ j. cond (leb b i) true
+          (cond (eqb (byte_at buf i) 37)
+            (ltb (i + 2) b && is_hex (byte_at buf (i + 1)) && is_hex (byte_at buf (i + 2)) && uri_n k buf (i + 3) b (fuel - 1))
+            (in_class k (byte_at buf i) && uri_n k buf j b (fuel - 1)))) f
+
+pub slice-step : (buf : List ℕ) (i b x : ℕ) → i < b → get_elem? buf i ≡ Some x →
+    take (b - i) (drop i buf) ≡ x ∷ take (b - (i + 1)) (drop (i + 1) buf)
+slice-step buf i b x lt found =
+    let d : b - i ≡ suc (b - (i + 1)) = omega in
+    ap (λ n. take n (drop i buf)) d ∙ ap (λ l. take (suc (b - (i + 1))) l) (drop_next buf i found)
+
+pub slice-done-b : (buf : List ℕ) (i b : ℕ) → b ≤ i → take (b - i) (drop i buf) ≡ []
+slice-done-b buf i b le =
+    let d : b - i ≡ zero = omega in
+    ap (λ n. take n (drop i buf)) d
+
+pub slice-done-len : (buf : List ℕ) (i b : ℕ) → length buf ≤ i → take (b - i) (drop i buf) ≡ []
+slice-done-len buf i b le = ap (λ l. take (b - i) l) (drop_of_length-le buf le) ∙ take-nil (b - i)
+
+pub same-lengths : (x y : List ℕ) → length x ≢ length y → same x y ≡ false
+same-lengths [] [] ne = absurd (ne refl)
+same-lengths [] (_ ∷ _) ne = refl
+same-lengths (_ ∷ _) [] ne = refl
+same-lengths (a ∷ xs) (b ∷ ys) ne =
+    let r : same xs ys ≡ false = same-lengths xs ys (λ e. ne (ap suc e)) in
+    ap (λ t. eqb a b && t) r ∙ and-false (eqb a b)
+
+pub list-continue : (k : Element) (i : ListInfo) (v : List ℕ) (a fuel : ℕ) →
+    find 44 v a (length v) < length v → 0 < fuel →
+    list_n k i v a (suc fuel)
+      ≡ list_n k (add_element k i v (skip Ows v a (find 44 v a (length v)))
+                    (rskip Ows v (skip Ows v a (find 44 v a (length v))) (find 44 v a (length v))))
+          v (find 44 v a (length v) + 1) (suc (fuel - 1))
+list-continue k i v a fuel lt nz =
+    let F : ℕ = find 44 v a (length v) in
+    let A : ListInfo = add_element k i v (skip Ows v a F) (rskip Ows v (skip Ows v a F) F) in
+    let E : ListInfo = add_element k i v (skip Ows v a (length v)) (rskip Ows v (skip Ows v a (length v)) (length v)) in
+    let tb : ltb F (length v) ≡ true = grind in
+    let s : suc F ≡ F + 1 = omega in
+    let f : fuel ≡ suc (fuel - 1) = omega in
+    ap (λ t. cond t (list_n k A v (suc F) fuel) E) tb
+      ∙ ap (λ j. list_n k A v j fuel) s
+      ∙ ap (λ m. list_n k A v (F + 1) m) f
+
+pub add_element-count : (k : Element) (i : ListInfo) (v : List ℕ) (a b : ℕ) →
+    ((add_element k i v a b).count ≤ i.count + 1) × ((add_element k i v a b).chunked ≤ i.chunked + 1)
+add_element-count k i v a b = grind_qf

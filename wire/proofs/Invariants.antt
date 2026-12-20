@@ -1,0 +1,98 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], cond, drop, eqb, false, leb, length, ltb, min, not,
+    take, true, ℕ, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from Rattle.http1_wire.crate.given use
+    all_in-given, all_digits-given, decimal-given, find-given, find_crlf-given, head_end-given, lower_at-given,
+    rskip-given, same-given, same_at-given, scan_list-given, skip-given, slice-given, uri_ok-given
+use Rattle.rfc9112.specs.Bytes as bytes
+from Rattle.rfc9112.specs.Bytes use
+    all_in_n, decimal_from, find_n, find_crlf_n, lower_at as lower_at_spec, rskip_n, same as same_spec,
+    same_at as same_at_spec, search_n, skip_n, uri_n, list_n
+
+abbrev pub all_in {𝓁} : all_in-given {𝓁, _}
+all_in = record {
+  scan = λ now. bytes.all_in now.k now.buf.now now.args.a now.b ≡ all_in_n now.k now.buf.now now.i (now.b - now.i);
+  scan-measure = λ now. now.b - now.i;
+}
+
+abbrev pub find {𝓁} : find-given {𝓁, _}
+find = record {
+  scan = λ now. bytes.find now.x now.buf.now now.args.a now.b ≡ find_n now.x now.buf.now now.i (now.b - now.i);
+  scan-measure = λ now. now.b - now.i;
+}
+
+abbrev pub find_crlf {𝓁} : find_crlf-given {𝓁, _}
+find_crlf = record {
+  scan = λ now. bytes.find_crlf now.buf.now now.args.a now.b ≡ find_crlf_n now.buf.now now.i (now.b - now.i);
+  scan-measure = λ now. now.b - now.i;
+}
+
+abbrev pub skip {𝓁} : skip-given {𝓁, _}
+skip = record {
+  scan = λ now. bytes.skip now.k now.buf.now now.args.a now.b ≡ skip_n now.k now.buf.now now.i (now.b - now.i);
+  scan-measure = λ now. now.b - now.i;
+}
+
+abbrev pub rskip {𝓁} : rskip-given {𝓁, _}
+rskip = record {
+  scan = λ now. bytes.rskip now.k now.buf.now now.a now.args.b ≡ rskip_n now.k now.buf.now now.j (now.j - now.a);
+  scan-measure = λ now. now.j;
+}
+
+abbrev pub head_end {𝓁} : head_end-given {𝓁, _}
+head_end = record {
+  search = λ now. (bytes.head_end now.buf.now ≡ search_n now.buf.now now.e (suc now.m - now.e)) × (now.m ≤ 8192);
+  search-measure = λ now. suc now.m - now.e;
+}
+
+abbrev pub uri_ok {𝓁} : uri_ok-given {𝓁, _}
+uri_ok = record {
+  scan = λ now. bytes.uri_ok now.k now.buf.now now.args.a now.b ≡ uri_n now.k now.buf.now now.i now.b now.fuel;
+  scan-measure = λ now. now.fuel;
+}
+
+abbrev pub slice {𝓁} : slice-given {𝓁, _}
+slice = record {
+  copy = λ now. now.out ++ take (now.b - now.i) (drop now.i now.buf.now) ≡ bytes.slice now.buf.now now.args.a now.b;
+  copy-measure = λ now. now.b - now.i;
+}
+
+abbrev pub lower_at {𝓁} : lower_at-given {𝓁, _}
+lower_at = record {
+  scan = λ now. (lower_at_spec now.buf.now now.args.a now.args.lit.now ≡ lower_at_spec now.buf.now (now.a + now.j) now.scan-iterator)
+    × (now.j + length now.scan-iterator ≡ length now.lit.now);
+}
+
+abbrev pub same_at {𝓁} : same_at-given {𝓁, _}
+same_at = record {
+  scan = λ now. (same_at_spec now.buf.now now.args.a now.args.lit.now ≡ same_at_spec now.buf.now (now.a + now.j) now.scan-iterator)
+    × (now.j + length now.scan-iterator ≡ length now.lit.now);
+}
+
+abbrev pub same {𝓁} : same-given {𝓁, _}
+same = record {
+  scan = λ now. (same_spec now.args.x.now now.args.y.now ≡ same_spec now.scan-iterator (drop now.j now.y.now))
+    × (now.j + length now.scan-iterator ≡ length now.y.now);
+}
+
+abbrev pub all_digits {𝓁} : all_digits-given {𝓁, _}
+all_digits = record {
+  scan = λ now. bytes.all_digits now.args.v.now ≡ bytes.all_digits now.scan-iterator;
+}
+
+abbrev pub decimal {𝓁} : decimal-given {𝓁, _}
+decimal = record {
+  scan = λ now. (bytes.decimal now.args.v.now ≡ decimal_from now.acc now.scan-iterator) × (now.acc ≤ 65537);
+}
+
+abbrev pub scan_list {𝓁} : scan_list-given {𝓁, _}
+scan_list = record {
+  scan = λ now. (bytes.scan_list now.k now.args.info now.v.now ≡ list_n now.k now.acc now.v.now now.a (suc now.fuel))
+    × (now.acc.count + now.fuel ≤ now.args.info.count + now.n) × (now.acc.chunked + now.fuel ≤ now.args.info.chunked + now.n)
+    × (now.fuel ≤ now.n) × (now.n ≡ length now.v.now);
+  scan-measure = λ now. now.fuel;
+}

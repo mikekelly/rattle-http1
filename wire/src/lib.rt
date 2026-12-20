@@ -1,0 +1,495 @@
+//! The byte-level parsers of HTTP/1.1 (RFC 9112): byte classes and scans, field lines, the
+//! request and response heads, and the whole parse of a request or a response from the bytes
+//! received so far.
+//!
+//! Every public function is proved equal to its twin in `//rfc9112` (`specs/Bytes.antt`, `bytes`,
+//! and `specs/Message.antt`, `msg`): each contract is an exact equation. Bytes are read only
+//! through `byte_at`, which gives 0 past the end as the twin's `get_or` does, so every scan is
+//! the twin's recursion turned into a loop.
+
+#![targets("x86_64-linux")]
+#![total]
+
+use core::marker::Model;
+use http1_types::Class;
+
+ghost { use Rattle.rfc9112.specs.Bytes as bytes };
+ghost { use Rattle.rfc9112.specs.Message as msg };
+
+/// The byte at position `i`, 0 past the end.
+pub fn byte_at(buf: &[u8], i: usize) -> u8
+    ensures { result ≡ bytes.byte_at buf.now i }
+{
+    if i < buf.len() { buf[i] } else { 0 }
+}
+
+/// The byte at position `a + j`, 0 past the end (no sum is formed that could overflow).
+fn byte_off(buf: &[u8], a: usize, j: usize) -> u8
+    ensures { result ≡ bytes.byte_at buf.now (a + j) }
+{
+    if a < buf.len() && j < buf.len() - a { buf[a + j] } else { 0 }
+}
+
+fn between(lo: u8, hi: u8, c: u8) -> bool
+    ensures { result ≡ bytes.between lo hi c }
+{
+    lo <= c && c <= hi
+}
+
+fn is_digit(c: u8) -> bool
+    ensures { result ≡ bytes.is_digit c }
+{
+    between(48, 57, c)
+}
+
+fn is_alpha(c: u8) -> bool
+    ensures { result ≡ bytes.is_alpha c }
+{
+    between(65, 90, c) || between(97, 122, c)
+}
+
+fn is_ows(c: u8) -> bool
+    ensures { result ≡ bytes.is_ows c }
+{
+    c == 32 || c == 9
+}
+
+fn is_tchar(c: u8) -> bool
+    ensures { result ≡ bytes.is_tchar c }
+{
+    is_alpha(c) || is_digit(c) || c == 33 || between(35, 39, c) || c == 42 || c == 43
+        || c == 45 || c == 46 || between(94, 96, c) || c == 124 || c == 126
+}
+
+fn is_field_char(c: u8) -> bool
+    ensures { result ≡ bytes.is_field_char c }
+{
+    c == 9 || between(32, 126, c) || between(128, 255, c)
+}
+
+fn is_path_char(c: u8) -> bool
+    ensures { result ≡ bytes.is_path_char c }
+{
+    is_alpha(c) || is_digit(c) || c == 33 || c == 36 || between(38, 47, c) || c == 58 || c == 59
+        || c == 61 || c == 63 || c == 64 || c == 95 || c == 126
+}
+
+fn is_abs_char(c: u8) -> bool
+    ensures { result ≡ bytes.is_abs_char c }
+{
+    is_path_char(c) || c == 91 || c == 93
+}
+
+fn is_auth_char(c: u8) -> bool
+    ensures { result ≡ bytes.is_auth_char c }
+{
+    is_alpha(c) || is_digit(c) || c == 33 || c == 36 || between(38, 46, c) || c == 58 || c == 59
+        || c == 61 || c == 91 || c == 93 || c == 95 || c == 126
+}
+
+fn is_scheme_char(c: u8) -> bool
+    ensures { result ≡ bytes.is_scheme_char c }
+{
+    is_alpha(c) || is_digit(c) || c == 43 || c == 45 || c == 46
+}
+
+fn is_hex(c: u8) -> bool
+    ensures { result ≡ bytes.is_hex c }
+{
+    is_digit(c) || between(65, 70, c) || between(97, 102, c)
+}
+
+fn is_host_char(c: u8) -> bool
+    ensures { result ≡ bytes.in_class bytes.HostChar c }
+{
+    between(97, 122, c) || is_digit(c) || c == 45 || c == 46
+}
+
+/// Whether byte `c` is in class `k`.
+pub fn in_class(k: Class, c: u8) -> bool
+    ensures { result ≡ bytes.in_class k c }
+{
+    match k {
+        Class::Tchar => is_tchar(c),
+        Class::FieldChar => is_field_char(c),
+        Class::PathChar => is_path_char(c),
+        Class::AbsChar => is_abs_char(c),
+        Class::AuthChar => is_auth_char(c),
+        Class::SchemeChar => is_scheme_char(c),
+        Class::Ows => is_ows(c),
+        Class::Digit => is_digit(c),
+        Class::HostChar => is_host_char(c),
+    }
+}
+
+/// Every byte of `[a, b)` is in class `k`.
+pub fn all_in(k: Class, buf: &[u8], a: usize, b: usize) -> bool
+    ensures { result ≡ bytes.all_in k buf.now a b }
+{
+    let mut i = a;
+    'scan: while i < b {
+        if !in_class(k, byte_at(buf, i)) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// The first position of `[a, b)` that holds `x`, else `b` (or `a` if `b < a`).
+pub fn find(x: u8, buf: &[u8], a: usize, b: usize) -> usize
+    ensures { result ≡ bytes.find x buf.now a b }
+{
+    let mut i = a;
+    'scan: while i < b {
+        if byte_at(buf, i) == x {
+            return i;
+        }
+        i += 1;
+    }
+    i
+}
+
+/// A CRLF begins at `i`.
+fn crlf_at(buf: &[u8], i: usize) -> bool
+    ensures { result ≡ bytes.crlf_at buf.now i }
+{
+    byte_at(buf, i) == 13 && byte_off(buf, i, 1) == 10
+}
+
+/// The first position of `[a, b)` at which a CRLF begins, else `b` (or `a` if `b < a`).
+pub fn find_crlf(buf: &[u8], a: usize, b: usize) -> usize
+    ensures { result ≡ bytes.find_crlf buf.now a b }
+{
+    let mut i = a;
+    'scan: while i < b {
+        if crlf_at(buf, i) {
+            return i;
+        }
+        i += 1;
+    }
+    i
+}
+
+/// The four bytes before `e` are CR LF CR LF.
+pub fn ends_head(buf: &[u8], e: usize) -> bool
+    ensures { result ≡ bytes.ends_head buf.now e }
+{
+    if e < 4 {
+        return false;
+    }
+    byte_at(buf, e - 4) == 13 && byte_at(buf, e - 3) == 10 && byte_at(buf, e - 2) == 13
+        && byte_at(buf, e - 1) == 10
+}
+
+/// The end of the head: the least `e` with `4 ≤ e ≤ min(|buf|, HEAD_MAX)` that ends a head.
+pub fn head_end(buf: &[u8]) -> Option<usize>
+    ensures { result ≡ bytes.head_end buf.now }
+{
+    let m: usize = if buf.len() < 8192 { buf.len() } else { 8192 };
+    let mut e: usize = 4;
+    'search: while e <= m {
+        if ends_head(buf, e) {
+            return Some(e);
+        }
+        e += 1;
+    }
+    None
+}
+
+/// The first position of `[a, b)` whose byte is not in class `k`, else `b` (or `a`).
+pub fn skip(k: Class, buf: &[u8], a: usize, b: usize) -> usize
+    ensures { result ≡ bytes.skip k buf.now a b }
+{
+    let mut i = a;
+    'scan: while i < b {
+        if !in_class(k, byte_at(buf, i)) {
+            return i;
+        }
+        i += 1;
+    }
+    i
+}
+
+/// The end of `[a, b)` once its trailing bytes of class `k` are dropped.
+pub fn rskip(k: Class, buf: &[u8], a: usize, b: usize) -> usize
+    ensures { result ≡ bytes.rskip k buf.now a b }
+{
+    let mut j = b;
+    'scan: while a < j {
+        if !in_class(k, byte_at(buf, j - 1)) {
+            return j;
+        }
+        j -= 1;
+    }
+    j
+}
+
+/// `[a, b)` is in class `k`, each "%" followed by two hex digits.
+pub fn uri_ok(k: Class, buf: &[u8], a: usize, b: usize) -> bool
+    ensures { result ≡ bytes.uri_ok k buf.now a b }
+{
+    let mut i = a;
+    let mut fuel: usize = if a < b { b - a } else { 0 };
+    'scan: while 0 < fuel {
+        if b <= i {
+            return true;
+        }
+        if byte_at(buf, i) == 37 {
+            if !(2 < b - i && is_hex(byte_off(buf, i, 1)) && is_hex(byte_off(buf, i, 2))) {
+                return false;
+            }
+            i += 3;
+        } else {
+            if !in_class(k, byte_at(buf, i)) {
+                return false;
+            }
+            i += 1;
+        }
+        fuel -= 1;
+    }
+    true
+}
+
+/// ASCII lower case of one byte.
+fn lower(c: u8) -> u8
+    ensures { result ≡ bytes.lower c }
+{
+    if 65 <= c && c <= 90 { c + 32 } else { c }
+}
+
+/// The bytes from `a` on equal the lower-case literal `lit`, ignoring ASCII case.
+fn lower_at(buf: &[u8], a: usize, lit: &[u8]) -> bool
+    ensures { result ≡ bytes.lower_at buf.now a lit.now }
+{
+    let mut j: usize = 0;
+    'scan: for &c in lit {
+        if lower(byte_off(buf, a, j)) != c {
+            return false;
+        }
+        j += 1;
+    }
+    true
+}
+
+/// `[a, b)` equals the lower-case literal `lit`, ignoring ASCII case.
+pub fn lower_is(buf: &[u8], a: usize, b: usize, lit: &[u8]) -> bool
+    ensures { result ≡ bytes.lower_is buf.now a b lit.now }
+{
+    let n: usize = if a < b { b - a } else { 0 };
+    n == lit.len() && lower_at(buf, a, lit)
+}
+
+/// A whole name equals the lower-case literal `lit`, ignoring ASCII case.
+pub fn named(name: &[u8], lit: &[u8]) -> bool
+    ensures { result ≡ bytes.named name.now lit.now }
+{
+    lower_is(name, 0, name.len(), lit)
+}
+
+/// The bytes from `a` on equal `lit` exactly.
+pub fn same_at(buf: &[u8], a: usize, lit: &[u8]) -> bool
+    ensures { result ≡ bytes.same_at buf.now a lit.now }
+{
+    let mut j: usize = 0;
+    'scan: for &c in lit {
+        if byte_off(buf, a, j) != c {
+            return false;
+        }
+        j += 1;
+    }
+    true
+}
+
+/// `[a, b)` equals `lit` exactly.
+pub fn is_lit(buf: &[u8], a: usize, b: usize, lit: &[u8]) -> bool
+    ensures { result ≡ bytes.is_lit buf.now a b lit.now }
+{
+    let n: usize = if a < b { b - a } else { 0 };
+    n == lit.len() && same_at(buf, a, lit)
+}
+
+/// The two byte strings are equal.
+pub fn same(x: &[u8], y: &[u8]) -> bool
+    ensures { result ≡ bytes.same x.now y.now }
+{
+    if x.len() != y.len() {
+        return false;
+    }
+    let mut j: usize = 0;
+    'scan: for &c in x {
+        if c != y[j] {
+            return false;
+        }
+        j += 1;
+    }
+    true
+}
+
+fn all_digits(v: &[u8]) -> bool
+    ensures { result ≡ bytes.all_digits v.now }
+{
+    'scan: for &d in v {
+        if !is_digit(d) {
+            return false;
+        }
+    }
+    true
+}
+
+/// RFC 9110 §8.6: Content-Length = 1*DIGIT.
+pub fn length_syntax(v: &[u8]) -> bool
+    ensures { result ≡ bytes.length_syntax v.now }
+{
+    v.len() != 0 && all_digits(v)
+}
+
+/// The decimal value of the digits of `v`, capped at CAP = 65,537.
+pub fn decimal(v: &[u8]) -> usize
+    ensures { result ≡ bytes.decimal v.now }
+{
+    let mut acc: usize = 0;
+    'scan: for &d in v {
+        let dv: usize = if d < 48 { 0 } else { (d - 48) as usize };
+        let next = acc * 10 + dv;
+        acc = if next <= 65537 { next } else { 65537 };
+    }
+    acc
+}
+
+/// The bytes of `[a, b)`.
+pub fn slice(buf: &[u8], a: usize, b: usize) -> Vec<u8>
+    ensures { result ≡ bytes.slice buf.now a b }
+{
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = a;
+    'copy: while i < b && i < buf.len() {
+        out.push(buf[i]);
+        i += 1;
+    }
+    out
+}
+
+/// RFC 9110 §5.6.1: what one scan of the elements of a comma list tells (`bytes.ListInfo`):
+/// whether every element is valid, how many non-empty elements there are, how many of them
+/// are `chunked`, and whether the last one is.
+#[derive(Clone, Copy)]
+pub struct ListInfo {
+    pub ok: bool,
+    pub count: u128,
+    pub chunked: u128,
+    pub last: bool,
+}
+
+impl Model for ListInfo {
+    ghost Value = { bytes.ListInfo };
+    ghost ListInfo = { λ ok count chunked last. bytes.list_info ok count chunked last };
+}
+
+/// The grammar of a list element (`bytes.Element`): a token, or `token ["/" token]`.
+#[derive(Clone, Copy)]
+pub enum Element {
+    Token,
+    Protocol,
+}
+
+impl Model for Element {
+    ghost Value = { bytes.Element };
+    ghost Token = { bytes.Token };
+    ghost Protocol = { bytes.Protocol };
+}
+
+/// The list before any element: valid, no element.
+pub fn empty_list() -> ListInfo
+    ensures { result ≡ bytes.empty_list }
+{
+    ListInfo { ok: true, count: 0, chunked: 0, last: false }
+}
+
+/// `chunked`, lower case.
+const CHUNKED: [u8; 7] = [99, 104, 117, 110, 107, 101, 100];
+
+/// The element `[a, b)` of `v` is valid for grammar `k`.
+fn element_ok(k: Element, v: &[u8], a: usize, b: usize) -> bool
+    ensures { result ≡ bytes.element_ok k v.now a b }
+{
+    match k {
+        Element::Token => all_in(Class::Tchar, v, a, b),
+        Element::Protocol => {
+            let s = find(47, v, a, b);
+            if s == b {
+                all_in(Class::Tchar, v, a, b)
+            } else {
+                a < s && s < b && s + 1 < b && all_in(Class::Tchar, v, a, s) && all_in(Class::Tchar, v, s + 1, b)
+            }
+        }
+    }
+}
+
+/// One more element `[a, b)` (already without its OWS).
+fn add_element(k: Element, i: ListInfo, v: &[u8], a: usize, b: usize) -> ListInfo
+    requires { i.count < 2 ^ 128 - 1 × i.chunked < 2 ^ 128 - 1 }
+    ensures { result ≡ bytes.add_element k i v.now a b }
+{
+    if a == b {
+        return i;
+    }
+    let ch = lower_is(v, a, b, &CHUNKED);
+    let good = i.ok && element_ok(k, v, a, b);
+    let chunked = if ch { i.chunked + 1 } else { i.chunked };
+    ListInfo { ok: good, count: i.count + 1, chunked: chunked, last: ch }
+}
+
+/// The list value `v`, added to `info` (what earlier lines of the same field gave). The counts
+/// of `info` are at most 2^127, so that no count can overflow.
+pub fn scan_list(k: Element, info: ListInfo, v: &[u8]) -> ListInfo
+    requires { info.count ≤ 2 ^ 127 × info.chunked ≤ 2 ^ 127 }
+    ensures { result ≡ bytes.scan_list k info v.now }
+    ensures bound { result.count ≤ info.count + length v.now + 1 × result.chunked ≤ info.chunked + length v.now + 1 }
+{
+    let n = v.len();
+    let mut acc = info;
+    let mut a: usize = 0;
+    let mut fuel: usize = n;
+    'scan: loop {
+        let c = find(44, v, a, n);
+        if c < n {
+            let x = skip(Class::Ows, v, a, c);
+            let y = rskip(Class::Ows, v, x, c);
+            acc = add_element(k, acc, v, x, y);
+            a = c + 1;
+            if fuel == 0 {
+                return acc;
+            }
+            fuel -= 1;
+        } else {
+            let x = skip(Class::Ows, v, a, n);
+            let y = rskip(Class::Ows, v, x, n);
+            return add_element(k, acc, v, x, y);
+        }
+    }
+}
+
+/// RFC 9110 §5.6.7: the shape of an IMF-fixdate, `Sun, 06 Nov 1994 08:49:37 GMT`.
+pub fn imf_shape(d: &[u8]) -> bool
+    ensures { result ≡ bytes.imf_shape d.now }
+{
+    d.len() == 29 && is_alpha(byte_at(d, 0)) && is_alpha(byte_at(d, 1)) && is_alpha(byte_at(d, 2))
+        && byte_at(d, 3) == 44 && byte_at(d, 4) == 32 && is_digit(byte_at(d, 5)) && is_digit(byte_at(d, 6))
+        && byte_at(d, 7) == 32 && is_alpha(byte_at(d, 8)) && is_alpha(byte_at(d, 9)) && is_alpha(byte_at(d, 10))
+        && byte_at(d, 11) == 32 && is_digit(byte_at(d, 12)) && is_digit(byte_at(d, 13)) && is_digit(byte_at(d, 14))
+        && is_digit(byte_at(d, 15)) && byte_at(d, 16) == 32 && is_digit(byte_at(d, 17)) && is_digit(byte_at(d, 18))
+        && byte_at(d, 19) == 58 && is_digit(byte_at(d, 20)) && is_digit(byte_at(d, 21)) && byte_at(d, 22) == 58
+        && is_digit(byte_at(d, 23)) && is_digit(byte_at(d, 24)) && byte_at(d, 25) == 32 && byte_at(d, 26) == 71
+        && byte_at(d, 27) == 77 && byte_at(d, 28) == 84
+}
+
+/// The configured authority `host ":" port`: lower-case host bytes, ":", 1 to 5 digits.
+pub fn auth_shape(a: &[u8]) -> bool
+    ensures { result ≡ bytes.auth_shape a.now }
+{
+    let n = a.len();
+    let c = find(58, a, 0, n);
+    0 < c && all_in(Class::HostChar, a, 0, c) && c < n && c + 1 < n && n <= c + 6
+        && all_in(Class::Digit, a, c + 1, n)
+}
