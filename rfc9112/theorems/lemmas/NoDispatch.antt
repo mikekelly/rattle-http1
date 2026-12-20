@@ -6,13 +6,15 @@ from RattleGenerated.Prelude use Bool, List, [], drop, ℕ, ◌++◌, ◌∷◌,
 from std.List use append-nil
 from std.Path use ap, refl, sym, ◌∙◌
 from Rattle.rfc9112.specs.Message use
-    Code, ReqComplete, ReqIncomplete, ReqOutcome, ReqTruncated, Refused, Request, parse_request
+    Code, Method, ReqComplete, ReqIncomplete, ReqOutcome, ReqTruncated, Refused, Request, RespComplete,
+    RespFailed, RespIncomplete, RespOutcome, Response, parse_request, parse_response
 from Rattle.rfc9112.specs.Encode use error_response
 from Rattle.rfc9112.specs.Engine use
-    Action, Close, Deliver, Dispatch, Fail, NeedInput, Refusal, SFailed, Write, feed_server, server,
-    server_new
+    Action, CRead, Close, Deliver, Dispatch, Fail, NeedInput, Refusal, SFailed, Write, client,
+    feed_client, feed_server, server, server_new
 from Rattle.rfc9112theorems.specs.Lemmas.Defs use act_of, acts_of, concat
 from Rattle.rfc9112theorems.specs.Lemmas.Agree use server-agree, server_acts, server_after, server_state
+from Rattle.rfc9112theorems.specs.Lemmas.AgreeClient use client-agree, client_acts
 
 -- The requests that a list of actions dispatches, in order.
 abbrev pub dispatched : List Action → List Request
@@ -68,3 +70,43 @@ pub server-refused : (auth date : List ℕ) (cs : List (List ℕ)) (c : Code) (h
 server-refused auth date cs c hp h =
     (server-dispatches auth date cs ∙ ap outcome_dispatch h,
      (server-agree auth date cs).0 ∙ ap (server_state auth date (concat cs)) h)
+
+-- ---- The client: a response is delivered only when the stream completes one.
+
+abbrev pub delivered : List Action → List Response
+delivered [] = []
+delivered (NeedInput ∷ r) = delivered r
+delivered (Write _ ∷ r) = delivered r
+delivered (Dispatch _ ∷ r) = delivered r
+delivered (Deliver q ∷ r) = q ∷ delivered r
+delivered (Close ∷ r) = delivered r
+delivered (Fail _ ∷ r) = delivered r
+
+abbrev pub outcome_deliver : RespOutcome → List Response
+outcome_deliver (RespComplete r _) = [ r ]
+outcome_deliver RespIncomplete = []
+outcome_deliver (RespFailed _) = []
+
+pub delivered-acts_of : (l : List Action) → delivered (acts_of l) ≡ delivered l
+delivered-acts_of [] = refl
+delivered-acts_of (NeedInput ∷ r) = delivered-acts_of r
+delivered-acts_of (Write n ∷ r) = delivered-acts_of r
+delivered-acts_of (Dispatch q ∷ r) = delivered-acts_of r
+delivered-acts_of (Deliver p ∷ r) = ap (λ w. p ∷ w) (delivered-acts_of r)
+delivered-acts_of (Close ∷ r) = delivered-acts_of r
+delivered-acts_of (Fail f ∷ r) = delivered-acts_of r
+
+pub delivered-client_acts : (o : RespOutcome) → delivered (client_acts o) ≡ outcome_deliver o
+delivered-client_acts (RespComplete r n) = refl
+delivered-client_acts RespIncomplete = refl
+delivered-client_acts (RespFailed f) = refl
+
+-- **T-NODISPATCH (client).** From the state after a submit (method m, queued bytes b), for every
+-- partition cs of the response stream x: the responses delivered are exactly [ r ] when
+-- `parse_response m x ≡ RespComplete r n`, and none otherwise.
+pub client-delivers : (auth : List ℕ) (m : Method) (b : List ℕ) (cs : List (List ℕ))
+    → delivered (feed_client (client auth (CRead m []) b) [] cs).actions ≡ outcome_deliver (parse_response m (concat cs))
+client-delivers auth m b cs =
+    sym (delivered-acts_of (feed_client (client auth (CRead m []) b) [] cs).actions)
+      ∙ ap delivered (client-agree auth m b cs).1
+      ∙ delivered-client_acts (parse_response m (concat cs))

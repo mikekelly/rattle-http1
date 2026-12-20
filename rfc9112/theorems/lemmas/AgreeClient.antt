@@ -1,0 +1,450 @@
+-- T-AGREE for the client (PLAN §5): from the state after a successful submit, `client auth
+-- (CRead m []) b` (b the queued request bytes), however the response stream x is cut into Input
+-- events, the client's final state, its actions other than NeedInput, its total consumption and
+-- the bytes it leaves are those that `parse_response m x` determines.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, leb, length, ltb, min, take, drop, true, ℕ,
+    ◌&&◌, ◌||◌, ◌+◌, ◌-◌, ◌++◌, ◌∷◌, ◌<◌, ◌≤◌, ◌≡◌, ◌≢◌, ◌⊎◌, inl, inr
+from native.List use
+    drop-append, drop-append_of_le, drop-length, drop_of_length-le, length-append, length-drop,
+    length-take, length-take_of_le, take-append, take-append-drop, take-append_of_le, take-length,
+    take_of_length-le
+from native.Nat use min-eq_left, min-eq_right
+from native.Bool use eqb-eq-false_iff, eqb-eq-true_iff, leb-eq-false_iff, leb-eq-true_iff
+from std.List use append-nil, append_assoc
+from std.Bool use false≢true, true≢false
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌
+from Rattle.rfc9112.specs.Bytes use HEAD_MAX, ends_head, head_end, search_n, slice
+from Rattle.rfc9112.specs.Message use
+    Failure, Field, HeadFailed, Method, RespComplete, RespFailed, RespHead, RespHeadOk, RespIncomplete,
+    RespOutcome, Response, TooLarge, decide_response, finish_response, parse_response, response,
+    response_head
+from Rattle.rfc9112.specs.Engine use
+    Action, Broken, CBody, CDone, CFailed, CInput, CPhase, CRead, Client, Close, Deliver, Fail, Fed,
+    NeedInput, Step, absorb, body_take, client, client_body, client_fail, client_head, client_step,
+    feed_client, fed_cons, step
+from Rattle.rfc9112theorems.specs.Lemmas.Defs use act_of, acts_of, concat, resp_decided
+from Rattle.rfc9112theorems.specs.Lemmas.Stability use
+    bool-cases, cond-cases, head_end-append-none, head_end-append-some, head_end-bounds,
+    head_end-hit, head_end-prefix, none-some, response-complete-le, response-stable, search_n-bounds,
+    ends_head-append, slice-append
+from Rattle.rfc9112theorems.specs.Lemmas.Absorb use
+    abs_len, abs_len-bounds, abs_len-stop, absorb-eq, mk, stop_at
+from Rattle.rfc9112theorems.specs.Lemmas.Agree use
+    acts_of-append, end-past, ends_head-take, head_end-miss, refused_len
+
+-- ---- What a response stream determines.
+
+-- The client after consuming x: done, failed, or still reading the head (all of x) or the body
+-- (the bytes after the head end e), the request still queued.
+abbrev pub cbody_state : List ℕ → Method → List ℕ → List ℕ → ℕ → RespHead → Client
+cbody_state auth m b x e (RespHeadOk st reason fs cl) = client auth (CBody m st reason fs cl (drop e x)) b
+cbody_state auth m b x e (HeadFailed f) = client auth (CRead m x) b
+
+abbrev pub cpending_state : List ℕ → Method → List ℕ → List ℕ → Option ℕ → Client
+cpending_state auth m b x None = client auth (CRead m x) b
+cpending_state auth m b x (Some e) = cbody_state auth m b x e (response_head m (take e x) e)
+
+abbrev pub client_state : List ℕ → Method → List ℕ → List ℕ → RespOutcome → Client
+client_state auth m b x (RespComplete r n) = client auth CDone []
+client_state auth m b x (RespFailed f) = client auth (CFailed (Broken f)) []
+client_state auth m b x RespIncomplete = cpending_state auth m b x (head_end x)
+
+abbrev pub client_after : List ℕ → Method → List ℕ → List ℕ → Client
+client_after auth m b x = client_state auth m b x (parse_response m x)
+
+abbrev pub client_acts : RespOutcome → List Action
+client_acts (RespComplete r n) = [ Deliver r, Close ]
+client_acts (RespFailed f) = [ Fail (Broken f), Close ]
+client_acts RespIncomplete = []
+
+abbrev pub client_consumed : List ℕ → RespOutcome → ℕ
+client_consumed x (RespComplete r n) = n
+client_consumed x (RespFailed f) = refused_len (head_end x)
+client_consumed x RespIncomplete = length x
+
+abbrev pub rtag : RespOutcome → ℕ
+rtag RespIncomplete = 0
+rtag (RespComplete _ _) = 1
+rtag (RespFailed _) = 2
+
+-- A failure: its head end (or HEAD_MAX) is within the bytes, and stays the head end.
+failed-facts-o : (m : Method) (x : List ℕ) (o : Option ℕ) (f : Failure) → head_end x ≡ o
+    → decide_response m x o ≡ RespFailed f
+    → (refused_len o ≤ length x) × ((z : List ℕ) → head_end (x ++ z) ≡ o)
+failed-facts-o m x None f he h =
+    elim (cond-cases (leb HEAD_MAX (length x)) (RespFailed TooLarge) RespIncomplete (RespFailed f) h) [
+      inl k ↦
+        let le : HEAD_MAX ≤ length x = (leb-eq-true_iff HEAD_MAX (length x)).0 k.0 in
+        (le, λ z. head_end-append-none x z he le)
+    | inr k ↦ let q : 0 ≡ 2 = ap rtag k.1 in absurd omega ]
+failed-facts-o m x (Some e) f he h = ((head_end-bounds x e he).1, λ z. head_end-append-some x z e he)
+
+pub failed-facts : (m : Method) (x : List ℕ) (f : Failure) → parse_response m x ≡ RespFailed f
+    → (refused_len (head_end x) ≤ length x) × ((z : List ℕ) → head_end (x ++ z) ≡ head_end x)
+failed-facts m x f h = failed-facts-o m x (head_end x) f refl h
+
+-- ---- One Input event.
+
+abbrev pub mkC : Client → Step → Client × Step
+mkC s st = (s, st)
+
+abbrev pub CStepP : List ℕ → Method → List ℕ → List ℕ → RespOutcome → List ℕ → List ℕ → Client × Step → Type 0
+CStepP auth m b y o c inp R =
+    (R.0 ≡ client_after auth m b (y ++ c))
+      × (client_consumed y o + R.1.consumed ≡ client_consumed (y ++ c) (parse_response m (y ++ c)))
+      × (client_acts o ++ acts_of R.1.actions ≡ client_acts (parse_response m (y ++ c)))
+      × (drop R.1.consumed inp ≡ drop (client_consumed (y ++ c) (parse_response m (y ++ c))) (y ++ c))
+
+pub cstepP-of : (auth : List ℕ) (m : Method) (b y : List ℕ) (o : RespOutcome) (c inp : List ℕ) (R : Client × Step) (s' : Client) (k : ℕ) (acts : List Action)
+    → R ≡ mkC s' (step k acts)
+    → s' ≡ client_after auth m b (y ++ c)
+    → client_consumed y o + k ≡ client_consumed (y ++ c) (parse_response m (y ++ c))
+    → client_acts o ++ acts_of acts ≡ client_acts (parse_response m (y ++ c))
+    → drop k inp ≡ drop (client_consumed (y ++ c) (parse_response m (y ++ c))) (y ++ c)
+    → CStepP auth m b y o c inp R
+cstepP-of auth m b y o c inp R s' k acts E a1 a2 a3 a4 = subst (λ q. CStepP auth m b y o c inp q) (sym E) (a1, a2, a3, a4)
+
+cstep-complete : (auth : List ℕ) (m : Method) (b y c : List ℕ) (r : Response) (n : ℕ) → parse_response m y ≡ RespComplete r n
+    → CStepP auth m b y (RespComplete r n) c (drop n y ++ c) (client_step (client auth CDone []) (CInput (drop n y ++ c)))
+cstep-complete auth m b y c r n h =
+    let st : parse_response m (y ++ c) ≡ RespComplete r n = response-stable m y c (ap resp_decided h) ∙ h in
+    let ny : n ≤ length y = response-complete-le m y r n h in
+    let q : client_consumed (y ++ c) (parse_response m (y ++ c)) ≡ n = ap (client_consumed (y ++ c)) st in
+    (sym (ap (client_state auth m b (y ++ c)) st),
+     omega,
+     sym (ap client_acts st),
+     sym (drop-append_of_le n y c ny) ∙ ap (λ k. drop k (y ++ c)) (sym q))
+
+cstep-failed : (auth : List ℕ) (m : Method) (b y c : List ℕ) (f : Failure) → parse_response m y ≡ RespFailed f
+    → CStepP auth m b y (RespFailed f) c (drop (refused_len (head_end y)) y ++ c)
+        (client_step (client auth (CFailed (Broken f)) []) (CInput (drop (refused_len (head_end y)) y ++ c)))
+cstep-failed auth m b y c f h =
+    let st : parse_response m (y ++ c) ≡ RespFailed f = response-stable m y c (ap resp_decided h) ∙ h in
+    let rf = failed-facts m y f h in
+    let ry : refused_len (head_end y) ≤ length y = rf.0 in
+    let q : client_consumed (y ++ c) (parse_response m (y ++ c)) ≡ refused_len (head_end y) =
+        ap (client_consumed (y ++ c)) st ∙ ap refused_len (rf.1 c) in
+    (sym (ap (client_state auth m b (y ++ c)) st),
+     omega,
+     sym (ap client_acts st),
+     sym (drop-append_of_le (refused_len (head_end y)) y c ry) ∙ ap (λ k. drop k (y ++ c)) (sym q))
+
+-- `client_read` with what `absorb` returned as an argument.
+abbrev pub cread_with : Client → Method → List ℕ → List ℕ × ℕ → Client × Step
+cread_with cc m buf a =
+    cond (ends_head a.0 (length a.0))
+      (client_head cc m (drop a.1 buf) a.1 (response_head m a.0 (length a.0)))
+      (cond (leb HEAD_MAX (length a.0))
+        (client_fail cc (Broken TooLarge) a.1)
+        (client cc.auth (CRead m a.0) cc.out, step a.1 [ NeedInput ]))
+
+pub cread-eq : (auth : List ℕ) (m : Method) (b y c : List ℕ) → head_end y ≡ None → length y < HEAD_MAX
+    → client_step (client auth (CRead m y) b) (CInput c)
+        ≡ cread_with (client auth (CRead m y) b) m c
+            (mk (take (stop_at (y ++ c) (head_end (y ++ c))) (y ++ c)) (stop_at (y ++ c) (head_end (y ++ c)) - length y))
+cread-eq auth m b y c hn lt =
+    ap (cread_with (client auth (CRead m y) b) m c) (absorb-eq y c)
+      ∙ ap (λ k. cread_with (client auth (CRead m y) b) m c (mk (take k (y ++ c)) (k - length y))) (abs_len-stop y c hn lt)
+
+cstep-read-none : (auth : List ℕ) (m : Method) (b y c : List ℕ) → head_end (y ++ c) ≡ None → head_end y ≡ None → length y < HEAD_MAX
+    → CStepP auth m b y RespIncomplete c c
+        (cread_with (client auth (CRead m y) b) m c
+          (mk (take (stop_at (y ++ c) None) (y ++ c)) (stop_at (y ++ c) None - length y)))
+cstep-read-none auth m b y c hz hn lt =
+    let la : length (y ++ c) ≡ length y + length c = length-append y c in
+    let cases : (HEAD_MAX ≤ length (y ++ c)) ⊎ (length (y ++ c) < HEAD_MAX) = omega in
+    elim cases [
+      inl full ↦
+        let km : min (length (y ++ c)) HEAD_MAX ≡ HEAD_MAX = min-eq_right full in
+        let lk : length (take HEAD_MAX (y ++ c)) ≡ HEAD_MAX = length-take_of_le HEAD_MAX (y ++ c) full in
+        let eh : ends_head (take HEAD_MAX (y ++ c)) HEAD_MAX ≡ false =
+            ends_head-take (y ++ c) HEAD_MAX full ∙ head_end-miss (y ++ c) HEAD_MAX hz (omega) in
+        let pz : parse_response m (y ++ c) ≡ RespFailed TooLarge =
+            ap (decide_response m (y ++ c)) hz ∙ rw ((leb-eq-true_iff HEAD_MAX (length (y ++ c))).1 full) refl in
+        let q : client_consumed (y ++ c) (parse_response m (y ++ c)) ≡ HEAD_MAX =
+            ap (client_consumed (y ++ c)) pz ∙ ap refused_len hz in
+        let E : cread_with (client auth (CRead m y) b) m c
+                  (mk (take (stop_at (y ++ c) None) (y ++ c)) (stop_at (y ++ c) None - length y))
+                ≡ mkC (client auth (CFailed (Broken TooLarge)) []) (step (HEAD_MAX - length y) [ Fail (Broken TooLarge), Close ]) =
+            ap (λ k. cread_with (client auth (CRead m y) b) m c (mk (take k (y ++ c)) (k - length y))) km
+              ∙ rw (lk, eh) refl in
+        cstepP-of auth m b y RespIncomplete c c _ _ _ _ E
+          (sym (ap (client_state auth m b (y ++ c)) pz))
+          (omega)
+          (sym (ap client_acts pz))
+          (sym (drop-append HEAD_MAX y c ∙ ap (λ w. w ++ drop (HEAD_MAX - length y) c) (drop_of_length-le y {i = HEAD_MAX} (omega)))
+            ∙ ap (λ k. drop k (y ++ c)) (sym q))
+    | inr room ↦
+        let km : min (length (y ++ c)) HEAD_MAX ≡ length (y ++ c) = min-eq_left (omega) in
+        let eh : ends_head (y ++ c) (length (y ++ c)) ≡ false = head_end-miss (y ++ c) (length (y ++ c)) hz (omega) in
+        let lb : leb HEAD_MAX (length (y ++ c)) ≡ false = (leb-eq-false_iff HEAD_MAX (length (y ++ c))).1 room in
+        let pz : parse_response m (y ++ c) ≡ RespIncomplete = ap (decide_response m (y ++ c)) hz ∙ rw lb refl in
+        let q : client_consumed (y ++ c) (parse_response m (y ++ c)) ≡ length (y ++ c) = ap (client_consumed (y ++ c)) pz in
+        let E : cread_with (client auth (CRead m y) b) m c
+                  (mk (take (stop_at (y ++ c) None) (y ++ c)) (stop_at (y ++ c) None - length y))
+                ≡ mkC (client auth (CRead m (y ++ c)) b) (step (length (y ++ c) - length y) [ NeedInput ]) =
+            ap (λ k. cread_with (client auth (CRead m y) b) m c (mk (take k (y ++ c)) (k - length y))) km
+              ∙ ap (λ w. cread_with (client auth (CRead m y) b) m c (mk w (length (y ++ c) - length y))) (take-length (y ++ c))
+              ∙ rw (eh, lb) refl in
+        let d0 : length (y ++ c) - length y ≡ length c = omega in
+        cstepP-of auth m b y RespIncomplete c c _ _ _ _ E
+          (sym (ap (client_state auth m b (y ++ c)) pz ∙ ap (cpending_state auth m b (y ++ c)) hz))
+          (omega)
+          (sym (ap client_acts pz))
+          (ap (λ k. drop k c) d0 ∙ drop-length c ∙ sym (drop-length (y ++ c)) ∙ ap (λ k. drop k (y ++ c)) (sym q)) ]
+
+cstep-head : (auth : List ℕ) (m : Method) (b y c : List ℕ) (e : ℕ) (hd : RespHead) → response_head m (take e (y ++ c)) e ≡ hd
+    → head_end (y ++ c) ≡ Some e → length y < e → e ≤ length (y ++ c)
+    → CStepP auth m b y RespIncomplete c c
+        (client_head (client auth (CRead m y) b) m (drop (e - length y) c) (e - length y) hd)
+cstep-head auth m b y c e (HeadFailed f) hh hz ye ez =
+    let la : length (y ++ c) ≡ length y + length c = length-append y c in
+    let pz : parse_response m (y ++ c) ≡ RespFailed f =
+        ap (decide_response m (y ++ c)) hz ∙ ap (finish_response (y ++ c) e) hh in
+    let q : client_consumed (y ++ c) (parse_response m (y ++ c)) ≡ e = ap (client_consumed (y ++ c)) pz ∙ ap refused_len hz in
+    (sym (ap (client_state auth m b (y ++ c)) pz),
+     omega,
+     sym (ap client_acts pz),
+     sym (drop-append e y c ∙ ap (λ w. w ++ drop (e - length y) c) (drop_of_length-le y {i = e} (omega)))
+       ∙ ap (λ k. drop k (y ++ c)) (sym q))
+cstep-head auth m b y c e (RespHeadOk st reason fs cl) hh hz ye ez =
+    let la : length (y ++ c) ≡ length y + length c = length-append y c in
+    let lr : length (drop (e - length y) c) ≡ length c - (e - length y) = length-drop (e - length y) c in
+    let dz : drop e (y ++ c) ≡ drop (e - length y) c =
+        drop-append e y c ∙ ap (λ w. w ++ drop (e - length y) c) (drop_of_length-le y {i = e} (omega)) in
+    let pz0 : parse_response m (y ++ c) ≡ finish_response (y ++ c) e (RespHeadOk st reason fs cl) =
+        ap (decide_response m (y ++ c)) hz ∙ ap (finish_response (y ++ c) e) hh in
+    let bt0 : body_take cl [] (drop (e - length y) c) ≡ min (cl - 0) (length (drop (e - length y) c)) = refl in
+    let cases : (e + cl ≤ length (y ++ c)) ⊎ (length (y ++ c) < e + cl) = omega in
+    elim cases [
+      inl fits ↦
+        let bt : body_take cl [] (drop (e - length y) c) ≡ cl = bt0 ∙ omega in
+        let lt : length (take (body_take cl [] (drop (e - length y) c)) (drop (e - length y) c)) ≡ cl =
+            length-take (body_take cl [] (drop (e - length y) c)) (drop (e - length y) c) ∙ omega in
+        let pz : parse_response m (y ++ c) ≡ RespComplete (response st reason fs (slice (y ++ c) e (e + cl))) (e + cl) =
+            pz0 ∙ rw ((leb-eq-true_iff (e + cl) (length (y ++ c))).1 fits) refl in
+        let q : client_consumed (y ++ c) (parse_response m (y ++ c)) ≡ e + cl = ap (client_consumed (y ++ c)) pz in
+        let ecl : e + cl - e ≡ body_take cl [] (drop (e - length y) c) = omega in
+        let body : take (body_take cl [] (drop (e - length y) c)) (drop (e - length y) c) ≡ slice (y ++ c) e (e + cl) =
+            sym (ap₂ (λ k w. take k w) ecl dz) in
+        let E : client_head (client auth (CRead m y) b) m (drop (e - length y) c) (e - length y) (RespHeadOk st reason fs cl)
+                ≡ mkC (client auth CDone [])
+                    (step (e - length y + body_take cl [] (drop (e - length y) c))
+                      [ Deliver (response st reason fs (take (body_take cl [] (drop (e - length y) c)) (drop (e - length y) c))), Close ]) =
+            rw ((eqb-eq-true_iff (length (take (body_take cl [] (drop (e - length y) c)) (drop (e - length y) c))) cl).1 lt) refl in
+        cstepP-of auth m b y RespIncomplete c c _ _ _ _ E
+          (sym (ap (client_state auth m b (y ++ c)) pz))
+          (omega)
+          (ap (λ w. [ Deliver (response st reason fs w), Close ]) body ∙ sym (ap client_acts pz))
+          (ap (λ k. drop k c) (omega)
+            ∙ sym (drop-append (e + cl) y c ∙ ap (λ w. w ++ drop (e + cl - length y) c) (drop_of_length-le y {i = e + cl} (omega)))
+            ∙ ap (λ k. drop k (y ++ c)) (sym q))
+    | inr short ↦
+        let bt : body_take cl [] (drop (e - length y) c) ≡ length (drop (e - length y) c) = bt0 ∙ omega in
+        let tk : take (body_take cl [] (drop (e - length y) c)) (drop (e - length y) c) ≡ drop (e - length y) c =
+            take_of_length-le (drop (e - length y) c) (omega) in
+        let lt : length (take (body_take cl [] (drop (e - length y) c)) (drop (e - length y) c)) ≡ length (drop (e - length y) c) =
+            ap length tk in
+        let pz : parse_response m (y ++ c) ≡ RespIncomplete =
+            pz0 ∙ rw ((leb-eq-false_iff (e + cl) (length (y ++ c))).1 short) refl in
+        let q : client_consumed (y ++ c) (parse_response m (y ++ c)) ≡ length (y ++ c) = ap (client_consumed (y ++ c)) pz in
+        let E : client_head (client auth (CRead m y) b) m (drop (e - length y) c) (e - length y) (RespHeadOk st reason fs cl)
+                ≡ mkC (client auth (CBody m st reason fs cl (take (body_take cl [] (drop (e - length y) c)) (drop (e - length y) c))) b)
+                    (step (e - length y + body_take cl [] (drop (e - length y) c)) [ NeedInput ]) =
+            rw ((eqb-eq-false_iff (length (take (body_take cl [] (drop (e - length y) c)) (drop (e - length y) c))) cl).1 (omega)) refl in
+        cstepP-of auth m b y RespIncomplete c c _ _ _ _ E
+          (ap (λ w. client auth (CBody m st reason fs cl w) b) (tk ∙ sym dz)
+            ∙ sym (ap (client_state auth m b (y ++ c)) pz ∙ ap (cpending_state auth m b (y ++ c)) hz
+                    ∙ ap (cbody_state auth m b (y ++ c) e) hh))
+          (omega)
+          (sym (ap client_acts pz))
+          (drop_of_length-le c {i = e - length y + body_take cl [] (drop (e - length y) c)} (omega)
+            ∙ sym (drop-length (y ++ c)) ∙ ap (λ k. drop k (y ++ c)) (sym q)) ]
+
+cstep-read-some : (auth : List ℕ) (m : Method) (b y c : List ℕ) (e : ℕ) → head_end (y ++ c) ≡ Some e → head_end y ≡ None
+    → CStepP auth m b y RespIncomplete c c
+        (cread_with (client auth (CRead m y) b) m c
+          (mk (take (stop_at (y ++ c) (Some e)) (y ++ c)) (stop_at (y ++ c) (Some e) - length y)))
+cstep-read-some auth m b y c e hz hn =
+    let ez : e ≤ length (y ++ c) = (head_end-bounds (y ++ c) e hz).1 in
+    let ye : length y < e = end-past y c e hz hn in
+    let lk : length (take e (y ++ c)) ≡ e = length-take_of_le e (y ++ c) ez in
+    let eh : ends_head (take e (y ++ c)) e ≡ true = ends_head-take (y ++ c) e ez ∙ head_end-hit (y ++ c) e hz in
+    let E0 : cread_with (client auth (CRead m y) b) m c (mk (take e (y ++ c)) (e - length y))
+             ≡ client_head (client auth (CRead m y) b) m (drop (e - length y) c) (e - length y)
+                 (response_head m (take e (y ++ c)) e) =
+        rw (lk, eh) refl in
+    subst (λ q. CStepP auth m b y RespIncomplete c c q) (sym E0)
+      (cstep-head auth m b y c e (response_head m (take e (y ++ c)) e) refl hz ye ez)
+
+cstep-read-o : (auth : List ℕ) (m : Method) (b y c : List ℕ) (o : Option ℕ) → head_end (y ++ c) ≡ o → head_end y ≡ None → length y < HEAD_MAX
+    → CStepP auth m b y RespIncomplete c c
+        (cread_with (client auth (CRead m y) b) m c (mk (take (stop_at (y ++ c) o) (y ++ c)) (stop_at (y ++ c) o - length y)))
+cstep-read-o auth m b y c None hz hn lt = cstep-read-none auth m b y c hz hn lt
+cstep-read-o auth m b y c (Some e) hz hn lt = cstep-read-some auth m b y c e hz hn
+
+pub cstep-read : (auth : List ℕ) (m : Method) (b y c : List ℕ) → head_end y ≡ None → length y < HEAD_MAX
+    → CStepP auth m b y RespIncomplete c c (client_step (client auth (CRead m y) b) (CInput c))
+cstep-read auth m b y c hn lt =
+    subst (λ q. CStepP auth m b y RespIncomplete c c q) (sym (cread-eq auth m b y c hn lt))
+      (cstep-read-o auth m b y c (head_end (y ++ c)) refl hn lt)
+
+cstep-body : (auth : List ℕ) (m : Method) (b y c : List ℕ) (e st : ℕ) (reason : List ℕ) (fs : List Field) (cl : ℕ)
+    → head_end y ≡ Some e → response_head m (take e y) e ≡ RespHeadOk st reason fs cl → length y < e + cl
+    → CStepP auth m b y RespIncomplete c c (client_step (client auth (CBody m st reason fs cl (drop e y)) b) (CInput c))
+cstep-body auth m b y c e st reason fs cl he hh short0 =
+    let ey : e ≤ length y = (head_end-bounds y e he).1 in
+    let la : length (y ++ c) ≡ length y + length c = length-append y c in
+    let lb : length (drop e y) ≡ length y - e = length-drop e y in
+    let hz : head_end (y ++ c) ≡ Some e = head_end-append-some y c e he in
+    let pz0 : parse_response m (y ++ c) ≡ finish_response (y ++ c) e (RespHeadOk st reason fs cl) =
+        ap (decide_response m (y ++ c)) hz
+          ∙ ap (λ w. finish_response (y ++ c) e (response_head m w e)) (take-append_of_le e y c ey)
+          ∙ ap (finish_response (y ++ c) e) hh in
+    let dz : drop e (y ++ c) ≡ drop e y ++ c = drop-append_of_le e y c ey in
+    let bt0 : body_take cl (drop e y) c ≡ min (cl - length (drop e y)) (length c) = refl in
+    let cases : (e + cl ≤ length (y ++ c)) ⊎ (length (y ++ c) < e + cl) = omega in
+    elim cases [
+      inl fits ↦
+        let bt : body_take cl (drop e y) c ≡ cl - length (drop e y) = bt0 ∙ omega in
+        let lt : length (drop e y ++ take (body_take cl (drop e y) c) c) ≡ cl =
+            length-append (drop e y) (take (body_take cl (drop e y) c) c) ∙ ap (λ k. length (drop e y) + k) (length-take (body_take cl (drop e y) c) c) ∙ omega in
+        let pz : parse_response m (y ++ c) ≡ RespComplete (response st reason fs (slice (y ++ c) e (e + cl))) (e + cl) =
+            pz0 ∙ rw ((leb-eq-true_iff (e + cl) (length (y ++ c))).1 fits) refl in
+        let q : client_consumed (y ++ c) (parse_response m (y ++ c)) ≡ e + cl = ap (client_consumed (y ++ c)) pz in
+        let body : drop e y ++ take (body_take cl (drop e y) c) c ≡ slice (y ++ c) e (e + cl) =
+            sym (ap (λ k. take k (drop e (y ++ c))) (omega)
+                   ∙ ap (take cl) dz
+                   ∙ take-append cl (drop e y) c
+                   ∙ ap₂ (λ u v. u ++ take v c) (take_of_length-le (drop e y) {i = cl} (omega)) (omega)) in
+        let E : client_step (client auth (CBody m st reason fs cl (drop e y)) b) (CInput c)
+                ≡ mkC (client auth CDone [])
+                    (step (0 + body_take cl (drop e y) c) [ Deliver (response st reason fs (drop e y ++ take (body_take cl (drop e y) c) c)), Close ]) =
+            rw ((eqb-eq-true_iff (length (drop e y ++ take (body_take cl (drop e y) c) c)) cl).1 lt) refl in
+        cstepP-of auth m b y RespIncomplete c c _ _ _ _ E
+          (sym (ap (client_state auth m b (y ++ c)) pz))
+          (omega)
+          (ap (λ w. [ Deliver (response st reason fs w), Close ]) body ∙ sym (ap client_acts pz))
+          (ap (λ k. drop k c) (omega)
+            ∙ sym (drop-append (e + cl) y c ∙ ap (λ w. w ++ drop (e + cl - length y) c) (drop_of_length-le y {i = e + cl} (omega)))
+            ∙ ap (λ k. drop k (y ++ c)) (sym q))
+    | inr short ↦
+        let bt : body_take cl (drop e y) c ≡ length c = bt0 ∙ omega in
+        let tk : take (body_take cl (drop e y) c) c ≡ c = take_of_length-le c (omega) in
+        let lt : length (drop e y ++ take (body_take cl (drop e y) c) c) ≡ length (drop e y) + length c =
+            length-append (drop e y) (take (body_take cl (drop e y) c) c) ∙ ap (λ w. length (drop e y) + length w) tk in
+        let pz : parse_response m (y ++ c) ≡ RespIncomplete =
+            pz0 ∙ rw ((leb-eq-false_iff (e + cl) (length (y ++ c))).1 short) refl in
+        let q : client_consumed (y ++ c) (parse_response m (y ++ c)) ≡ length (y ++ c) = ap (client_consumed (y ++ c)) pz in
+        let E : client_step (client auth (CBody m st reason fs cl (drop e y)) b) (CInput c)
+                ≡ mkC (client auth (CBody m st reason fs cl (drop e y ++ take (body_take cl (drop e y) c) c)) b)
+                    (step (0 + body_take cl (drop e y) c) [ NeedInput ]) =
+            rw ((eqb-eq-false_iff (length (drop e y ++ take (body_take cl (drop e y) c) c)) cl).1 (omega)) refl in
+        cstepP-of auth m b y RespIncomplete c c _ _ _ _ E
+          (ap (λ w. client auth (CBody m st reason fs cl (drop e y ++ w)) b) tk ∙ ap (λ w. client auth (CBody m st reason fs cl w) b) (sym dz)
+            ∙ sym (ap (client_state auth m b (y ++ c)) pz ∙ ap (cpending_state auth m b (y ++ c)) hz
+                    ∙ ap (λ w. cbody_state auth m b (y ++ c) e (response_head m w e)) (take-append_of_le e y c ey)
+                    ∙ ap (cbody_state auth m b (y ++ c) e) hh))
+          (omega)
+          (sym (ap client_acts pz))
+          (drop_of_length-le c {i = 0 + body_take cl (drop e y) c} (omega)
+            ∙ sym (drop-length (y ++ c)) ∙ ap (λ k. drop k (y ++ c)) (sym q)) ]
+
+cstep-head-pending : (auth : List ℕ) (m : Method) (b y c : List ℕ) (e : ℕ) (hd : RespHead) → head_end y ≡ Some e
+    → response_head m (take e y) e ≡ hd → finish_response y e hd ≡ RespIncomplete
+    → CStepP auth m b y RespIncomplete c c (client_step (cbody_state auth m b y e hd) (CInput c))
+cstep-head-pending auth m b y c e (HeadFailed f) he hh h = let q : 2 ≡ 0 = ap rtag h in absurd omega
+cstep-head-pending auth m b y c e (RespHeadOk st reason fs cl) he hh h =
+    elim (cond-cases (leb (e + cl) (length y)) (RespComplete (response st reason fs (slice y e (e + cl))) (e + cl)) RespIncomplete RespIncomplete h) [
+      inl k ↦ let q : 1 ≡ 0 = ap rtag k.1 in absurd omega
+    | inr k ↦ cstep-body auth m b y c e st reason fs cl he hh ((leb-eq-false_iff (e + cl) (length y)).0 k.0) ]
+
+cstep-pending : (auth : List ℕ) (m : Method) (b y c : List ℕ) (o : Option ℕ) → head_end y ≡ o → decide_response m y o ≡ RespIncomplete
+    → CStepP auth m b y RespIncomplete c c (client_step (cpending_state auth m b y o) (CInput c))
+cstep-pending auth m b y c None he h =
+    elim (cond-cases (leb HEAD_MAX (length y)) (RespFailed TooLarge) RespIncomplete RespIncomplete h) [
+      inl k ↦ let q : 2 ≡ 0 = ap rtag k.1 in absurd omega
+    | inr k ↦ cstep-read auth m b y c he ((leb-eq-false_iff HEAD_MAX (length y)).0 k.0) ]
+cstep-pending auth m b y c (Some e) he h =
+    cstep-head-pending auth m b y c e (response_head m (take e y) e) he refl h
+
+cstep-o : (auth : List ℕ) (m : Method) (b y c : List ℕ) (o : RespOutcome) → parse_response m y ≡ o
+    → CStepP auth m b y o c (drop (client_consumed y o) y ++ c)
+        (client_step (client_state auth m b y o) (CInput (drop (client_consumed y o) y ++ c)))
+cstep-o auth m b y c (RespComplete r n) h = cstep-complete auth m b y c r n h
+cstep-o auth m b y c (RespFailed f) h = cstep-failed auth m b y c f h
+cstep-o auth m b y c RespIncomplete h =
+    subst (λ inp. CStepP auth m b y RespIncomplete c inp (client_step (client_state auth m b y RespIncomplete) (CInput inp)))
+      (sym (ap (λ w. w ++ c) (drop-length y)))
+      (cstep-pending auth m b y c (head_end y) refl h)
+
+-- **One Input event (client).**
+pub client-step-agree : (auth : List ℕ) (m : Method) (b y c : List ℕ)
+    → CStepP auth m b y (parse_response m y) c (drop (client_consumed y (parse_response m y)) y ++ c)
+        (client_step (client_after auth m b y) (CInput (drop (client_consumed y (parse_response m y)) y ++ c)))
+client-step-agree auth m b y c = cstep-o auth m b y c (parse_response m y) refl
+
+-- ---- Every partition into chunks.
+
+abbrev pub ccons_of : Method → List ℕ → ℕ
+ccons_of m x = client_consumed x (parse_response m x)
+
+abbrev pub CAgreeP : List ℕ → Method → List ℕ → List ℕ → List (List ℕ) → Fed Client → Type 0
+CAgreeP auth m b y cs F =
+    (F.state ≡ client_after auth m b (y ++ concat cs))
+      × (ccons_of m y + F.consumed ≡ ccons_of m (y ++ concat cs))
+      × (client_acts (parse_response m y) ++ acts_of F.actions ≡ client_acts (parse_response m (y ++ concat cs)))
+      × (F.left ≡ drop (ccons_of m (y ++ concat cs)) (y ++ concat cs))
+
+pub cagree-from : (auth : List ℕ) (m : Method) (b : List ℕ) (cs : List (List ℕ)) (y : List ℕ)
+    → CAgreeP auth m b y cs (feed_client (client_after auth m b y) (drop (ccons_of m y) y) cs)
+cagree-from auth m b [] y =
+    let an : y ++ [] ≡ y = append-nil y in
+    let q : ccons_of m (y ++ []) ≡ ccons_of m y = ap (ccons_of m) an in
+    (sym (ap (client_after auth m b) an),
+     omega,
+     append-nil (client_acts (parse_response m y)) ∙ sym (ap (λ w. client_acts (parse_response m w)) an),
+     sym (ap (λ w. drop (ccons_of m w) w) an))
+cagree-from auth m b (c ∷ cs) y =
+    let st = client-step-agree auth m b y c in
+    let ih = cagree-from auth m b cs (y ++ c) in
+    let ih1 = subst (λ s. CAgreeP auth m b (y ++ c) cs (feed_client s (drop (ccons_of m (y ++ c)) (y ++ c)) cs)) (sym st.0) ih in
+    let g = subst (λ p. CAgreeP auth m b (y ++ c) cs
+                         (feed_client (client_step (client_after auth m b y) (CInput (drop (ccons_of m y) y ++ c))).0 p cs))
+              (sym st.3) ih1 in
+    let assoc : y ++ c ++ concat cs ≡ y ++ (c ++ concat cs) = append_assoc y c (concat cs) in
+    let s1 = st.1 in
+    let g1 = g.1 in
+    let q : ccons_of m (y ++ c ++ concat cs) ≡ ccons_of m (y ++ (c ++ concat cs)) = ap (ccons_of m) assoc in
+    (g.0 ∙ ap (client_after auth m b) assoc,
+     omega,
+     ap (λ w. client_acts (parse_response m y) ++ w)
+        (acts_of-append (client_step (client_after auth m b y) (CInput (drop (ccons_of m y) y ++ c))).1.actions
+           (feed_client (client_step (client_after auth m b y) (CInput (drop (ccons_of m y) y ++ c))).0
+              (drop (client_step (client_after auth m b y) (CInput (drop (ccons_of m y) y ++ c))).1.consumed (drop (ccons_of m y) y ++ c)) cs).actions)
+       ∙ sym (append_assoc (client_acts (parse_response m y))
+               (acts_of (client_step (client_after auth m b y) (CInput (drop (ccons_of m y) y ++ c))).1.actions)
+               (acts_of (feed_client (client_step (client_after auth m b y) (CInput (drop (ccons_of m y) y ++ c))).0
+                  (drop (client_step (client_after auth m b y) (CInput (drop (ccons_of m y) y ++ c))).1.consumed (drop (ccons_of m y) y ++ c)) cs).actions))
+       ∙ ap (λ w. w ++ acts_of (feed_client (client_step (client_after auth m b y) (CInput (drop (ccons_of m y) y ++ c))).0
+                  (drop (client_step (client_after auth m b y) (CInput (drop (ccons_of m y) y ++ c))).1.consumed (drop (ccons_of m y) y ++ c)) cs).actions) st.2
+       ∙ g.2 ∙ ap (λ w. client_acts (parse_response m w)) assoc,
+     g.3 ∙ ap (λ w. drop (ccons_of m w) w) assoc)
+
+-- **T-AGREE (client).** From the state after a submit whose request has method m, with any
+-- queued bytes b: for every list of chunks cs of the response stream x = concat cs, the final
+-- state, the actions other than NeedInput, the bytes consumed and the bytes left are those that
+-- `parse_response m x` determines.
+pub client-agree : (auth : List ℕ) (m : Method) (b : List ℕ) (cs : List (List ℕ))
+    → ((feed_client (client auth (CRead m []) b) [] cs).state ≡ client_after auth m b (concat cs))
+      × (acts_of (feed_client (client auth (CRead m []) b) [] cs).actions ≡ client_acts (parse_response m (concat cs)))
+      × ((feed_client (client auth (CRead m []) b) [] cs).consumed ≡ client_consumed (concat cs) (parse_response m (concat cs)))
+      × ((feed_client (client auth (CRead m []) b) [] cs).left ≡ drop (feed_client (client auth (CRead m []) b) [] cs).consumed (concat cs))
+client-agree auth m b cs =
+    let g = cagree-from auth m b cs [] in
+    let g1 = g.1 in
+    let n : (feed_client (client auth (CRead m []) b) [] cs).consumed ≡ client_consumed (concat cs) (parse_response m (concat cs)) = omega in
+    (g.0, g.2, n, g.3 ∙ ap (λ k. drop k (concat cs)) (sym n))

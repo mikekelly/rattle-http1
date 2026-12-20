@@ -5,10 +5,11 @@
 from RattleGenerated.Prelude use List, [], drop, ℕ, ◌++◌, ◌∷◌, ◌≡◌
 from std.List use append-nil
 from std.Path use ap, refl, sym, ◌∙◌
-from Rattle.rfc9112.specs.Message use parse_request
-from Rattle.rfc9112.specs.Engine use SEof, feed_server, server_new, server_step
+from Rattle.rfc9112.specs.Message use Method, parse_request, parse_response
+from Rattle.rfc9112.specs.Engine use CEof, CRead, SEof, client, client_step, feed_client, feed_server, server_new, server_step
 from Rattle.rfc9112theorems.specs.Lemmas.Defs use acts_of, concat
 from Rattle.rfc9112theorems.specs.Lemmas.Agree use server-agree, server_acts, server_after, server_consumed
+from Rattle.rfc9112theorems.specs.Lemmas.AgreeClient use client-agree, client_acts, client_after, client_consumed
 
 -- **T-PART (server).** Chunks cs, against the one chunk `concat cs`.
 pub server-partition : (auth date : List ℕ) (cs : List (List ℕ))
@@ -31,3 +32,26 @@ server-partition auth date cs =
      n,
      a.3 ∙ ap (λ k. drop k (concat cs)) n ∙ sym (b.3 ∙ ap (λ w. drop (feed_server (server_new auth date) [] [ concat cs ]).consumed w) one),
      ap (λ s. server_step s SEof) st)
+
+-- **T-PART (client).** From the state after a submit (method m, queued bytes b): chunks cs of
+-- the response stream, against the one chunk `concat cs`.
+pub client-partition : (auth : List ℕ) (m : Method) (b : List ℕ) (cs : List (List ℕ))
+    → ((feed_client (client auth (CRead m []) b) [] cs).state ≡ (feed_client (client auth (CRead m []) b) [] [ concat cs ]).state)
+      × (acts_of (feed_client (client auth (CRead m []) b) [] cs).actions ≡ acts_of (feed_client (client auth (CRead m []) b) [] [ concat cs ]).actions)
+      × ((feed_client (client auth (CRead m []) b) [] cs).consumed ≡ (feed_client (client auth (CRead m []) b) [] [ concat cs ]).consumed)
+      × ((feed_client (client auth (CRead m []) b) [] cs).left ≡ (feed_client (client auth (CRead m []) b) [] [ concat cs ]).left)
+      × (client_step (feed_client (client auth (CRead m []) b) [] cs).state CEof
+           ≡ client_step (feed_client (client auth (CRead m []) b) [] [ concat cs ]).state CEof)
+client-partition auth m b cs =
+    let a = client-agree auth m b cs in
+    let d = client-agree auth m b [ concat cs ] in
+    let one : concat [ concat cs ] ≡ concat cs = append-nil (concat cs) in
+    let st : (feed_client (client auth (CRead m []) b) [] cs).state ≡ (feed_client (client auth (CRead m []) b) [] [ concat cs ]).state =
+        a.0 ∙ sym (d.0 ∙ ap (client_after auth m b) one) in
+    let n : (feed_client (client auth (CRead m []) b) [] cs).consumed ≡ (feed_client (client auth (CRead m []) b) [] [ concat cs ]).consumed =
+        a.2 ∙ sym (d.2 ∙ ap (λ w. client_consumed w (parse_response m w)) one) in
+    (st,
+     a.1 ∙ sym (d.1 ∙ ap (λ w. client_acts (parse_response m w)) one),
+     n,
+     a.3 ∙ ap (λ k. drop k (concat cs)) n ∙ sym (d.3 ∙ ap (λ w. drop (feed_client (client auth (CRead m []) b) [] [ concat cs ]).consumed w) one),
+     ap (λ s. client_step s CEof) st)

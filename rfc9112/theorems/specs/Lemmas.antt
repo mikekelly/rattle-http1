@@ -3,5 +3,6 @@ pub mod Stability
 pub mod Suffix
 pub mod Absorb
 pub mod Agree
+pub mod AgreeClient
 pub mod Partition
 pub mod NoDispatch
