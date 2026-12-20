@@ -1,0 +1,141 @@
+-- The client from `client_new`, any run of events (the E-R2 re-review's finding 3). Before its
+-- submit, a new client ignores empty Input and acknowledgements of 0 bytes (idle no-ops); any
+-- other Input, any other acknowledgement and EOF end it (failed or closed), and an unencodable
+-- submit fails it. So along any run of events from a new client, either nothing is ever
+-- delivered, or the run is idle no-ops, then a successful submit of some r, then the rest; and
+-- then what is delivered is what the client after that submit delivers on the rest: at most one
+-- response, completed for r's method by the bytes consumed after the submit.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], cond, eqb, false, length, true, ℕ, ◌&&◌, ◌++◌,
+    ◌∷◌, ◌≡◌, ◌⊎◌, inl, inr
+from std.Bool use false≢true
+from std.Path use ap, refl, subst, sym, ◌∙◌
+from Rattle.rfc9112.specs.Bytes use OUTPUT_MAX
+from Rattle.rfc9112.specs.Message use Malformed, Request, RespComplete, Response, parse_response
+from Rattle.rfc9112.specs.Encode use EncodeError, encode_request
+from Rattle.rfc9112.specs.Engine use
+    Broken, CClosed, CEof, CEvent, CFailed, CInput, CRead, CSubmit, CWritten, Client, Misuse, Unencodable, client,
+    client_fail, client_new, client_open, client_step, ignore_c, step
+from Rattle.rfc9112theorems.specs.Lemmas.Stability use bool-cases
+from Rattle.rfc9112theorems.specs.Lemmas.NoDispatch use delivered
+from Rattle.rfc9112theorems.specs.Lemmas.Events use
+    COnce, client-done-run, client-trace-deliver, client_delivers, client_trace, cuntag,
+    cuntag-client_delivers, deliv_from
+from Rattle.rfc9112theorems.specs.Lemmas.Association use client-submit, client-submit-err, cond-true
+from Rattle.rfc9112theorems.specs.Lemmas.Open use client-open-new
+
+-- The events that a new client ignores: empty Input, and an acknowledgement of 0 bytes.
+abbrev pub noop : CEvent → Bool
+noop (CSubmit _) = false
+noop (CInput []) = true
+noop (CInput (_ ∷ _)) = false
+noop CEof = false
+noop (CWritten k) = eqb k 0
+
+abbrev pub all_noop : List CEvent → Bool
+all_noop [] = true
+all_noop (ev ∷ evs) = noop ev && all_noop evs
+
+pub cond-false : {A : Type 0} (b : Bool) (x y : A) → b ≡ false → cond b x y ≡ y
+cond-false true x y e = absurd (false≢true (sym e))
+cond-false false x y e = refl
+
+-- What a run from a new client delivers: nothing; or the run is idle no-ops pre, then a submit
+-- of r encoded as b, then post, and the run delivers what the client after that submit delivers
+-- on post.
+abbrev pub IdleR : List ℕ → List CEvent → List (Response × List ℕ) → Type 0
+IdleR auth evs l =
+    (l ≡ [])
+      ⊎ ((pre : List CEvent) × (post : List CEvent) × (r : Request) × (b : List ℕ)
+           × (evs ≡ pre ++ (CSubmit r ∷ post)) × (all_noop pre ≡ true) × (encode_request auth r OUTPUT_MAX ≡ Ok b)
+           × (l ≡ client_delivers (client auth (CRead r.method []) b) [] post))
+
+-- After an ignored event, the rest of the run.
+idle-skip : (auth : List ℕ) (ev : CEvent) (evs : List CEvent) → noop ev ≡ true
+    → client_delivers (client_new auth) [] (ev ∷ evs) ≡ client_delivers (client_new auth) [] evs
+    → IdleR auth evs (client_delivers (client_new auth) [] evs)
+    → IdleR auth (ev ∷ evs) (client_delivers (client_new auth) [] (ev ∷ evs))
+idle-skip auth ev evs n d ih =
+    elim ih [
+      inl e ↦ inl (d ∙ e)
+    | inr t ↦ inr (ev ∷ t.0, t.1, t.2, t.3, ap (λ w. ev ∷ w) t.4, ap (λ v. v && all_noop t.0) n ∙ t.5, t.6, d ∙ t.7) ]
+
+idle-submit : (auth : List ℕ) (r : Request) (evs : List CEvent) (res : Result (List ℕ) EncodeError)
+    → encode_request auth r OUTPUT_MAX ≡ res
+    → IdleR auth (CSubmit r ∷ evs) (client_delivers (client_new auth) [] (CSubmit r ∷ evs))
+idle-submit auth r evs (Ok b) e =
+    inr ([], evs, r, b, refl, refl, e, ap (λ R. deliv_from [] (CSubmit r) R evs) (client-submit auth r b e))
+idle-submit auth r evs (Err er) e =
+    inl (ap (λ R. deliv_from [] (CSubmit r) R evs) (client-submit-err auth r er e)
+           ∙ client-done-run (client auth (CFailed Unencodable) []) [] evs refl)
+
+pub client-new-run : (auth : List ℕ) (evs : List CEvent) → IdleR auth evs (client_delivers (client_new auth) [] evs)
+client-new-run auth [] = inl refl
+client-new-run auth (CSubmit r ∷ evs) = idle-submit auth r evs (encode_request auth r OUTPUT_MAX) refl
+client-new-run auth (CInput [] ∷ evs) = idle-skip auth (CInput []) evs refl refl (client-new-run auth evs)
+client-new-run auth (CInput (x ∷ xs) ∷ evs) = inl (client-done-run (client auth (CFailed (Broken Malformed)) []) [] evs refl)
+client-new-run auth (CEof ∷ evs) = inl (client-done-run (client auth CClosed []) [] evs refl)
+client-new-run auth (CWritten k ∷ evs) =
+    elim (bool-cases (eqb k 0)) [
+      inl z ↦
+        idle-skip auth (CWritten k) evs z
+          (ap (λ R. deliv_from [] (CWritten k) R evs)
+             (cond-true (eqb k 0) (ignore_c (client_new auth)) (client_fail (client_new auth) Misuse 0) z))
+          (client-new-run auth evs)
+    | inr z ↦
+        inl (ap (λ R. deliv_from [] (CWritten k) R evs)
+               (cond-false (eqb k 0) (ignore_c (client_new auth)) (client_fail (client_new auth) Misuse 0) z)
+             ∙ client-done-run (client auth (CFailed Misuse) []) [] evs refl) ]
+
+-- **B3 / I-2 (client), any run from a new client.** Along any run of events from `client_new
+-- auth`, in any order: nothing is delivered; or the run is idle no-ops pre (empty Input,
+-- acknowledgements of 0), then a submit of r whose encoding b succeeds, then post — and then at
+-- most one response is delivered, and if one is, it is the response q that z, the bytes
+-- consumed by the Input steps after the submit up to the delivering step, complete for r's
+-- method: `parse_response r.method z ≡ RespComplete q (length z)`.
+pub client-new-once : (auth : List ℕ) (evs : List CEvent)
+    → (client_delivers (client_new auth) [] evs ≡ [])
+      ⊎ ((pre : List CEvent) × (post : List CEvent) × (r : Request) × (b : List ℕ)
+           × (evs ≡ pre ++ (CSubmit r ∷ post)) × (all_noop pre ≡ true) × (encode_request auth r OUTPUT_MAX ≡ Ok b)
+           × (client_delivers (client_new auth) [] evs ≡ client_delivers (client auth (CRead r.method []) b) [] post)
+           × COnce r.method (client_delivers (client_new auth) [] evs))
+client-new-once auth evs =
+    elim (client-new-run auth evs) [
+      inl e ↦ inl e
+    | inr t ↦ inr (t.0, t.1, t.2, t.3, t.4, t.5, t.6, t.7,
+                   subst (COnce t.2.method) (sym t.7) (client-trace-deliver auth t.2.method t.3 t.1)) ]
+
+-- The same for the run's actions: nothing is delivered, or (after idle no-ops and one
+-- successful submit of r) at most one response, which some bytes z complete for r's method.
+pub client-new-trace-once : (auth : List ℕ) (evs : List CEvent)
+    → (delivered (client_trace (client_new auth) evs) ≡ [])
+      ⊎ ((pre : List CEvent) × (post : List CEvent) × (r : Request) × (b : List ℕ)
+           × (evs ≡ pre ++ (CSubmit r ∷ post)) × (all_noop pre ≡ true) × (encode_request auth r OUTPUT_MAX ≡ Ok b)
+           × ((delivered (client_trace (client_new auth) evs) ≡ [])
+              ⊎ ((q : Response) × (z : List ℕ) × (delivered (client_trace (client_new auth) evs) ≡ [ q ])
+                   × (parse_response r.method z ≡ RespComplete q (length z)))))
+client-new-trace-once auth evs =
+    let u = cuntag-client_delivers (client_new auth) [] evs in
+    elim (client-new-once auth evs) [
+      inl e ↦ inl (sym u ∙ ap cuntag e)
+    | inr t ↦ inr (t.0, t.1, t.2, t.3, t.4, t.5, t.6,
+                   elim t.8 [
+                     inl e ↦ inl (sym u ∙ ap cuntag e)
+                   | inr k ↦ inr (k.0, k.1, sym u ∙ ap cuntag k.2, k.3) ]) ]
+
+-- Likewise from every client that `client_open` admits.
+pub client-open-once : (auth : List ℕ) (c : Client) (evs : List CEvent) → client_open auth ≡ Some c
+    → (client_delivers c [] evs ≡ [])
+      ⊎ ((pre : List CEvent) × (post : List CEvent) × (r : Request) × (b : List ℕ)
+           × (evs ≡ pre ++ (CSubmit r ∷ post)) × (all_noop pre ≡ true) × (encode_request auth r OUTPUT_MAX ≡ Ok b)
+           × (client_delivers c [] evs ≡ client_delivers (client auth (CRead r.method []) b) [] post)
+           × COnce r.method (client_delivers c [] evs))
+client-open-once auth c evs o =
+    subst (λ t. (client_delivers t [] evs ≡ [])
+                  ⊎ ((pre : List CEvent) × (post : List CEvent) × (r : Request) × (b : List ℕ)
+                       × (evs ≡ pre ++ (CSubmit r ∷ post)) × (all_noop pre ≡ true) × (encode_request auth r OUTPUT_MAX ≡ Ok b)
+                       × (client_delivers t [] evs ≡ client_delivers (client auth (CRead r.method []) b) [] post)
+                       × COnce r.method (client_delivers t [] evs)))
+      (client-open-new auth c o) (client-new-once auth evs)
