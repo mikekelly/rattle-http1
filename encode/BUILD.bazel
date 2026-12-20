@@ -1,0 +1,15 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+# The HTTP/1.1 encoders (RFC 9112): the serializers, the send predicates, the capacity-first
+# encoders and E's own error responses, each proved equal to the twin (//rfc9112
+# specs/Encode.antt).
+rattle_library(
+    name = "http1_encode",
+    deps = [
+        "//rfc9112",
+        "//types:http1_types",
+        "//wire:http1_wire",
+        "@rattle//library/std",
+    ],
+    visibility = ["//visibility:public"],
+)

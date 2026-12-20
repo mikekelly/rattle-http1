@@ -1,0 +1,12 @@
+-- This crate's own specs: the record of an Outward from its fields. Everything else is the
+-- twin's (//rfc9112 specs/Encode.antt).
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use Bool, List, ℕ
+from Rattle.rfc9112.specs.Encode use Outward
+
+-- The Outward with these fields, in the order of the twin's record.
+abbrev pub outward_of : ℕ → ℕ → List ℕ → ℕ → ℕ → List ℕ → ℕ → Outward
+outward_of closes dates date allows lengths length_value forbidden = record {
+    closes = closes; dates = dates; date = date; allows = allows; lengths = lengths;
+    length_value = length_value; forbidden = forbidden }
