@@ -265,4 +265,5 @@ in full, then restored (reported by the worker who made the change; not rerun by
 | E-R2 S2 (WA) | twin: TE removed from the forbidden names | KATs `te-response`, `req-te-trailers`, `req-te-chunked` |
 | E-R2 S2 (WA) | twin: the request forbidden-field check dropped | KATs `req-trailer`, `req-te-trailers`, `req-te-chunked` |
 | E-R2 B1 (WA) | twin: 205's empty-body conjunct dropped | KAT `205-cl1` |
+| E-R2 S2 for responses (WC) | impl: `connections == closes` dropped from `response_ok_on` | proof: `response_ok_on` goal `returns` |
 | E-R2 B3/B4 (WB) | a false lemma in `Events.antt`; a wrong state in `client-mixed` | the theorem crate refuses both |

@@ -3,8 +3,8 @@
 **Reproduce the last result** (from this repository's root, on the shared host):
 
 ```sh
-tools/b build //...                    # exit 0: every crate, 164 known answers, the theorems, the driver verdict
-sha256sum bazel-bin/cli/http1cli       # 2afc29ac1f8dd431af6d6dbee63f326c9b35ad409391552e91a330e492cacff4
+tools/b build //...                    # exit 0: every crate, 166 known answers, the theorems, the driver verdict
+sha256sum bazel-bin/cli/http1cli       # fa092195c4c65910d6105080df20e148584ed5af82e18cb33cff3f5b6ca1cd30
 python3 -I tests/run_all.py            # 7 of 7 test files pass
 ```
 
@@ -14,10 +14,7 @@ is dispositioned in `docs/REVIEWS.md`, all four blocking items fixed and proved)
 1. Which messages are sendable, characterised syntactically (PLAN M7, request and response): a
    predicate on the fields and encoded size implying `request_send_ok` / `response_send_ok`, in a
    new `rfc9112/theorems/lemmas/Sendable.antt`.
-2. Response Connection options: requests may carry only `Connection: close`; responses must carry
-   it but may carry other options. One conjunct in `response_send_ok` (`Encode.antt`), its
-   implementation in `encode/`, and one more `and-l` in `RoundTrip.antt`.
-3. Client traces in which `submit` is not the first event (they fail or close; not proved).
+2. Client traces in which `submit` is not the first event (they fail or close; not proved).
 
 **Profile change requests.** E-CR1–E-CR3 approved as built in CR-1 (D-H3 extended, D-H4, D-H5;
 I3's `error_response e head date`). **E-CR4 open** (rattle-http `a70bb7c`): PROFILE's generated
@@ -34,7 +31,7 @@ every presented byte up to the end of the message; after `Dispatch`/`Deliver` th
 bytes are the next message's (the engine never reads them). For a HEAD request, `respond` with
 the GET representation (the engine writes the head only). Outgoing requests need
 `Connection: close` (and no other Connection line, no TE or Trailer); responses need one Date,
-`Connection: close` and Allow on 405, and a representation of at most 65,536 bytes with its exact
+`Connection: close` (and no other Connection line) and Allow on 405, and a representation of at most 65,536 bytes with its exact
 Content-Length. Drain the request (acknowledge all of it) before relying on a delivery as proof
 that it was sent: an early response discards unsent request bytes (`Mixed.antt`).
 
