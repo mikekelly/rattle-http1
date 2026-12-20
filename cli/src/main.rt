@@ -1,7 +1,7 @@
-//! A test driver for E (`http1_types`, `http1_wire`, `http1_encode`, `http1_engine`), as a proved
-//! program. It links the libraries into a whole program, whose executable Rattle's verdict
-//! proves to refine its MIR, and calls every public function of the wire, encode and engine
-//! crates on some request. Its own parsing and printing have no functional contract; the tests
+//! A test driver for E (`http1_types`, `http1_wire`, `http1_encode`, `http1_engine`,
+//! `http1_fields`), as a proved program. It links the libraries into a whole program, whose
+//! executable Rattle's verdict proves to refine its MIR, and calls every public function of the
+//! wire, encode, engine and fields crates on some request. Its own parsing and printing have no functional contract; the tests
 //! (`tests/*.py`) check them against expectations written independently and against the
 //! one-event answers.
 //!
@@ -81,6 +81,12 @@
 //! `response_head METHOD BUF E` (`failed KIND` or `ok STATUS REASON FIELDS CL`). CLASS is one of
 //! `tchar`, `fieldchar`, `pathchar`, `abschar`, `authchar`, `schemechar`, `ows`, `digit`,
 //! `hostchar`; ELEMENT `token` or `protocol`; C a decimal below 256.
+//!
+//! Connection-specific fields (RFC 9110 §7.6.1, `http1_fields`). OPTIONS is `-` (none) or
+//! comma-separated bytes.
+//! - `split-fields FIELDS`: `END_TO_END CONNECTION OPTIONS`, the fields of `end_to_end`, those
+//!   of `connection_fields` and the list of `options`;
+//! - `conn-specific OPTIONS NAME`: `connection_specific`, `true`/`false`.
 //!
 //! Empty lines are skipped. At a malformed line it stops, with exit status 2. The input is UTF-8
 //! text: a line that is not valid UTF-8 is an input error, like any other, and gives status 1,
@@ -1028,6 +1034,50 @@ mod engines {
 }
 
 /// The scans and other functions of `http1_wire`, one by one.
+/// RFC 9110 §7.6.1: the commands of `http1_fields`.
+mod connection {
+    use super::{form, text};
+    use http1_types::Field;
+
+    /// OPTIONS: `-` for none, else comma-separated bytes.
+    pub fn options(t: &[u8]) -> Option<Vec<Vec<u8>>> {
+        let mut opts = Vec::new();
+        if text::same(t, b"-") {
+            return Some(opts);
+        }
+        let items = text::split(t, b',');
+        for item in items.as_slice() {
+            opts.push(text::field(item.as_slice())?);
+        }
+        Some(opts)
+    }
+
+    fn push_options(out: &mut Vec<u8>, opts: &[Vec<u8>]) {
+        if opts.is_empty() {
+            out.push(b'-');
+        }
+        let mut first = true;
+        for o in opts {
+            if !first {
+                out.push(b',');
+            }
+            first = false;
+            text::push_field(out, o.as_slice());
+        }
+    }
+
+    /// `split-fields FIELDS`: END_TO_END CONNECTION OPTIONS.
+    pub fn split(fs: &[Field]) -> Vec<u8> {
+        let mut out = Vec::new();
+        form::push_fields(&mut out, http1_fields::end_to_end(fs).as_slice());
+        out.push(b' ');
+        form::push_fields(&mut out, http1_fields::connection_fields(fs).as_slice());
+        out.push(b' ');
+        push_options(&mut out, http1_fields::options(fs).as_slice());
+        out
+    }
+}
+
 mod prim {
     use super::{form, text};
     use http1_types::{ReqHead, RespHead};
@@ -1420,6 +1470,13 @@ fn command(w: &[Vec<u8>]) -> Option<Vec<u8>> {
         let role = engines::role(w[1].as_slice(), w[2].as_slice(), w[3].as_slice())?;
         let msg = text::field(w[4].as_slice())?;
         out = engines::prefixes(&role, msg.as_slice());
+    } else if n == 2 && text::same(name, b"split-fields") {
+        let fs = form::fields(w[1].as_slice())?;
+        out = connection::split(fs.as_slice());
+    } else if n == 3 && text::same(name, b"conn-specific") {
+        let opts = connection::options(w[1].as_slice())?;
+        let field_name = text::field(w[2].as_slice())?;
+        text::push_bool(&mut out, http1_fields::connection_specific(opts.as_slice(), field_name.as_slice()));
     } else if text::same(name, b"prim") {
         out = prim::command(w)?;
     } else {

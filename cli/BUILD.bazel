@@ -8,6 +8,7 @@ rattle_binary(
     deps = [
         "//encode:http1_encode",
         "//engine:http1_engine",
+        "//fields:http1_fields",
         "//rfc9112",
         "//types:http1_types",
         "//wire:http1_wire",

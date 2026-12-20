@@ -11,7 +11,7 @@ import sys
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-TESTS = ["fixtures.py", "framing.py", "limits.py", "engine.py", "scans.py", "differential.py"]
+TESTS = ["fixtures.py", "framing.py", "limits.py", "engine.py", "scans.py", "connection.py", "differential.py"]
 
 
 def main():
