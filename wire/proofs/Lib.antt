@@ -20,14 +20,18 @@ pub mod Steps
 from Rattle.http1_wire.crate.proofs.Steps use
     all_in-step, all_in-done, find-step, find-done, find_crlf-step, find_crlf-done, skip-step, skip-done,
     rskip-step, rskip-done, search-step, search-done, uri-step, slice-step, slice-done-b, slice-done-len, same-lengths, list-continue, add_element-count,
-    fields-step, fields-stop, fields-full, prepend-nil, prepend-line, prepend-err, prepend-done
+    fields-step, fields-stop, fields-full, prepend-nil, prepend-line, prepend-err, prepend-done, request_head-is, request_line-is
 
-from Rattle.http1_wire.crate.needs use fields-returns-else-l-e-goal
+from Rattle.http1_wire.crate.needs use
+    fields-returns-else-l-e-goal, request_head-returns-then-not-version_11-goal, request_head-returns-goal
+from Rattle.http1_wire.crate.proofs.Steps use request_head-fields
+from Rattle.rfc9112.specs.Message use version_then, version_11, HeadRefused, request_head
+use Rattle.rfc9112.specs.Message as msg
 
 pub ruleset default_tactic = (auto, with_elements, elements, append-nil, append_assoc,
     all_in-step, all_in-done, find-step, find-done, find_crlf-step, find_crlf-done, skip-step, skip-done,
     rskip-step, rskip-done, search-step, search-done, uri-step, slice-step, slice-done-b, slice-done-len, same-lengths, list-continue, add_element-count,
-    fields-step, fields-stop, fields-full, prepend-nil, prepend-line, prepend-err, prepend-done,
+    fields-step, fields-stop, fields-full, prepend-nil, prepend-line, prepend-err, prepend-done, request_head-is, request_line-is,
     drop_next, drop-length, drop_of_length-le)
 
 
@@ -37,3 +41,41 @@ fields-returns-else-l-e known =
         elim known.not-then-l-e.branch [ inl way ↦ omega (way.if-l-e.is) | inr way ↦ omega (way.if-e.is) ] in
     let stop = fields-stop known.args.buf.now known.args.e known.lines.l known.lines.room le in
     sym (known.lines.invariant.0 ∙ ap (prepend known.lines.out) stop ∙ prepend-done known.lines.out)
+
+pub request_head-returns-then-not-version_11 {𝓁} : request_head-returns-then-not-version_11-goal {𝓁}
+request_head-returns-then-not-version_11 known =
+    let A = known.args.auth.now in
+    let B = known.args.buf.now in
+    let s1 = known.find-s1.result in
+    let s2 = known.find-s2.result in
+    let base = request_head-fields A B known.args.e known.find_crlf-l0.result s1 s2
+        known.find_crlf-l0.ensures.value known.find-s1.ensures.value known.find-s2.ensures.value
+        (sym known.request_line_ok.ensures.value ∙ known.if-not-request_line_ok.is) known.if-s2.is known.if-l0.is in
+    let fe = sym known.fields.ensures.value ∙ known.in-Ok.is in
+    let ve = sym known.version_11.ensures.value ∙ known.if-not-version_11.is in
+    sym (base ∙ ap (version_then A B s1 s2 (version_11 B (s2 + 1))) fe ∙ ap (λ v. version_then A B s1 s2 v (Ok known.in-Ok.field-0)) ve)
+
+pub request_head-returns {𝓁} : request_head-returns-goal {𝓁}
+request_head-returns known =
+    let A = known.args.auth.now in
+    let B = known.args.buf.now in
+    let s1 = known.find-s1.result in
+    let s2 = known.find-s2.result in
+    let base = request_head-fields A B known.args.e known.find_crlf-l0.result s1 s2
+        known.find_crlf-l0.ensures.value known.find-s1.ensures.value known.find-s2.ensures.value
+        (sym known.request_line_ok.ensures.value ∙ known.if-not-request_line_ok.is) known.if-s2.is known.if-l0.is in
+    elim known.match-fields.branch [
+      | inl way ↦
+          way.value-is ∙ ap HeadRefused way.fault_code.ensures.value
+            ∙ sym (ap (version_then A B s1 s2 (version_11 B (s2 + 1))) (sym known.fields.ensures.value ∙ way.in-Err.is))
+            ∙ sym base
+      | inr way ↦
+          let fs = way.in-Ok.field-0 in
+          let ve = sym way.version_11.ensures.value ∙ way.if-not-version_11.is in
+          let se = way.summarize-s.ensures.value ∙ ap msg.summarize way.deref.ensures.value in
+          way.value-is ∙ way.request_checks.ensures.value
+            ∙ ap (msg.request_checks A B s1 s2 fs) se
+            ∙ sym (ap (λ v. version_then A B s1 s2 v (Ok fs)) ve)
+            ∙ sym (ap (version_then A B s1 s2 (version_11 B (s2 + 1))) (sym known.fields.ensures.value ∙ way.in-Ok.is))
+            ∙ sym base
+    ]

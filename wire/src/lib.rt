@@ -11,7 +11,7 @@
 #![total]
 
 use core::marker::Model;
-use http1_types::{Class, Field};
+use http1_types::{Class, Code, Field, Method, ReqHead, ReqOutcome, Request};
 
 ghost { use Rattle.rfc9112.specs.Bytes as bytes };
 ghost { use Rattle.rfc9112.specs.Message as msg };
@@ -674,4 +674,274 @@ pub fn summarize(fs: &[Field]) -> Summary
         s = note(s, f);
     }
     s
+}
+
+/// RFC 9112 §6.3 rule 4, §7.1: a valid Transfer-Encoding list whose last coding is chunked,
+/// and chunked only once.
+fn te_ok(i: ListInfo) -> bool
+    ensures { result ≡ msg.te_ok i }
+{
+    i.ok && i.chunked == 1 && i.last
+}
+
+/// The Content-Length value (0 when there is none), capped at 65,537.
+fn body_length(s: &Summary) -> usize
+    ensures { result ≡ msg.body_length s.now }
+{
+    if s.lengths == 0 { 0 } else { decimal(&s.length_value) }
+}
+
+/// Content-Length with Transfer-Encoding; a repeated or non-1*DIGIT Content-Length; an invalid
+/// Transfer-Encoding.
+fn framing_invalid(s: &Summary) -> bool
+    ensures { result ≡ msg.framing_invalid s.now }
+{
+    (0 < s.lengths && 0 < s.codings) || 1 < s.lengths || (s.lengths == 1 && !length_syntax(&s.length_value))
+        || (0 < s.codings && !te_ok(s.te))
+}
+
+/// "HTTP/", "GET", "HEAD", "POST", "CONNECT", "OPTIONS", "HEAD ".
+const HTTP_SLASH: [u8; 5] = [72, 84, 84, 80, 47];
+const GET_LIT: [u8; 3] = [71, 69, 84];
+const HEAD_LIT: [u8; 4] = [72, 69, 65, 68];
+const POST_LIT: [u8; 4] = [80, 79, 83, 84];
+const CONNECT_LIT: [u8; 7] = [67, 79, 78, 78, 69, 67, 84];
+const OPTIONS_LIT: [u8; 7] = [79, 80, 84, 73, 79, 78, 83];
+const HEAD_SP: [u8; 5] = [72, 69, 65, 68, 32];
+
+/// The bytes begin with "HEAD ": an unambiguous HEAD.
+pub fn head_prefix(buf: &[u8]) -> bool
+    ensures { result ≡ msg.head_prefix buf.now }
+{
+    same_at(buf, 0, &HEAD_SP)
+}
+
+/// RFC 9112 §2.3: `[a, b)` is "HTTP/" DIGIT "." DIGIT.
+fn version_ok(buf: &[u8], a: usize, b: usize) -> bool
+    ensures { result ≡ msg.version_ok buf.now a b }
+{
+    let n: usize = if a < b { b - a } else { 0 };
+    n == 8 && same_at(buf, a, &HTTP_SLASH) && is_digit(byte_off(buf, a, 5)) && byte_off(buf, a, 6) == 46
+        && is_digit(byte_off(buf, a, 7))
+}
+
+/// The version beginning at `a` is 1.1.
+fn version_11(buf: &[u8], a: usize) -> bool
+    ensures { result ≡ msg.version_11 buf.now a }
+{
+    byte_off(buf, a, 5) == 49 && byte_off(buf, a, 7) == 49
+}
+
+/// RFC 9112 §3: the request line `[0, l0)`, its first two SP at `s1` and `s2`.
+fn request_line_ok(buf: &[u8], l0: usize, s1: usize, s2: usize) -> bool
+    ensures { result ≡ msg.request_line_ok buf.now l0 s1 s2 }
+{
+    s2 < l0 && 0 < s1 && s1 < s2 && s1 + 1 < s2 && all_in(Class::Tchar, buf, 0, s1) && version_ok(buf, s2 + 1, l0)
+}
+
+/// RFC 9110 §9.1: the method `[0, s1)`, if it is one of the profile's.
+fn method_of(buf: &[u8], s1: usize) -> Option<Method>
+    ensures { result ≡ msg.method_of buf.now s1 }
+{
+    if is_lit(buf, 0, s1, &GET_LIT) {
+        return Some(Method::Get);
+    }
+    if is_lit(buf, 0, s1, &HEAD_LIT) {
+        return Some(Method::Head);
+    }
+    if is_lit(buf, 0, s1, &POST_LIT) {
+        return Some(Method::Post);
+    }
+    None
+}
+
+/// The forms of request-target (`msg.Form`).
+#[derive(Clone, Copy)]
+enum Form {
+    Origin,
+    Asterisk,
+    Authority,
+    Absolute,
+    BadTarget,
+}
+
+impl Model for Form {
+    ghost Value = { msg.Form };
+    ghost Origin = { msg.Origin };
+    ghost Asterisk = { msg.Asterisk };
+    ghost Authority = { msg.Authority };
+    ghost Absolute = { msg.Absolute };
+    ghost BadTarget = { msg.BadTarget };
+}
+
+/// uri-host ":" port, ending in ":" 1*DIGIT.
+fn authority_ok(buf: &[u8], a: usize, b: usize) -> bool
+    ensures { result ≡ msg.authority_ok buf.now a b }
+{
+    let r = rskip(Class::Digit, buf, a, b);
+    uri_ok(Class::AuthChar, buf, a, b) && r < b && a < r && byte_at(buf, r - 1) == 58
+}
+
+/// scheme ":" then URI bytes.
+fn absolute_ok(buf: &[u8], a: usize, b: usize) -> bool
+    ensures { result ≡ msg.absolute_ok buf.now a b }
+{
+    let c = find(58, buf, a, b);
+    is_alpha(byte_at(buf, a)) && c < b && all_in(Class::SchemeChar, buf, a, c) && uri_ok(Class::AbsChar, buf, c + 1, b)
+}
+
+/// RFC 9112 §3.2: the form of the target `[a, b)` of a request whose method is `[0, s1)`.
+fn target_form(buf: &[u8], s1: usize, a: usize, b: usize) -> Form
+    ensures { result ≡ msg.target_form buf.now s1 a b }
+{
+    if is_lit(buf, 0, s1, &CONNECT_LIT) {
+        return if authority_ok(buf, a, b) { Form::Authority } else { Form::BadTarget };
+    }
+    if byte_at(buf, a) == 47 {
+        return if uri_ok(Class::PathChar, buf, a, b) { Form::Origin } else { Form::BadTarget };
+    }
+    let n: usize = if a < b { b - a } else { 0 };
+    if n == 1 && byte_at(buf, a) == 42 {
+        return if is_lit(buf, 0, s1, &OPTIONS_LIT) { Form::Asterisk } else { Form::BadTarget };
+    }
+    if absolute_ok(buf, a, b) { Form::Absolute } else { Form::BadTarget }
+}
+
+fn is_bad(f: Form) -> bool
+    ensures { result ≡ msg.is_bad f }
+{
+    match f {
+        Form::BadTarget => true,
+        Form::Origin => false,
+        Form::Asterisk => false,
+        Form::Authority => false,
+        Form::Absolute => false,
+    }
+}
+
+fn is_origin(f: Form) -> bool
+    ensures { result ≡ msg.is_origin f }
+{
+    match f {
+        Form::Origin => true,
+        Form::Asterisk => false,
+        Form::Authority => false,
+        Form::Absolute => false,
+        Form::BadTarget => false,
+    }
+}
+
+fn fault_code(f: Fault) -> Code
+    ensures { result ≡ msg.fault_code f }
+{
+    match f {
+        Fault::Invalid => Code::BadRequest,
+        Fault::Oversize => Code::FieldsTooLarge,
+    }
+}
+
+/// Stages 2–4 (PLAN §3 rows 7–16) for a head whose field lines are all valid.
+fn request_checks(auth: &[u8], buf: &[u8], s1: usize, s2: usize, fs: Vec<Field>, s: Summary) -> ReqHead
+    requires { s1 < s2 }
+    ensures { result ≡ msg.request_checks auth.now buf.now s1 s2 fs s }
+{
+    let form = target_form(buf, s1, s1 + 1, s2);
+    if is_bad(form) {
+        return ReqHead::Refused(Code::BadRequest);
+    }
+    if !(s.hosts == 1) || !same(&s.host, auth) {
+        return ReqHead::Refused(Code::BadRequest);
+    }
+    if framing_invalid(&s) {
+        return ReqHead::Refused(Code::BadRequest);
+    }
+    if !(s.conn_ok && s.expect_ok && s.upgrade_ok) {
+        return ReqHead::Refused(Code::BadRequest);
+    }
+    match method_of(buf, s1) {
+        None => ReqHead::Refused(Code::NotImplemented),
+        Some(m) => {
+            if !is_origin(form) {
+                return ReqHead::Refused(Code::NotImplemented);
+            }
+            if 0 < s.codings || 0 < s.expects || 0 < s.upgrades {
+                return ReqHead::Refused(Code::NotImplemented);
+            }
+            let cl = body_length(&s);
+            if 65536 < cl {
+                return ReqHead::Refused(Code::ContentTooLarge);
+            }
+            ReqHead::Ok(m, slice(buf, s1 + 1, s2), fs, cl)
+        }
+    }
+}
+
+/// The request head `[0, e)` that a server with configured authority `auth` reads: refused
+/// with a code, or the method, target, field lines and body length (PLAN §3, stages 1–4).
+pub fn request_head(auth: &[u8], buf: &[u8], e: usize) -> ReqHead
+    ensures { result ≡ msg.request_head auth.now buf.now e }
+{
+    let l0 = find_crlf(buf, 0, e);
+    let s1 = find(32, buf, 0, l0);
+    if l0 <= s1 {
+        return ReqHead::Refused(Code::BadRequest);
+    }
+    let s2 = find(32, buf, s1 + 1, l0);
+    if !request_line_ok(buf, l0, s1, s2) {
+        return ReqHead::Refused(Code::BadRequest);
+    }
+    if 2048 < s2 - (s1 + 1) {
+        return ReqHead::Refused(Code::UriTooLong);
+    }
+    if 2100 < l0 {
+        return ReqHead::Refused(Code::BadRequest);
+    }
+    match fields(buf, l0, e) {
+        Err(f) => ReqHead::Refused(fault_code(f)),
+        Ok(fs) => {
+            if !version_11(buf, s2 + 1) {
+                return ReqHead::Refused(Code::NotImplemented);
+            }
+            let s = summarize(&fs);
+            request_checks(auth, buf, s1, s2, fs, s)
+        }
+    }
+}
+
+/// **The request twin.** What a server with configured authority `auth` reads from `buf`, the
+/// bytes received so far: incomplete, refused (with whether the bytes begin "HEAD "), or a
+/// complete request and how many bytes it takes.
+pub fn parse_request(auth: &[u8], buf: &[u8]) -> ReqOutcome
+    ensures { result ≡ msg.parse_request auth.now buf.now }
+{
+    match head_end(buf) {
+        None => {
+            if 8192 <= buf.len() {
+                ReqOutcome::Refused(Code::FieldsTooLarge, head_prefix(buf))
+            } else {
+                ReqOutcome::Incomplete
+            }
+        }
+        Some(e) => match request_head(auth, buf, e) {
+            ReqHead::Refused(c) => ReqOutcome::Refused(c, head_prefix(buf)),
+            ReqHead::Ok(m, t, fs, cl) => {
+                if cl <= buf.len() && e <= buf.len() - cl {
+                    let body = slice(buf, e, e + cl);
+                    ReqOutcome::Complete(Request { method: m, target: t, fields: fs, body: body }, e + cl)
+                } else {
+                    ReqOutcome::Incomplete
+                }
+            }
+        },
+    }
+}
+
+/// The same at EOF: an incomplete request is truncated, never complete.
+pub fn parse_request_eof(auth: &[u8], buf: &[u8]) -> ReqOutcome
+    ensures { result ≡ msg.parse_request_eof auth.now buf.now }
+{
+    match parse_request(auth, buf) {
+        ReqOutcome::Incomplete => ReqOutcome::Truncated,
+        other => other,
+    }
 }

@@ -11,7 +11,8 @@ from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_next
 from std.Path use ap, subst, sym, ◌∙◌
 from std.Bool use and-false
 from std.List use append_assoc, append-nil
-from Rattle.rfc9112.specs.Message use Fault, Field, Oversize, fields_n, field_line, with_line
+from Rattle.rfc9112.specs.Message use Fault, Field, Oversize, fields_n, field_line, with_line, request_head, request_line,
+    request_line_ok, version_then, version_11, fields, HeadRefused, BadRequest, UriTooLong, ReqHead
 from Rattle.http1_wire.specs use prepend
 from Rattle.rfc9112.specs.Bytes use
     Class, all_in_n, byte_at, crlf_at, ends_head, find_n, find_crlf_n, in_class, rskip_n, search_n, skip_n, uri_n,
@@ -185,3 +186,40 @@ prepend-err out f r = refl
 
 pub prepend-done : (out : List Field) → prepend out (Ok []) ≡ Ok out
 prepend-done out = ap Ok (append-nil out)
+
+pub request_head-is : (auth buf : List ℕ) (e l0 s1 s2 : ℕ) →
+    l0 ≡ find_crlf buf 0 e → s1 ≡ find 32 buf 0 l0 → s2 ≡ find 32 buf (s1 + 1) l0 →
+    request_head auth buf e ≡ request_line auth buf e l0 s1 s2
+request_head-is auth buf e l0 s1 s2 el es1 es2 =
+    let k : suc s1 ≡ s1 + 1 = omega in
+    ap (λ l. request_line auth buf e l (find 32 buf 0 l) (find 32 buf (suc (find 32 buf 0 l)) l)) (sym el)
+      ∙ ap (λ a. request_line auth buf e l0 a (find 32 buf (suc a) l0)) (sym es1)
+      ∙ ap (λ a. request_line auth buf e l0 s1 (find 32 buf a l0)) k
+      ∙ ap (λ b. request_line auth buf e l0 s1 b) (sym es2)
+
+pub request_line-is : (auth buf : List ℕ) (e l0 s1 s2 : ℕ) →
+    request_line auth buf e l0 s1 s2
+      ≡ cond (not (request_line_ok buf l0 s1 s2)) (HeadRefused BadRequest)
+          (cond (ltb 2048 (s2 - (s1 + 1))) (HeadRefused UriTooLong)
+            (cond (ltb 2100 l0) (HeadRefused BadRequest)
+              (version_then auth buf s1 s2 (version_11 buf (s2 + 1)) (fields buf l0 e))))
+request_line-is auth buf e l0 s1 s2 =
+    let k1 : suc s1 ≡ s1 + 1 = omega in
+    let k2 : suc s2 ≡ s2 + 1 = omega in
+    ap (λ a. cond (not (request_line_ok buf l0 s1 s2)) (HeadRefused BadRequest)
+          (cond (ltb 2048 (s2 - a)) (HeadRefused UriTooLong)
+            (cond (ltb 2100 l0) (HeadRefused BadRequest)
+              (version_then auth buf s1 s2 (version_11 buf (suc s2)) (fields buf l0 e))))) k1
+      ∙ ap (λ a. cond (not (request_line_ok buf l0 s1 s2)) (HeadRefused BadRequest)
+          (cond (ltb 2048 (s2 - (s1 + 1))) (HeadRefused UriTooLong)
+            (cond (ltb 2100 l0) (HeadRefused BadRequest)
+              (version_then auth buf s1 s2 (version_11 buf a) (fields buf l0 e))))) k2
+
+pub request_head-fields : (auth buf : List ℕ) (e l0 s1 s2 : ℕ) →
+    l0 ≡ find_crlf buf 0 e → s1 ≡ find 32 buf 0 l0 → s2 ≡ find 32 buf (s1 + 1) l0 →
+    request_line_ok buf l0 s1 s2 ≡ true → s2 - (s1 + 1) ≤ 2048 → l0 ≤ 2100 →
+    request_head auth buf e ≡ version_then auth buf s1 s2 (version_11 buf (s2 + 1)) (fields buf l0 e)
+request_head-fields auth buf e l0 s1 s2 el es1 es2 ok u l =
+    let t1 : ltb 2048 (s2 - (s1 + 1)) ≡ false = grind in
+    let t2 : ltb 2100 l0 ≡ false = grind in
+    request_head-is auth buf e l0 s1 s2 el es1 es2 ∙ request_line-is auth buf e l0 s1 s2 ∙ rw (ok, t1, t2) refl
