@@ -20,6 +20,7 @@ from fixtures import REQUESTS, RESPONSES  # noqa: E402
 
 SEED = 20261220  # public seed of the random partitions
 PARTITIONS = 12  # random partitions per fixture
+EVENT_PARTITIONS = 6  # random partitions per small fixture, through the full event answers
 SMALL = 200  # every three-way split up to this length; above, a stride giving about 50 positions
 
 REASONS = {400: b"Bad Request", 413: b"Content Too Large", 414: b"URI Too Long",
@@ -129,7 +130,7 @@ def main():
     t = Tally("framing")
     rng = random.Random(SEED)
     lines, wants, labels = [], [], []
-    counts = {"two-way": 0, "three-way": 0, "random": 0, "eof": 0}
+    counts = {"two-way": 0, "three-way": 0, "random": 0, "eof": 0, "events": 0}
     for name, server, role, msg, full, exp in fixtures():
         n = len(full)
         whole, d, outcome = (server_want if server else client_want)(msg, exp, n)
@@ -141,6 +142,22 @@ def main():
             lines.append(f"client {hx(AUTH)} submit={m}/2f/{fx(trimmed([(b'Connection', b'close')]))}/- in={hx(full)} left")
         wants.append(("one-Input", whole))
         labels.append(f"one-Input {name}")
+        # Random partitions of the small ones through the full `server`/`client` answers: before
+        # the decision each step consumes its whole chunk with one NeedInput (PLAN §5, input
+        # ownership); one step decides; every later step consumes nothing and acts not at all.
+        if n <= SMALL:
+            for _ in range(EVENT_PARTITIONS):
+                cuts = sorted(rng.randrange(n + 1) for _ in range(rng.randrange(1, 6)))
+                chunks = [full[x:y] for x, y in zip([0] + cuts, cuts + [n])]
+                ev = " ".join(f"in={hx(c)}" for c in chunks)
+                if server:
+                    lines.append(f"{role} {ev} left")
+                else:
+                    m = role.split(" ")[2]
+                    lines.append(f"client {hx(AUTH)} submit={m}/2f/{fx(trimmed([(b'Connection', b'close')]))}/- {ev} left")
+                wants.append(("events", whole, [len(c) for c in chunks], server))
+                labels.append(f"events {name} {cuts}")
+                counts["events"] += 1
         # Every two-way split.
         lines.append(f"splits {role} {hx(full)}")
         wants.append(" ".join([whole] * (n + 1)))
@@ -168,6 +185,24 @@ def main():
         counts["eof"] += n + 1
     got = answers(lines)
     for label, line, want, g in zip(labels, lines, wants, got):
+        if isinstance(want, tuple) and want[0] == "events":
+            _, whole, sizes, server = want
+            w = g.split(" ")
+            steps, left = (w[:-1] if server else w[1:-1]), w[-1]
+            acts, total, decided, ok = [], 0, False, len(steps) == len(sizes)
+            for step, size in zip(steps, sizes):
+                p = step.split(";")
+                total += int(p[0])
+                if decided:
+                    ok = ok and p == ["0"]
+                elif p[1:] == ["need"]:
+                    ok = ok and int(p[0]) == size
+                else:
+                    decided = True
+                    acts += [a for a in p[1:] if a != "need"]
+            got_summary = summary_of_step(";".join([str(total)] + acts), left)
+            t.check(label, (True, whole), (ok, got_summary), f"{line[:120]} -> {g[:200]}")
+            continue
         if isinstance(want, tuple):
             w = g.split(" ")
             t.check(label, want[1], summary_of_step(w[-2], w[-1]), "the full answer reduced to a summary")
@@ -181,7 +216,8 @@ def main():
             t.check(label, want, g)
     t.note(f"two-way splits {counts['two-way']}, three-way splits {counts['three-way']} (stride 1 up to "
            f"{SMALL} bytes, else about 50 positions), random partitions {counts['random']} (seed {SEED}, "
-           f"1-8 cuts, empty fragments allowed), EOF positions {counts['eof']}")
+           f"1-8 cuts, empty fragments allowed), EOF positions {counts['eof']}, random partitions through the "
+           f"full event answers {counts['events']} (same seed, 1-5 cuts)")
     concatenation(t)
     t.done()
 
