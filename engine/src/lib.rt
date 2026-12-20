@@ -1,0 +1,707 @@
+//! The I3 sans-IO engines of HTTP/1.1 (rattle-http INTERFACES.md "I3. Sans-IO engines", HTTP
+//! part): the server and the client of one connection, one request each.
+//!
+//! Every type has a `Model` equal to the twin's (`//rfc9112` `specs/Engine.antt`, `eng`), and
+//! every event is an exact equation with the twin's step function: the new state and the step
+//! that a call returns are `eng.server_step` (or `eng.client_step`) of the old state and the
+//! event. The transitions are by-value functions of the state's parts; each public method takes
+//! its state out of `self`, steps it and puts the new state back.
+
+#![targets("x86_64-linux")]
+#![total]
+
+use core::marker::Model;
+use core::mem;
+use http1_encode::{encode_request, encode_response, error_response};
+use http1_types::{Code, Failure, Field, Method, ReqHead, Request, RespHead, Response};
+use http1_wire::{auth_shape, ends_head, head_prefix, imf_shape, request_head, response_head};
+
+ghost { use Rattle.rfc9112.specs.Engine as eng };
+ghost { use Rattle.rfc9112.specs.Message as msg };
+
+/// Why an engine failed (`eng.Reason`).
+#[derive(Clone, Copy)]
+pub enum Reason {
+    Refusal(Code),
+    Broken(Failure),
+    Misuse,
+    Unencodable,
+}
+
+impl Model for Reason {
+    ghost Value = { eng.Reason };
+    ghost Refusal = { λ c. eng.Refusal c };
+    ghost Broken = { λ f. eng.Broken f };
+    ghost Misuse = { eng.Misuse };
+    ghost Unencodable = { eng.Unencodable };
+}
+
+/// I3's actions (`eng.Action`).
+#[derive(Drop)]
+pub enum Action {
+    NeedInput,
+    Write(usize),
+    Dispatch(Request),
+    Deliver(Response),
+    Close,
+    Fail(Reason),
+}
+
+impl Model for Action {
+    ghost Value = { eng.Action };
+    ghost NeedInput = { eng.NeedInput };
+    ghost Write = { λ n. eng.Write n };
+    ghost Dispatch = { λ r. eng.Dispatch r };
+    ghost Deliver = { λ r. eng.Deliver r };
+    ghost Close = { eng.Close };
+    ghost Fail = { λ r. eng.Fail r };
+}
+
+/// What one step reports: the bytes of the presented input that it consumed, and its actions.
+#[derive(Drop)]
+pub struct Step {
+    pub consumed: usize,
+    pub actions: Vec<Action>,
+}
+
+impl Model for Step {
+    ghost Value = { eng.Step };
+    ghost Step = { λ consumed actions. eng.step consumed actions };
+}
+
+/// The server's phase (`eng.SPhase`).
+#[derive(Drop)]
+pub enum SPhase {
+    Read(Vec<u8>),
+    Body(Method, Vec<u8>, Vec<Field>, usize, Vec<u8>),
+    Dispatched(Method),
+    Responding,
+    Failed(Reason),
+    Closed,
+}
+
+impl Model for SPhase {
+    ghost Value = { eng.SPhase };
+    ghost Read = { λ h. eng.SRead h };
+    ghost Body = { λ m t fs cl b. eng.SBody m t fs cl b };
+    ghost Dispatched = { λ m. eng.SDispatched m };
+    ghost Responding = { eng.SResponding };
+    ghost Failed = { λ r. eng.SFailed r };
+    ghost Closed = { eng.SClosed };
+}
+
+/// The server of one connection: its configuration (the authority that Host must equal, the
+/// connection's IMF-fixdate), its phase and its output queue.
+#[derive(Drop)]
+pub struct Server {
+    auth: Vec<u8>,
+    date: Vec<u8>,
+    phase: SPhase,
+    out: Vec<u8>,
+}
+
+impl Model for Server {
+    ghost Value = { eng.Server };
+    ghost Server = { λ auth date phase out. eng.server auth date phase out };
+}
+
+/// The client's phase (`eng.CPhase`).
+#[derive(Drop)]
+pub enum CPhase {
+    Idle,
+    Read(Method, Vec<u8>),
+    Body(Method, u16, Vec<u8>, Vec<Field>, usize, Vec<u8>),
+    Done,
+    Failed(Reason),
+    Closed,
+}
+
+impl Model for CPhase {
+    ghost Value = { eng.CPhase };
+    ghost Idle = { eng.CIdle };
+    ghost Read = { λ m h. eng.CRead m h };
+    ghost Body = { λ m st reason fs cl b. eng.CBody m st reason fs cl b };
+    ghost Done = { eng.CDone };
+    ghost Failed = { λ r. eng.CFailed r };
+    ghost Closed = { eng.CClosed };
+}
+
+/// The client of one connection: its authority (the Host it sends), its phase and its output
+/// queue (the request).
+#[derive(Drop)]
+pub struct Client {
+    auth: Vec<u8>,
+    phase: CPhase,
+    out: Vec<u8>,
+}
+
+impl Model for Client {
+    ghost Value = { eng.Client };
+    ghost Client = { λ auth phase out. eng.client auth phase out };
+}
+
+// ---- Helpers
+
+/// `out` with `xs` appended.
+fn put(out: &mut Vec<u8>, xs: &[u8])
+    ensures { out.new ≡ out.old ++ xs.now }
+{
+    'copy: for &x in xs {
+        out.push(x);
+    }
+}
+
+/// A copy of `v`.
+fn copy(v: &[u8]) -> Vec<u8>
+    ensures { result ≡ v.now }
+{
+    let mut out: Vec<u8> = Vec::new();
+    put(&mut out, v);
+    out
+}
+
+/// `drop k v`, as a new vector.
+fn dropped(v: &[u8], k: usize) -> Vec<u8>
+    ensures { result ≡ drop k v.now }
+{
+    if k <= v.len() {
+        copy(&v[k..])
+    } else {
+        Vec::new()
+    }
+}
+
+fn is_head(m: Method) -> bool
+    ensures { result ≡ msg.is_head m }
+{
+    match m {
+        Method::Get => false,
+        Method::Head => true,
+        Method::Post => false,
+    }
+}
+
+fn none() -> Vec<Action>
+    ensures { result ≡ [] }
+{
+    Vec::new()
+}
+
+fn one(a: Action) -> Vec<Action>
+    ensures { result ≡ [ a ] }
+{
+    let mut v: Vec<Action> = Vec::new();
+    v.push(a);
+    v
+}
+
+fn two(a: Action, b: Action) -> Vec<Action>
+    ensures { result ≡ [ a, b ] }
+{
+    let mut v: Vec<Action> = Vec::new();
+    v.push(a);
+    v.push(b);
+    v
+}
+
+/// The presented bytes appended to the head `h`, one at a time, until one completes the head or
+/// the head reaches HEAD_MAX bytes: how many bytes were taken.
+fn absorb(h: &mut Vec<u8>, buf: &[u8]) -> usize
+    ensures { (h.new, result) ≡ eng.absorb h.old buf.now }
+    ensures bound { result ≤ length buf.now }
+{
+    let mut i: usize = 0;
+    'take: for &x in buf {
+        h.push(x);
+        i += 1;
+        let n = h.len();
+        if ends_head(h.as_slice(), n) || 8192 <= n {
+            return i;
+        }
+    }
+    i
+}
+
+/// The bytes that the body `b` of `cl` bytes still takes from `rest`: `eng.body_take`.
+fn body_take(cl: usize, b: &[u8], rest: &[u8]) -> usize
+    ensures { result ≡ eng.body_take cl b.now rest.now }
+{
+    let need = if b.len() < cl { cl - b.len() } else { 0 };
+    let n = rest.len();
+    if need < n { need } else { n }
+}
+
+// ---- The server
+
+/// `eng.refuse`: queue E's error response, fail.
+fn refuse(auth: Vec<u8>, date: Vec<u8>, c: Code, head: bool, taken: usize) -> (Server, Step)
+    ensures { result ≡ eng.refuse (eng.server auth date eng.SClosed []) c head taken }
+{
+    let out = error_response(c, head, &date);
+    let n = out.len();
+    (Server { auth, date, phase: SPhase::Failed(Reason::Refusal(c)), out },
+     Step { consumed: taken, actions: two(Action::Fail(Reason::Refusal(c)), Action::Write(n)) })
+}
+
+/// `eng.server_body`, on the bytes of `buf` after the first `taken`.
+fn server_body(auth: Vec<u8>, date: Vec<u8>, out: Vec<u8>, m: Method, t: Vec<u8>, fs: Vec<Field>, cl: usize,
+    mut b: Vec<u8>, buf: &[u8], taken: usize) -> (Server, Step)
+    requires { taken ≤ length buf.now }
+    ensures { result ≡ eng.server_body (eng.server auth date eng.SClosed out) m t fs cl b (drop taken buf.now) taken }
+{
+    let rest = &buf[taken..];
+    let k = body_take(cl, &b, rest);
+    put(&mut b, &rest[..k]);
+    let consumed = taken + k;
+    if b.len() == cl {
+        (Server { auth, date, phase: SPhase::Dispatched(m), out },
+         Step { consumed, actions: one(Action::Dispatch(Request { method: m, target: t, fields: fs, body: b })) })
+    } else {
+        (Server { auth, date, phase: SPhase::Body(m, t, fs, cl, b), out },
+         Step { consumed, actions: one(Action::NeedInput) })
+    }
+}
+
+/// `eng.server_read`: the read phase on `buf`, the head so far being `h`.
+fn server_read(auth: Vec<u8>, date: Vec<u8>, out: Vec<u8>, mut h: Vec<u8>, buf: &[u8]) -> (Server, Step)
+    ensures { result ≡ eng.server_read (eng.server auth date (eng.SRead h) out) h buf.now }
+{
+    let taken = absorb(&mut h, buf);
+    let e = h.len();
+    if ends_head(&h, e) {
+        let p = head_prefix(&h);
+        match request_head(&auth, &h, e) {
+            ReqHead::Refused(c) => refuse(auth, date, c, p, taken),
+            ReqHead::Ok(m, t, fs, cl) => server_body(auth, date, out, m, t, fs, cl, Vec::new(), buf, taken),
+        }
+    } else if 8192 <= e {
+        let p = head_prefix(&h);
+        refuse(auth, date, Code::FieldsTooLarge, p, taken)
+    } else {
+        (Server { auth, date, phase: SPhase::Read(h), out }, Step { consumed: taken, actions: one(Action::NeedInput) })
+    }
+}
+
+/// `eng.server_fail`: a failure with nothing queued.
+fn server_fail(auth: Vec<u8>, date: Vec<u8>, r: Reason) -> (Server, Step)
+    ensures { result ≡ eng.server_fail (eng.server auth date eng.SClosed []) r }
+{
+    (Server { auth, date, phase: SPhase::Failed(r), out: Vec::new() },
+     Step { consumed: 0, actions: two(Action::Fail(r), Action::Close) })
+}
+
+fn server_input(s: Server, buf: &[u8]) -> (Server, Step)
+    ensures { result ≡ eng.server_step s (eng.SInput buf.now) }
+{
+    let Server { auth, date, phase, out } = s;
+    match phase {
+        SPhase::Read(h) => server_read(auth, date, out, h, buf),
+        SPhase::Body(m, t, fs, cl, b) => server_body(auth, date, out, m, t, fs, cl, b, buf, 0),
+        SPhase::Dispatched(m) =>
+            (Server { auth, date, phase: SPhase::Dispatched(m), out }, Step { consumed: 0, actions: none() }),
+        SPhase::Responding =>
+            (Server { auth, date, phase: SPhase::Responding, out }, Step { consumed: 0, actions: none() }),
+        SPhase::Failed(r) =>
+            (Server { auth, date, phase: SPhase::Failed(r), out }, Step { consumed: 0, actions: none() }),
+        SPhase::Closed =>
+            (Server { auth, date, phase: SPhase::Closed, out }, Step { consumed: 0, actions: none() }),
+    }
+}
+
+fn server_eof(s: Server) -> (Server, Step)
+    ensures { result ≡ eng.server_step s eng.SEof }
+{
+    let Server { auth, date, phase, out } = s;
+    match phase {
+        SPhase::Read(h) => {
+            if h.is_empty() {
+                (Server { auth, date, phase: SPhase::Closed, out }, Step { consumed: 0, actions: one(Action::Close) })
+            } else {
+                server_fail(auth, date, Reason::Broken(Failure::Truncated))
+            }
+        }
+        SPhase::Body(m, t, fs, cl, b) => server_fail(auth, date, Reason::Broken(Failure::Truncated)),
+        SPhase::Dispatched(m) =>
+            (Server { auth, date, phase: SPhase::Dispatched(m), out }, Step { consumed: 0, actions: none() }),
+        SPhase::Responding =>
+            (Server { auth, date, phase: SPhase::Responding, out }, Step { consumed: 0, actions: none() }),
+        SPhase::Failed(r) =>
+            (Server { auth, date, phase: SPhase::Failed(r), out }, Step { consumed: 0, actions: none() }),
+        SPhase::Closed =>
+            (Server { auth, date, phase: SPhase::Closed, out }, Step { consumed: 0, actions: none() }),
+    }
+}
+
+fn server_respond(s: Server, r: &Response) -> (Server, Step)
+    ensures { result ≡ eng.server_step s (eng.SRespond r.now) }
+{
+    let Server { auth, date, phase, out } = s;
+    match phase {
+        SPhase::Dispatched(m) => match encode_response(m, r, 73728) {
+            Ok(b) => {
+                let n = b.len();
+                (Server { auth, date, phase: SPhase::Responding, out: b }, Step { consumed: 0, actions: one(Action::Write(n)) })
+            }
+            Err(_) => {
+                let b = error_response(Code::ServerError, is_head(m), &date);
+                let n = b.len();
+                (Server { auth, date, phase: SPhase::Responding, out: b }, Step { consumed: 0, actions: one(Action::Write(n)) })
+            }
+        },
+        SPhase::Read(h) =>
+            (Server { auth, date, phase: SPhase::Read(h), out }, Step { consumed: 0, actions: none() }),
+        SPhase::Body(m, t, fs, cl, b) =>
+            (Server { auth, date, phase: SPhase::Body(m, t, fs, cl, b), out }, Step { consumed: 0, actions: none() }),
+        SPhase::Responding =>
+            (Server { auth, date, phase: SPhase::Responding, out }, Step { consumed: 0, actions: none() }),
+        SPhase::Failed(f) =>
+            (Server { auth, date, phase: SPhase::Failed(f), out }, Step { consumed: 0, actions: none() }),
+        SPhase::Closed =>
+            (Server { auth, date, phase: SPhase::Closed, out }, Step { consumed: 0, actions: none() }),
+    }
+}
+
+fn server_written(s: Server, k: usize) -> (Server, Step)
+    ensures { result ≡ eng.server_step s (eng.SWritten k) }
+{
+    let Server { auth, date, phase, out } = s;
+    match phase {
+        SPhase::Failed(r) => {
+            let rest = dropped(&out, k);
+            let left = rest.len();
+            let acts = if 0 < out.len() {
+                if left == 0 { one(Action::Close) } else { one(Action::Write(left)) }
+            } else {
+                none()
+            };
+            (Server { auth, date, phase: SPhase::Failed(r), out: rest }, Step { consumed: 0, actions: acts })
+        }
+        SPhase::Closed =>
+            (Server { auth, date, phase: SPhase::Closed, out }, Step { consumed: 0, actions: none() }),
+        SPhase::Responding => {
+            if k <= out.len() {
+                let rest = dropped(&out, k);
+                let left = rest.len();
+                if left == 0 {
+                    (Server { auth, date, phase: SPhase::Closed, out: Vec::new() }, Step { consumed: 0, actions: one(Action::Close) })
+                } else {
+                    (Server { auth, date, phase: SPhase::Responding, out: rest }, Step { consumed: 0, actions: one(Action::Write(left)) })
+                }
+            } else {
+                server_fail(auth, date, Reason::Misuse)
+            }
+        }
+        SPhase::Read(h) => {
+            if k == 0 {
+                (Server { auth, date, phase: SPhase::Read(h), out }, Step { consumed: 0, actions: none() })
+            } else {
+                server_fail(auth, date, Reason::Misuse)
+            }
+        }
+        SPhase::Body(m, t, fs, cl, b) => {
+            if k == 0 {
+                (Server { auth, date, phase: SPhase::Body(m, t, fs, cl, b), out }, Step { consumed: 0, actions: none() })
+            } else {
+                server_fail(auth, date, Reason::Misuse)
+            }
+        }
+        SPhase::Dispatched(m) => {
+            if k == 0 {
+                (Server { auth, date, phase: SPhase::Dispatched(m), out }, Step { consumed: 0, actions: none() })
+            } else {
+                server_fail(auth, date, Reason::Misuse)
+            }
+        }
+    }
+}
+
+/// A server with nothing in it, standing in `self` while a step runs.
+fn server_blank() -> Server {
+    Server { auth: Vec::new(), date: Vec::new(), phase: SPhase::Closed, out: Vec::new() }
+}
+
+impl Server {
+    /// Opening a connection: only with an authority of `host ":" port` shape and a date of
+    /// IMF-fixdate shape.
+    pub fn open(auth: &[u8], date: &[u8]) -> Option<Server>
+        ensures { result ≡ eng.server_open auth.now date.now }
+    {
+        if auth_shape(auth) && imf_shape(date) {
+            Some(Server { auth: copy(auth), date: copy(date), phase: SPhase::Read(Vec::new()), out: Vec::new() })
+        } else {
+            None
+        }
+    }
+
+    /// I3 `Input(buf)`.
+    pub fn input(&mut self, buf: &[u8]) -> Step
+        ensures { (self.new, result) ≡ eng.server_step self.old (eng.SInput buf.now) }
+    {
+        let s = mem::replace(self, server_blank());
+        let (n, st) = server_input(s, buf);
+        *self = n;
+        st
+    }
+
+    /// I3 `Eof`.
+    pub fn eof(&mut self) -> Step
+        ensures { (self.new, result) ≡ eng.server_step self.old eng.SEof }
+    {
+        let s = mem::replace(self, server_blank());
+        let (n, st) = server_eof(s);
+        *self = n;
+        st
+    }
+
+    /// I3 `Respond(r)`: the one response to the dispatched request.
+    pub fn respond(&mut self, r: &Response) -> Step
+        ensures { (self.new, result) ≡ eng.server_step self.old (eng.SRespond r.now) }
+    {
+        let s = mem::replace(self, server_blank());
+        let (n, st) = server_respond(s, r);
+        *self = n;
+        st
+    }
+
+    /// I3 `WriteCompleted(k)`.
+    pub fn written(&mut self, k: usize) -> Step
+        ensures { (self.new, result) ≡ eng.server_step self.old (eng.SWritten k) }
+    {
+        let s = mem::replace(self, server_blank());
+        let (n, st) = server_written(s, k);
+        *self = n;
+        st
+    }
+
+    /// The output queue: its bytes are ready to send.
+    pub fn output(&self) -> &[u8]
+        ensures { result.now ≡ self.now.out }
+    {
+        self.out.as_slice()
+    }
+}
+
+// ---- The client
+
+/// `eng.client_fail`: the queued request discarded.
+fn client_fail(auth: Vec<u8>, r: Reason, taken: usize) -> (Client, Step)
+    ensures { result ≡ eng.client_fail (eng.client auth eng.CClosed []) r taken }
+{
+    (Client { auth, phase: CPhase::Failed(r), out: Vec::new() },
+     Step { consumed: taken, actions: two(Action::Fail(r), Action::Close) })
+}
+
+/// `eng.client_body`, on the bytes of `buf` after the first `taken`.
+fn client_body(auth: Vec<u8>, out: Vec<u8>, m: Method, st: u16, reason: Vec<u8>, fs: Vec<Field>, cl: usize,
+    mut b: Vec<u8>, buf: &[u8], taken: usize) -> (Client, Step)
+    requires { taken ≤ length buf.now }
+    ensures { result ≡ eng.client_body (eng.client auth eng.CClosed out) m st reason fs cl b (drop taken buf.now) taken }
+{
+    let rest = &buf[taken..];
+    let k = body_take(cl, &b, rest);
+    put(&mut b, &rest[..k]);
+    let consumed = taken + k;
+    if b.len() == cl {
+        (Client { auth, phase: CPhase::Done, out: Vec::new() },
+         Step { consumed, actions: two(Action::Deliver(Response { status: st, reason, fields: fs, body: b }), Action::Close) })
+    } else {
+        (Client { auth, phase: CPhase::Body(m, st, reason, fs, cl, b), out },
+         Step { consumed, actions: one(Action::NeedInput) })
+    }
+}
+
+/// `eng.client_read`: the read phase on `buf`, the head so far being `h`.
+fn client_read(auth: Vec<u8>, out: Vec<u8>, m: Method, mut h: Vec<u8>, buf: &[u8]) -> (Client, Step)
+    ensures { result ≡ eng.client_read (eng.client auth (eng.CRead m h) out) m h buf.now }
+{
+    let taken = absorb(&mut h, buf);
+    let e = h.len();
+    if ends_head(&h, e) {
+        match response_head(m, &h, e) {
+            RespHead::Failed(f) => client_fail(auth, Reason::Broken(f), taken),
+            RespHead::Ok(st, reason, fs, cl) => client_body(auth, out, m, st, reason, fs, cl, Vec::new(), buf, taken),
+        }
+    } else if 8192 <= e {
+        client_fail(auth, Reason::Broken(Failure::TooLarge), taken)
+    } else {
+        (Client { auth, phase: CPhase::Read(m, h), out }, Step { consumed: taken, actions: one(Action::NeedInput) })
+    }
+}
+
+fn client_submit(c: Client, r: &Request) -> (Client, Step)
+    ensures { result ≡ eng.client_step c (eng.CSubmit r.now) }
+{
+    let Client { auth, phase, out } = c;
+    match phase {
+        CPhase::Idle => match encode_request(&auth, r, 73728) {
+            Ok(b) => {
+                let n = b.len();
+                (Client { auth, phase: CPhase::Read(r.method, Vec::new()), out: b }, Step { consumed: 0, actions: one(Action::Write(n)) })
+            }
+            Err(_) => client_fail(auth, Reason::Unencodable, 0),
+        },
+        CPhase::Read(m, h) =>
+            (Client { auth, phase: CPhase::Read(m, h), out }, Step { consumed: 0, actions: none() }),
+        CPhase::Body(m, st, reason, fs, cl, b) =>
+            (Client { auth, phase: CPhase::Body(m, st, reason, fs, cl, b), out }, Step { consumed: 0, actions: none() }),
+        CPhase::Done =>
+            (Client { auth, phase: CPhase::Done, out }, Step { consumed: 0, actions: none() }),
+        CPhase::Failed(f) =>
+            (Client { auth, phase: CPhase::Failed(f), out }, Step { consumed: 0, actions: none() }),
+        CPhase::Closed =>
+            (Client { auth, phase: CPhase::Closed, out }, Step { consumed: 0, actions: none() }),
+    }
+}
+
+fn client_input(c: Client, buf: &[u8]) -> (Client, Step)
+    ensures { result ≡ eng.client_step c (eng.CInput buf.now) }
+{
+    let Client { auth, phase, out } = c;
+    match phase {
+        CPhase::Idle => {
+            if buf.is_empty() {
+                (Client { auth, phase: CPhase::Idle, out }, Step { consumed: 0, actions: none() })
+            } else {
+                client_fail(auth, Reason::Broken(Failure::Malformed), 0)
+            }
+        }
+        CPhase::Read(m, h) => client_read(auth, out, m, h, buf),
+        CPhase::Body(m, st, reason, fs, cl, b) => client_body(auth, out, m, st, reason, fs, cl, b, buf, 0),
+        CPhase::Done =>
+            (Client { auth, phase: CPhase::Done, out }, Step { consumed: 0, actions: none() }),
+        CPhase::Failed(f) =>
+            (Client { auth, phase: CPhase::Failed(f), out }, Step { consumed: 0, actions: none() }),
+        CPhase::Closed =>
+            (Client { auth, phase: CPhase::Closed, out }, Step { consumed: 0, actions: none() }),
+    }
+}
+
+fn client_eof(c: Client) -> (Client, Step)
+    ensures { result ≡ eng.client_step c eng.CEof }
+{
+    let Client { auth, phase, out } = c;
+    match phase {
+        CPhase::Idle =>
+            (Client { auth, phase: CPhase::Closed, out }, Step { consumed: 0, actions: one(Action::Close) }),
+        CPhase::Read(m, h) => client_fail(auth, Reason::Broken(Failure::Truncated), 0),
+        CPhase::Body(m, st, reason, fs, cl, b) => client_fail(auth, Reason::Broken(Failure::Truncated), 0),
+        CPhase::Done =>
+            (Client { auth, phase: CPhase::Done, out }, Step { consumed: 0, actions: none() }),
+        CPhase::Failed(f) =>
+            (Client { auth, phase: CPhase::Failed(f), out }, Step { consumed: 0, actions: none() }),
+        CPhase::Closed =>
+            (Client { auth, phase: CPhase::Closed, out }, Step { consumed: 0, actions: none() }),
+    }
+}
+
+/// What remains queued after k of `out` were sent, and the action that exposes it.
+fn sent(out: &[u8], k: usize) -> (Vec<u8>, Vec<Action>)
+    ensures { result ≡ (drop k out.now, cond (eqb (length (drop k out.now)) 0) [] [ eng.Write (length (drop k out.now)) ]) }
+{
+    let rest = dropped(out, k);
+    let left = rest.len();
+    let acts = if left == 0 { none() } else { one(Action::Write(left)) };
+    (rest, acts)
+}
+
+fn client_written(c: Client, k: usize) -> (Client, Step)
+    ensures { result ≡ eng.client_step c (eng.CWritten k) }
+{
+    let Client { auth, phase, out } = c;
+    match phase {
+        CPhase::Read(m, h) => {
+            if k <= out.len() {
+                let (rest, acts) = sent(&out, k);
+                (Client { auth, phase: CPhase::Read(m, h), out: rest }, Step { consumed: 0, actions: acts })
+            } else {
+                client_fail(auth, Reason::Misuse, 0)
+            }
+        }
+        CPhase::Body(m, st, reason, fs, cl, b) => {
+            if k <= out.len() {
+                let (rest, acts) = sent(&out, k);
+                (Client { auth, phase: CPhase::Body(m, st, reason, fs, cl, b), out: rest }, Step { consumed: 0, actions: acts })
+            } else {
+                client_fail(auth, Reason::Misuse, 0)
+            }
+        }
+        CPhase::Idle => {
+            if k == 0 {
+                (Client { auth, phase: CPhase::Idle, out }, Step { consumed: 0, actions: none() })
+            } else {
+                client_fail(auth, Reason::Misuse, 0)
+            }
+        }
+        CPhase::Done =>
+            (Client { auth, phase: CPhase::Done, out }, Step { consumed: 0, actions: none() }),
+        CPhase::Failed(f) =>
+            (Client { auth, phase: CPhase::Failed(f), out }, Step { consumed: 0, actions: none() }),
+        CPhase::Closed =>
+            (Client { auth, phase: CPhase::Closed, out }, Step { consumed: 0, actions: none() }),
+    }
+}
+
+/// A client with nothing in it, standing in `self` while a step runs.
+fn client_blank() -> Client {
+    Client { auth: Vec::new(), phase: CPhase::Closed, out: Vec::new() }
+}
+
+impl Client {
+    /// Opening a connection: only with an authority of `host ":" port` shape.
+    pub fn open(auth: &[u8]) -> Option<Client>
+        ensures { result ≡ eng.client_open auth.now }
+    {
+        if auth_shape(auth) {
+            Some(Client { auth: copy(auth), phase: CPhase::Idle, out: Vec::new() })
+        } else {
+            None
+        }
+    }
+
+    /// I3 `Submit(r)`: the one request; its exact encoding is queued, or nothing is.
+    pub fn submit(&mut self, r: &Request) -> Step
+        ensures { (self.new, result) ≡ eng.client_step self.old (eng.CSubmit r.now) }
+    {
+        let c = mem::replace(self, client_blank());
+        let (n, st) = client_submit(c, r);
+        *self = n;
+        st
+    }
+
+    /// I3 `Input(buf)`.
+    pub fn input(&mut self, buf: &[u8]) -> Step
+        ensures { (self.new, result) ≡ eng.client_step self.old (eng.CInput buf.now) }
+    {
+        let c = mem::replace(self, client_blank());
+        let (n, st) = client_input(c, buf);
+        *self = n;
+        st
+    }
+
+    /// I3 `Eof`.
+    pub fn eof(&mut self) -> Step
+        ensures { (self.new, result) ≡ eng.client_step self.old eng.CEof }
+    {
+        let c = mem::replace(self, client_blank());
+        let (n, st) = client_eof(c);
+        *self = n;
+        st
+    }
+
+    /// I3 `WriteCompleted(k)`.
+    pub fn written(&mut self, k: usize) -> Step
+        ensures { (self.new, result) ≡ eng.client_step self.old (eng.CWritten k) }
+    {
+        let c = mem::replace(self, client_blank());
+        let (n, st) = client_written(c, k);
+        *self = n;
+        st
+    }
+
+    /// The output queue: its bytes are ready to send.
+    pub fn output(&self) -> &[u8]
+        ensures { result.now ≡ self.now.out }
+    {
+        self.out.as_slice()
+    }
+}
