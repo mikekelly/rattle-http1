@@ -1,0 +1,355 @@
+-- No dispatch or delivery after a failure (PLAN §5 T-NODISPATCH; the conformance review's B3,
+-- "arbitrary continuations after failure"). Every step that reports `Fail` leaves the engine
+-- failed (SFailed / CFailed), a failed engine stays failed on every event, and from a failed
+-- engine no run of events dispatches or delivers. So in any run of events from any state, once
+-- a `Fail` has been reported, nothing more is dispatched (server) or delivered (client).
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, Ok, Result, [], cond, drop, eqb, false, leb, length, take, true, ℕ, ◌++◌, ◌∷◌,
+    ◌≡◌, ◌⊎◌, inl, inr
+from std.Bool use false≢true
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌
+from Rattle.rfc9112.specs.Bytes use HEAD_MAX, OUTPUT_MAX, ends_head
+from Rattle.rfc9112.specs.Message use
+    Field, HeadFailed, HeadOk, HeadRefused, Method, ReqHead, Request, RespHead, RespHeadOk, Response,
+    request_head, response_head
+from Rattle.rfc9112.specs.Encode use EncodeError, encode_request, encode_response
+from Rattle.rfc9112.specs.Engine use
+    Action, CBody, CClosed, CDone, CEof, CEvent, CFailed, CIdle, CInput, CPhase, CRead, CSubmit, CWritten,
+    Client, Close, Deliver, Dispatch, Fail, NeedInput, SBody, SClosed, SDispatched, SEof, SEvent, SFailed,
+    SInput, SPhase, SRead, SRespond, SResponding, SWritten, Server, Step, Write, absorb, body_take,
+    client_body, client_eof, client_head, client_input, client_read, client_step, client_submit,
+    client_written, queue_request, queue_response, server_body, server_eof, server_head, server_input,
+    server_read, server_respond, server_step, server_written
+from Rattle.rfc9112theorems.specs.Lemmas.Bound use client_run, cond-elim, server_run
+from Rattle.rfc9112theorems.specs.Lemmas.NoDispatch use delivered, dispatched
+from Rattle.rfc9112theorems.specs.Lemmas.Events use
+    cdone, client-done-absorbs, client-done-run, client_delivers, client_trace, cuntag,
+    cuntag-client_delivers, delivered-append, dispatched-append, live, server-quiet-run,
+    server-quiet-step, server_dispatches, server_trace, untag, untag-server_dispatches
+
+-- Whether a list of actions reports a failure.
+abbrev pub has_fail : List Action → Bool
+has_fail [] = false
+has_fail (Fail _ ∷ _) = true
+has_fail (NeedInput ∷ r) = has_fail r
+has_fail (Write _ ∷ r) = has_fail r
+has_fail (Dispatch _ ∷ r) = has_fail r
+has_fail (Deliver _ ∷ r) = has_fail r
+has_fail (Close ∷ r) = has_fail r
+
+pub has_fail-append : (a b : List Action) → has_fail (a ++ b) ≡ true → (has_fail a ≡ true) ⊎ (has_fail b ≡ true)
+has_fail-append [] b h = inr h
+has_fail-append (Fail f ∷ a) b h = inl refl
+has_fail-append (NeedInput ∷ a) b h = has_fail-append a b h
+has_fail-append (Write n ∷ a) b h = has_fail-append a b h
+has_fail-append (Dispatch q ∷ a) b h = has_fail-append a b h
+has_fail-append (Deliver q ∷ a) b h = has_fail-append a b h
+has_fail-append (Close ∷ a) b h = has_fail-append a b h
+
+pub nofail-cond : (b : Bool) (x y : List Action) → has_fail x ≡ false → has_fail y ≡ false → has_fail (cond b x y) ≡ false
+nofail-cond true x y hx hy = hx
+nofail-cond false x y hx hy = hy
+
+pub assoc-actions : (a b c : List Action) → (a ++ b) ++ c ≡ a ++ (b ++ c)
+assoc-actions [] b c = refl
+assoc-actions (x ∷ a) b c = ap (λ w. x ∷ w) (assoc-actions a b c)
+
+-- ---- The server.
+
+abbrev pub is_failed : SPhase → Bool
+is_failed (SRead _) = false
+is_failed (SBody _ _ _ _ _) = false
+is_failed (SDispatched _) = false
+is_failed SResponding = false
+is_failed (SFailed _) = true
+is_failed SClosed = false
+
+-- A step that, if it reports a failure, leaves the server failed.
+pub ff : Server × Step → Type 0
+ff R = has_fail R.1.actions ≡ true → is_failed R.0.phase ≡ true
+
+pub ff-to : (R : Server × Step) → ff R → has_fail R.1.actions ≡ true → is_failed R.0.phase ≡ true
+unfolding ff
+ff-to R h = h
+
+pub ff-nofail : (R : Server × Step) → has_fail R.1.actions ≡ false → ff R
+unfolding ff
+ff-nofail R e h = absurd (false≢true (sym e ∙ h))
+
+pub ff-failed : (R : Server × Step) → is_failed R.0.phase ≡ true → ff R
+unfolding ff
+ff-failed R e h = e
+
+server_body-ff : (s : Server) (m : Method) (t : List ℕ) (fs : List Field) (cl : ℕ) (b rest : List ℕ) (taken : ℕ)
+    → ff (server_body s m t fs cl b rest taken)
+server_body-ff s m t fs cl b rest taken =
+    cond-elim ff (eqb (length (b ++ take (body_take cl b rest) rest)) cl) _ _ (λ _. ff-nofail _ refl) (λ _. ff-nofail _ refl)
+
+server_head-ff : (s : Server) (h rest : List ℕ) (taken : ℕ) (hd : ReqHead) → ff (server_head s h rest taken hd)
+server_head-ff s h rest taken (HeadRefused c) = ff-failed _ refl
+server_head-ff s h rest taken (HeadOk m t fs cl) = server_body-ff s m t fs cl [] rest taken
+
+server_read-ff : (s : Server) (h buf : List ℕ) → ff (server_read s h buf)
+server_read-ff s h buf =
+    cond-elim ff (ends_head (absorb h buf).0 (length (absorb h buf).0)) _ _
+      (λ _. server_head-ff s (absorb h buf).0 (drop (absorb h buf).1 buf) (absorb h buf).1
+              (request_head s.auth (absorb h buf).0 (length (absorb h buf).0)))
+      (λ _. cond-elim ff (leb HEAD_MAX (length (absorb h buf).0)) _ _ (λ _. ff-failed _ refl) (λ _. ff-nofail _ refl))
+
+server_input-ff : (s : Server) (p : SPhase) (buf : List ℕ) → ff (server_input s p buf)
+server_input-ff s (SRead h) buf = server_read-ff s h buf
+server_input-ff s (SBody m t fs cl b) buf = server_body-ff s m t fs cl b buf 0
+server_input-ff s (SDispatched m) buf = ff-nofail _ refl
+server_input-ff s SResponding buf = ff-nofail _ refl
+server_input-ff s (SFailed f) buf = ff-nofail _ refl
+server_input-ff s SClosed buf = ff-nofail _ refl
+
+server_eof-ff : (s : Server) (p : SPhase) → ff (server_eof s p)
+server_eof-ff s (SRead []) = ff-nofail _ refl
+server_eof-ff s (SRead (x ∷ h)) = ff-failed _ refl
+server_eof-ff s (SBody m t fs cl b) = ff-failed _ refl
+server_eof-ff s (SDispatched m) = ff-nofail _ refl
+server_eof-ff s SResponding = ff-nofail _ refl
+server_eof-ff s (SFailed f) = ff-nofail _ refl
+server_eof-ff s SClosed = ff-nofail _ refl
+
+queue-ff : (s : Server) (m : Method) (res : Result (List ℕ) EncodeError) → ff (queue_response s m res)
+queue-ff s m (Ok b) = ff-nofail _ refl
+queue-ff s m (Err e) = ff-nofail _ refl
+
+server_respond-ff : (s : Server) (p : SPhase) (r : Response) → ff (server_respond s p r)
+server_respond-ff s (SDispatched m) r = queue-ff s m (encode_response m r OUTPUT_MAX)
+server_respond-ff s (SRead h) r = ff-nofail _ refl
+server_respond-ff s (SBody m t fs cl b) r = ff-nofail _ refl
+server_respond-ff s SResponding r = ff-nofail _ refl
+server_respond-ff s (SFailed f) r = ff-nofail _ refl
+server_respond-ff s SClosed r = ff-nofail _ refl
+
+server_written-ff : (s : Server) (p : SPhase) (k : ℕ) → ff (server_written s p k)
+server_written-ff s (SFailed f) k = ff-failed _ refl
+server_written-ff s SClosed k = ff-nofail _ refl
+server_written-ff s SResponding k =
+    cond-elim ff (leb k (length s.out)) _ _
+      (λ _. cond-elim ff (eqb (length (drop k s.out)) 0) _ _ (λ _. ff-nofail _ refl) (λ _. ff-nofail _ refl))
+      (λ _. ff-failed _ refl)
+server_written-ff s (SRead h) k = cond-elim ff (eqb k 0) _ _ (λ _. ff-nofail _ refl) (λ _. ff-failed _ refl)
+server_written-ff s (SBody m t fs cl b) k = cond-elim ff (eqb k 0) _ _ (λ _. ff-nofail _ refl) (λ _. ff-failed _ refl)
+server_written-ff s (SDispatched m) k = cond-elim ff (eqb k 0) _ _ (λ _. ff-nofail _ refl) (λ _. ff-failed _ refl)
+
+-- **A step that reports a failure leaves the server failed.**
+pub server-step-fail : (s : Server) (ev : SEvent) → has_fail (server_step s ev).1.actions ≡ true
+    → is_failed (server_step s ev).0.phase ≡ true
+server-step-fail s (SInput buf) = ff-to (server_step s (SInput buf)) (server_input-ff s s.phase buf)
+server-step-fail s SEof = ff-to (server_step s SEof) (server_eof-ff s s.phase)
+server-step-fail s (SRespond r) = ff-to (server_step s (SRespond r)) (server_respond-ff s s.phase r)
+server-step-fail s (SWritten k) = ff-to (server_step s (SWritten k)) (server_written-ff s s.phase k)
+
+abbrev pub server_on : Server → SPhase → SEvent → Server × Step
+server_on s p (SInput buf) = server_input s p buf
+server_on s p SEof = server_eof s p
+server_on s p (SRespond r) = server_respond s p r
+server_on s p (SWritten k) = server_written s p k
+
+failed-on : (s : Server) (p : SPhase) (ev : SEvent) → is_failed s.phase ≡ true → is_failed p ≡ true
+    → is_failed (server_on s p ev).0.phase ≡ true
+failed-on s (SFailed f) (SInput buf) q l = q
+failed-on s (SFailed f) SEof q l = q
+failed-on s (SFailed f) (SRespond r) q l = q
+failed-on s (SFailed f) (SWritten k) q l = refl
+failed-on s (SRead h) ev q l = absurd (false≢true l)
+failed-on s (SBody m t fs cl b) ev q l = absurd (false≢true l)
+failed-on s (SDispatched m) ev q l = absurd (false≢true l)
+failed-on s SResponding ev q l = absurd (false≢true l)
+failed-on s SClosed ev q l = absurd (false≢true l)
+
+pub failed-quiet : (p : SPhase) → is_failed p ≡ true → live p ≡ false
+failed-quiet (SFailed f) l = refl
+failed-quiet (SRead h) l = absurd (false≢true l)
+failed-quiet (SBody m t fs cl b) l = absurd (false≢true l)
+failed-quiet (SDispatched m) l = absurd (false≢true l)
+failed-quiet SResponding l = absurd (false≢true l)
+failed-quiet SClosed l = absurd (false≢true l)
+
+-- A failed server stays failed, along any run of events.
+pub server-failed-run : (s : Server) (evs : List SEvent) → is_failed s.phase ≡ true → is_failed (server_run s evs).phase ≡ true
+server-failed-run s [] q = q
+server-failed-run s (ev ∷ evs) q = server-failed-run (server_step s ev).0 evs (failed-on s s.phase ev q q)
+
+-- After a run that reported a failure, the server is failed.
+pub server-run-fail : (s : Server) (pre : List SEvent) → has_fail (server_trace s pre) ≡ true
+    → is_failed (server_run s pre).phase ≡ true
+server-run-fail s [] h = absurd (false≢true h)
+server-run-fail s (ev ∷ pre) h =
+    elim (has_fail-append (server_step s ev).1.actions (server_trace (server_step s ev).0 pre) h) [
+      inl k ↦ server-failed-run (server_step s ev).0 pre (server-step-fail s ev k)
+    | inr k ↦ server-run-fail (server_step s ev).0 pre k ]
+
+-- From a state after the decision (dispatched, responding, failed or closed), no run dispatches.
+pub server-quiet-trace : (s : Server) (evs : List SEvent) → live s.phase ≡ false → dispatched (server_trace s evs) ≡ []
+server-quiet-trace s evs q = sym (untag-server_dispatches s [] evs) ∙ ap untag (server-quiet-run s [] evs q)
+
+pub server-trace-append : (s : Server) (pre post : List SEvent)
+    → server_trace s (pre ++ post) ≡ server_trace s pre ++ server_trace (server_run s pre) post
+server-trace-append s [] post = refl
+server-trace-append s (ev ∷ pre) post =
+    ap (λ w. (server_step s ev).1.actions ++ w) (server-trace-append (server_step s ev).0 pre post)
+      ∙ sym (assoc-actions (server_step s ev).1.actions (server_trace (server_step s ev).0 pre)
+               (server_trace (server_run (server_step s ev).0 pre) post))
+
+-- **B3, no dispatch after a failure (server).** In any run of events from any state, split as
+-- pre then post: if pre reported a failure, the server is failed after pre, and the rest of
+-- the run dispatches nothing; so the requests that the whole run dispatches are those that pre
+-- dispatched.
+pub server-no-dispatch-after-fail : (s : Server) (pre post : List SEvent) → has_fail (server_trace s pre) ≡ true
+    → (is_failed (server_run s pre).phase ≡ true)
+      × (dispatched (server_trace (server_run s pre) post) ≡ [])
+      × (dispatched (server_trace s (pre ++ post)) ≡ dispatched (server_trace s pre) ++ [])
+server-no-dispatch-after-fail s pre post h =
+    let f = server-run-fail s pre h in
+    let n = server-quiet-trace (server_run s pre) post (failed-quiet (server_run s pre).phase f) in
+    (f, n,
+     ap dispatched (server-trace-append s pre post)
+       ∙ dispatched-append (server_trace s pre) (server_trace (server_run s pre) post)
+       ∙ ap (λ w. dispatched (server_trace s pre) ++ w) n)
+
+-- ---- The client.
+
+abbrev pub is_cfailed : CPhase → Bool
+is_cfailed CIdle = false
+is_cfailed (CRead _ _) = false
+is_cfailed (CBody _ _ _ _ _ _) = false
+is_cfailed CDone = false
+is_cfailed (CFailed _) = true
+is_cfailed CClosed = false
+
+pub cf : Client × Step → Type 0
+cf R = has_fail R.1.actions ≡ true → is_cfailed R.0.phase ≡ true
+
+pub cf-to : (R : Client × Step) → cf R → has_fail R.1.actions ≡ true → is_cfailed R.0.phase ≡ true
+unfolding cf
+cf-to R h = h
+
+pub cf-nofail : (R : Client × Step) → has_fail R.1.actions ≡ false → cf R
+unfolding cf
+cf-nofail R e h = absurd (false≢true (sym e ∙ h))
+
+pub cf-failed : (R : Client × Step) → is_cfailed R.0.phase ≡ true → cf R
+unfolding cf
+cf-failed R e h = e
+
+client_body-cf : (c : Client) (m : Method) (st : ℕ) (reason : List ℕ) (fs : List Field) (cl : ℕ) (b rest : List ℕ) (taken : ℕ)
+    → cf (client_body c m st reason fs cl b rest taken)
+client_body-cf c m st reason fs cl b rest taken =
+    cond-elim cf (eqb (length (b ++ take (body_take cl b rest) rest)) cl) _ _ (λ _. cf-nofail _ refl) (λ _. cf-nofail _ refl)
+
+client_head-cf : (c : Client) (m : Method) (rest : List ℕ) (taken : ℕ) (hd : RespHead) → cf (client_head c m rest taken hd)
+client_head-cf c m rest taken (HeadFailed f) = cf-failed _ refl
+client_head-cf c m rest taken (RespHeadOk st reason fs cl) = client_body-cf c m st reason fs cl [] rest taken
+
+client_read-cf : (c : Client) (m : Method) (h buf : List ℕ) → cf (client_read c m h buf)
+client_read-cf c m h buf =
+    cond-elim cf (ends_head (absorb h buf).0 (length (absorb h buf).0)) _ _
+      (λ _. client_head-cf c m (drop (absorb h buf).1 buf) (absorb h buf).1
+              (response_head m (absorb h buf).0 (length (absorb h buf).0)))
+      (λ _. cond-elim cf (leb HEAD_MAX (length (absorb h buf).0)) _ _ (λ _. cf-failed _ refl) (λ _. cf-nofail _ refl))
+
+client_input-cf : (c : Client) (p : CPhase) (buf : List ℕ) → cf (client_input c p buf)
+client_input-cf c CIdle [] = cf-nofail _ refl
+client_input-cf c CIdle (x ∷ xs) = cf-failed _ refl
+client_input-cf c (CRead m h) buf = client_read-cf c m h buf
+client_input-cf c (CBody m st reason fs cl b) buf = client_body-cf c m st reason fs cl b buf 0
+client_input-cf c CDone buf = cf-nofail _ refl
+client_input-cf c (CFailed f) buf = cf-nofail _ refl
+client_input-cf c CClosed buf = cf-nofail _ refl
+
+client_eof-cf : (c : Client) (p : CPhase) → cf (client_eof c p)
+client_eof-cf c CIdle = cf-nofail _ refl
+client_eof-cf c (CRead m h) = cf-failed _ refl
+client_eof-cf c (CBody m st reason fs cl b) = cf-failed _ refl
+client_eof-cf c CDone = cf-nofail _ refl
+client_eof-cf c (CFailed f) = cf-nofail _ refl
+client_eof-cf c CClosed = cf-nofail _ refl
+
+cqueue-cf : (c : Client) (m : Method) (res : Result (List ℕ) EncodeError) → cf (queue_request c m res)
+cqueue-cf c m (Ok b) = cf-nofail _ refl
+cqueue-cf c m (Err e) = cf-failed _ refl
+
+client_submit-cf : (c : Client) (p : CPhase) (r : Request) → cf (client_submit c p r)
+client_submit-cf c CIdle r = cqueue-cf c r.method (encode_request c.auth r OUTPUT_MAX)
+client_submit-cf c (CRead m h) r = cf-nofail _ refl
+client_submit-cf c (CBody m st reason fs cl b) r = cf-nofail _ refl
+client_submit-cf c CDone r = cf-nofail _ refl
+client_submit-cf c (CFailed f) r = cf-nofail _ refl
+client_submit-cf c CClosed r = cf-nofail _ refl
+
+client_written-cf : (c : Client) (p : CPhase) (k : ℕ) → cf (client_written c p k)
+client_written-cf c (CRead m h) k =
+    cond-elim cf (leb k (length c.out)) _ _
+      (λ _. cf-nofail _ (nofail-cond (eqb (length (drop k c.out)) 0) [] [ Write (length (drop k c.out)) ] refl refl))
+      (λ _. cf-failed _ refl)
+client_written-cf c (CBody m st reason fs cl b) k =
+    cond-elim cf (leb k (length c.out)) _ _
+      (λ _. cf-nofail _ (nofail-cond (eqb (length (drop k c.out)) 0) [] [ Write (length (drop k c.out)) ] refl refl))
+      (λ _. cf-failed _ refl)
+client_written-cf c CIdle k = cond-elim cf (eqb k 0) _ _ (λ _. cf-nofail _ refl) (λ _. cf-failed _ refl)
+client_written-cf c CDone k = cf-nofail _ refl
+client_written-cf c (CFailed f) k = cf-nofail _ refl
+client_written-cf c CClosed k = cf-nofail _ refl
+
+-- **A step that reports a failure leaves the client failed.**
+pub client-step-fail : (c : Client) (ev : CEvent) → has_fail (client_step c ev).1.actions ≡ true
+    → is_cfailed (client_step c ev).0.phase ≡ true
+client-step-fail c (CSubmit r) = cf-to (client_step c (CSubmit r)) (client_submit-cf c c.phase r)
+client-step-fail c (CInput buf) = cf-to (client_step c (CInput buf)) (client_input-cf c c.phase buf)
+client-step-fail c CEof = cf-to (client_step c CEof) (client_eof-cf c c.phase)
+client-step-fail c (CWritten k) = cf-to (client_step c (CWritten k)) (client_written-cf c c.phase k)
+
+pub cfailed-done : (p : CPhase) → is_cfailed p ≡ true → cdone p ≡ true
+cfailed-done (CFailed f) l = refl
+cfailed-done CIdle l = absurd (false≢true l)
+cfailed-done (CRead m h) l = absurd (false≢true l)
+cfailed-done (CBody m st reason fs cl b) l = absurd (false≢true l)
+cfailed-done CDone l = absurd (false≢true l)
+cfailed-done CClosed l = absurd (false≢true l)
+
+pub client-failed-run : (c : Client) (evs : List CEvent) → is_cfailed c.phase ≡ true → is_cfailed (client_run c evs).phase ≡ true
+client-failed-run c [] q = q
+client-failed-run c (ev ∷ evs) q =
+    subst (λ R. is_cfailed (client_run R.0 evs).phase ≡ true) (sym (client-done-absorbs c ev (cfailed-done c.phase q)))
+      (client-failed-run c evs q)
+
+pub client-run-fail : (c : Client) (pre : List CEvent) → has_fail (client_trace c pre) ≡ true
+    → is_cfailed (client_run c pre).phase ≡ true
+client-run-fail c [] h = absurd (false≢true h)
+client-run-fail c (ev ∷ pre) h =
+    elim (has_fail-append (client_step c ev).1.actions (client_trace (client_step c ev).0 pre) h) [
+      inl k ↦ client-failed-run (client_step c ev).0 pre (client-step-fail c ev k)
+    | inr k ↦ client-run-fail (client_step c ev).0 pre k ]
+
+pub client-done-trace : (c : Client) (evs : List CEvent) → cdone c.phase ≡ true → delivered (client_trace c evs) ≡ []
+client-done-trace c evs q = sym (cuntag-client_delivers c [] evs) ∙ ap cuntag (client-done-run c [] evs q)
+
+pub client-trace-append : (c : Client) (pre post : List CEvent)
+    → client_trace c (pre ++ post) ≡ client_trace c pre ++ client_trace (client_run c pre) post
+client-trace-append c [] post = refl
+client-trace-append c (ev ∷ pre) post =
+    ap (λ w. (client_step c ev).1.actions ++ w) (client-trace-append (client_step c ev).0 pre post)
+      ∙ sym (assoc-actions (client_step c ev).1.actions (client_trace (client_step c ev).0 pre)
+               (client_trace (client_run (client_step c ev).0 pre) post))
+
+-- **B3, no delivery after a failure (client).** In any run of events from any state, split as
+-- pre then post: if pre reported a failure, the client is failed after pre, and the rest of the
+-- run delivers nothing.
+pub client-no-deliver-after-fail : (c : Client) (pre post : List CEvent) → has_fail (client_trace c pre) ≡ true
+    → (is_cfailed (client_run c pre).phase ≡ true)
+      × (delivered (client_trace (client_run c pre) post) ≡ [])
+      × (delivered (client_trace c (pre ++ post)) ≡ delivered (client_trace c pre) ++ [])
+client-no-deliver-after-fail c pre post h =
+    let f = client-run-fail c pre h in
+    let n = client-done-trace (client_run c pre) post (cfailed-done (client_run c pre).phase f) in
+    (f, n,
+     ap delivered (client-trace-append c pre post)
+       ∙ delivered-append (client_trace c pre) (client_trace (client_run c pre) post)
+       ∙ ap (λ w. delivered (client_trace c pre) ++ w) n)

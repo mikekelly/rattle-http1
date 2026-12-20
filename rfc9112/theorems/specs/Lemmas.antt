@@ -12,3 +12,4 @@ pub mod Events
 pub mod Association
 pub mod NeedInput
 pub mod Mixed
+pub mod AfterFail
