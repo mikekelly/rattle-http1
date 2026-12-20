@@ -163,7 +163,7 @@ def concatenation(t):
          f"{len(get)};dispatch.GET.{hx(b'/health')}.{fx(trimmed([(b'Connection', b'close')]))}.- {hx(get)}"),
         ("post+get", f"server {a} {d} in={hx(post + get)} left",
          f"{len(post)};dispatch.POST.2f70.{fx(trimmed([(b'Content-Length', b'4')]))}.{hx(b'abcd')} {hx(get)}"),
-        ("post+garbage", f"server {a} {d} in={hx(post + b'\\x00\\xff')} left",
+        ("post+garbage", f"server {a} {d} in={hx(post + b'\x00\xff')} left",
          f"{len(post)};dispatch.POST.2f70.{fx(trimmed([(b'Content-Length', b'4')]))}.{hx(b'abcd')} 00ff"),
         ("get+get, then more input ignored", f"server {a} {d} in={hx(get + get)} in=41 left",
          f"{len(get)};dispatch.GET.{hx(b'/health')}.{fx(trimmed([(b'Connection', b'close')]))}.- 0 {hx(get + b'A')}"),
