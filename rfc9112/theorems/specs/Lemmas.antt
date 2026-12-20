@@ -13,3 +13,4 @@ pub mod Association
 pub mod NeedInput
 pub mod Mixed
 pub mod AfterFail
+pub mod Open
