@@ -2,7 +2,8 @@ load("@rattle//bazel:rules.bzl", "rattle_binary")
 
 # The test driver, as a proved whole program with every E library it calls: its verdict says
 # that the executable refines the program's MIR. It reads requests on stdin and prints answers
-# (protocol in src/main.rt); tests/*.py drive it.
+# (protocol in src/main.rt); tests/*.py drive it. It also depends on the twin's known answers and
+# theorems (no code), so that its verdict covers them.
 rattle_binary(
     name = "http1cli",
     deps = [
@@ -10,6 +11,8 @@ rattle_binary(
         "//engine:http1_engine",
         "//fields:http1_fields",
         "//rfc9112",
+        "//rfc9112/kats:rfc9112kats",
+        "//rfc9112/theorems:rfc9112theorems",
         "//types:http1_types",
         "//wire:http1_wire",
         "@rattle//library/std",

@@ -2,10 +2,12 @@ load("@rattle//bazel:rules.bzl", "rattle_library")
 
 # Known answers for the twin (//rfc9112), each proved by `refl`: AnTT's kernel evaluates the twin
 # on whole messages. A crate of its own so that checking the implementations does not run them.
+# A dependency of the proved driver //cli:http1cli, whose verdict checks it.
 rattle_library(
     name = "rfc9112kats",
     deps = [
         "//rfc9112",
         "@rattle//library/std",
     ],
+    visibility = ["//visibility:public"],
 )

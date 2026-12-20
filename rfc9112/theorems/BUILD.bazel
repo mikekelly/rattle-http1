@@ -2,12 +2,15 @@ load("@rattle//bazel:rules.bzl", "rattle_library")
 
 # Theorems about the twin (//rfc9112): stability of a decided outcome under appended bytes (T-STAB),
 # the suffix rule (T-SUFFIX), and the I3 partition theorem for the step twin (T-AGREE, T-PART,
-# T-NODISPATCH; PLAN §5). Since http1_engine proves each engine event equal to the twin's step,
-# these hold for the executable engines. No code.
+# T-NODISPATCH; PLAN §5), the bounds on retained state (T-BOUND) and I3's round trips. Since
+# http1_engine proves each engine event equal to the twin's step, these hold for the executable
+# engines. No code. Public, so that F can import the lemmas (Rattle.rfc9112theorems.specs.Lemmas.*),
+# and a dependency of the proved driver //cli:http1cli, whose verdict checks it.
 rattle_library(
     name = "rfc9112theorems",
     deps = [
         "//rfc9112",
         "@rattle//library/std",
     ],
+    visibility = ["//visibility:public"],
 )
