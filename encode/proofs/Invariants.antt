@@ -5,7 +5,7 @@ from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use
     Bool, Err, List, None, Ok, Option, Result, Some, [], cond, drop, eqb, false, leb, length, ltb, min, not,
     take, true, ℕ, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌, ◌^◌
-from Rattle.http1_encode.crate.given use put-given, put_fields-given, fields_same-given, outward-given
+from Rattle.http1_encode.crate.given use put-given, put_fields-given, fields_same-given, outward-given, fields_len-given
 from Rattle.rfc9112.specs.Encode use outward_from
 use Rattle.rfc9112.specs.Encode as enc
 
@@ -33,4 +33,11 @@ outward = record {
     × (now.o.allows + length now.each-iterator ≤ length now.fs.now)
     × (now.o.lengths + length now.each-iterator ≤ length now.fs.now)
     × (now.o.forbidden + length now.each-iterator ≤ length now.fs.now);
+}
+
+abbrev pub fields_len {𝓁} : fields_len-given {𝓁, _}
+fields_len = record {
+  each = λ now. (min (now.n + length (enc.fields_bytes now.each-iterator)) (2 ^ 64)
+      ≡ min (now.args.acc + length (enc.fields_bytes now.args.fs.now)) (2 ^ 64))
+    × (now.n ≤ 2 ^ 64);
 }

@@ -377,3 +377,170 @@ pub fn outward(fs: &[Field]) -> Outward
     }
     o
 }
+
+/// The bytes read back are `head_view m r`: for HEAD, `r` without its body.
+fn view_same(q: &Response, m: Method, r: &Response) -> bool
+    ensures { result ≡ enc.response_same q.now (enc.head_view m r.now) }
+{
+    if is_head(m) {
+        let empty: Vec<u8> = Vec::new();
+        q.status == r.status && same(&q.reason, &r.reason) && fields_same(&q.fields, &r.fields)
+            && same(&q.body, &empty)
+    } else {
+        response_same(q, r)
+    }
+}
+
+/// `enc.request_send_ok`, with `b` for the request's bytes.
+fn request_ok_on(auth: &[u8], r: &Request, b: &[u8]) -> bool
+    ensures { result ≡ specs.request_ok_on auth.now r.now b.now }
+{
+    let back = match parse_request(auth, b) {
+        ReqOutcome::Complete(q, k) => request_same(&q, r) && k == b.len(),
+        ReqOutcome::Incomplete => false,
+        ReqOutcome::Refused(c, h) => false,
+        ReqOutcome::Truncated => false,
+    };
+    let o = outward(&r.fields);
+    back && 0 < o.closes
+}
+
+/// `enc.response_send_ok`, with `b` for the response's bytes.
+fn response_ok_on(m: Method, r: &Response, b: &[u8]) -> bool
+    ensures { result ≡ specs.response_ok_on m r.now b.now }
+{
+    let back = match parse_response(m, b) {
+        RespOutcome::Complete(q, k) => view_same(&q, m, r) && k == b.len(),
+        RespOutcome::Incomplete => false,
+        RespOutcome::Failed(f) => false,
+    };
+    let o = outward(&r.fields);
+    let tail = if r.status == 204 || r.status == 205 {
+        r.body.len() == 0
+    } else {
+        o.lengths == 1 && decimal(&o.length_value) == r.body.len()
+    };
+    back && r.status != 304 && o.dates == 1 && imf_shape(&o.date) && 0 < o.closes
+        && (r.status != 405 || 0 < o.allows) && o.forbidden == 0 && tail
+}
+
+/// **What our client sends** (PROFILE "The client"): the server twin with authority `auth`
+/// reads the bytes back as exactly `r`, taking all of them, and `r` has `Connection: close`.
+pub fn request_send_ok(auth: &[u8], r: &Request) -> bool
+    ensures { result ≡ enc.request_send_ok auth.now r.now }
+{
+    let b = serialize_request(r);
+    request_ok_on(auth, r, &b)
+}
+
+/// **What our server sends** in answer to a request with method `m` (PROFILE "Responses",
+/// "Origin responses"): the client twin reads the bytes back as `head_view m r`; never 304; one
+/// Date of IMF-fixdate shape; `Connection: close`; Allow on 405; no Transfer-Encoding, Upgrade,
+/// Expect or Trailer; for 204 and 205 no content, otherwise one Content-Length equal to the
+/// body's length.
+pub fn response_send_ok(m: Method, r: &Response) -> bool
+    ensures { result ≡ enc.response_send_ok m r.now }
+{
+    let b = serialize_response(m, r);
+    response_ok_on(m, r, &b)
+}
+
+/// Why an encoding is refused: the message is not one that this side may send, or it does not
+/// fit the capacity left. Nothing is written in either case.
+#[derive(Clone, Copy)]
+pub enum EncodeError {
+    NotSendable,
+    NoCapacity,
+}
+
+impl Model for EncodeError {
+    ghost Value = { enc.EncodeError };
+    ghost NotSendable = { enc.NotSendable };
+    ghost NoCapacity = { enc.NoCapacity };
+}
+
+/// 2^64: lengths are counted up to it and no further, so that no sum overflows; every capacity
+/// is below it.
+const SAT: u128 = 18446744073709551616;
+
+fn sat_add(a: u128, b: usize) -> u128
+    requires { a ≤ 2 ^ 64 }
+    ensures { result ≡ min (a + b) (2 ^ 64) }
+{
+    let s = a + (b as u128);
+    if s < SAT { s } else { SAT }
+}
+
+fn method_len(m: Method) -> u128
+    ensures { result ≡ length (enc.method_bytes m) }
+{
+    match m {
+        Method::Get => 3,
+        Method::Head => 4,
+        Method::Post => 4,
+    }
+}
+
+/// `acc` plus the length of the field lines, up to 2^64.
+fn fields_len(acc: u128, fs: &[Field]) -> u128
+    requires { acc ≤ 2 ^ 64 }
+    ensures { result ≡ min (acc + length (enc.fields_bytes fs.now)) (2 ^ 64) }
+{
+    let mut n = acc;
+    'each: for f in fs {
+        n = sat_add(n, f.name.len());
+        n = sat_add(n, f.value.len());
+        n = sat_add(n, 4);
+    }
+    n
+}
+
+/// The length of `serialize_request r`, up to 2^64, from the message alone.
+fn request_len(r: &Request) -> u128
+    ensures { result ≡ min (length (enc.serialize_request r.now)) (2 ^ 64) }
+{
+    let n = sat_add(method_len(r.method) + 14, r.target.len());
+    let n = fields_len(n, &r.fields);
+    sat_add(n, r.body.len())
+}
+
+/// The length of `serialize_response m r`, up to 2^64, from the message alone.
+fn response_len(m: Method, r: &Response) -> u128
+    ensures { result ≡ min (length (enc.serialize_response m r.now)) (2 ^ 64) }
+{
+    let n = sat_add(17, r.reason.len());
+    let n = fields_len(n, &r.fields);
+    if is_head(m) { n } else { sat_add(n, r.body.len()) }
+}
+
+/// **Our client's encoder**: NoCapacity if the request's bytes would exceed `cap` (decided
+/// from its length before any byte is built), NotSendable if our client may not send it,
+/// else its bytes.
+pub fn encode_request(auth: &[u8], r: &Request, cap: usize) -> Result<Vec<u8>, EncodeError>
+    ensures { result ≡ enc.encode_request auth.now r.now cap }
+{
+    if (cap as u128) < request_len(r) {
+        return Err(EncodeError::NoCapacity);
+    }
+    let b = serialize_request(r);
+    if !request_ok_on(auth, r, &b) {
+        return Err(EncodeError::NotSendable);
+    }
+    Ok(b)
+}
+
+/// **Our server's encoder** for a response to a request with method `m`: NoCapacity if its
+/// bytes would exceed `cap` (decided from its length before any byte is built), NotSendable
+/// if our server may not send it, else its bytes.
+pub fn encode_response(m: Method, r: &Response, cap: usize) -> Result<Vec<u8>, EncodeError>
+    ensures { result ≡ enc.encode_response m r.now cap }
+{
+    if (cap as u128) < response_len(m, r) {
+        return Err(EncodeError::NoCapacity);
+    }
+    let b = serialize_response(m, r);
+    if !response_ok_on(m, r, &b) {
+        return Err(EncodeError::NotSendable);
+    }
+    Ok(b)
+}

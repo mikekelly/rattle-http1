@@ -6,7 +6,7 @@ from RattleGenerated.Prelude use
     Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
     inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
     ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
-from native.List use drop-length, drop_of_length-le, elements, get_elem?, get_or, lengths
+from native.List use length-append, drop-length, drop_of_length-le, elements, get_elem?, get_or, lengths
 from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_next
 
 pub mod Steps
@@ -16,4 +16,4 @@ from std.Path use ap, subst, sym, ◌∙◌
 from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_lists
 
 pub ruleset default_tactic = (auto, with_lists, append-nil, append_assoc, drop_next, drop-length, drop_of_length-le,
-    fields_same-lengths)
+    fields_same-lengths, length-append)
