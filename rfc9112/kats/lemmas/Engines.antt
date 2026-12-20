@@ -17,7 +17,7 @@ from Rattle.rfc9112.specs.Engine use
     Close, Deliver, Dispatch, Fail, NeedInput, Refusal, Broken, SBody, SClosed, SDispatched, SEof,
     SFailed, SInput, SRead, SRespond, SResponding, SWritten, Write, client_new, client_step,
     CSubmit, CInput, CEof, CRead, CDone, CFailed, feed_client, feed_server, server, server_new,
-    server_step, step
+    server_step, step, server_open, client_open
 from std.Path use refl, ◌≡◌
 
 -- The server dispatches the health request on one Input, consuming exactly its bytes.
@@ -53,3 +53,16 @@ kat-client-submit = refl
 pub kat-client-feed : (feed_client (client_step (client_new [ 101, 120, 97, 109, 112, 108, 101, 46, 116, 101, 115, 116, 58, 56, 52, 52, 51 ]) (CSubmit (request GET [ 47, 104, 101, 97, 108, 116, 104 ] [ field [ 72, 111, 115, 116 ] [ 101, 120, 97, 109, 112, 108, 101, 46, 116, 101, 115, 116, 58, 56, 52, 52, 51 ], field [ 67, 111, 110, 110, 101, 99, 116, 105, 111, 110 ] [ 99, 108, 111, 115, 101 ] ] []))).0 [] [ [ 72, 84, 84, 80, 47, 49, 46, 49, 32, 50, 48, 48, 32, 79, 75, 13, 10, 67, 111, 110 ], [ 116, 101, 110, 116, 45, 76, 101, 110, 103, 116, 104, 58, 32, 53, 13, 10, 67, 111, 110, 110, 101, 99, 116, 105, 111, 110, 58, 32, 99, 108, 111, 115, 101, 13, 10, 13, 10, 104, 101, 108, 108, 111 ] ]).actions
     ≡ [ NeedInput, Deliver (response 200 [ 79, 75 ] [ field [ 67, 111, 110, 116, 101, 110, 116, 45, 76, 101, 110, 103, 116, 104 ] [ 53 ], field [ 67, 111, 110, 110, 101, 99, 116, 105, 111, 110 ] [ 99, 108, 111, 115, 101 ] ] [ 104, 101, 108, 108, 111 ]), Close ]
 kat-client-feed = refl
+
+-- Opening: a well-formed authority and date; anything else is refused.
+pub kat-open : server_open [ 101, 120, 97, 109, 112, 108, 101, 46, 116, 101, 115, 116, 58, 56, 52, 52, 51 ] [ 83, 117, 110, 44, 32, 50, 48, 32, 68, 101, 99, 32, 50, 48, 50, 54, 32, 49, 54, 58, 48, 48, 58, 48, 48, 32, 71, 77, 84 ] ≡ Some (server_new [ 101, 120, 97, 109, 112, 108, 101, 46, 116, 101, 115, 116, 58, 56, 52, 52, 51 ] [ 83, 117, 110, 44, 32, 50, 48, 32, 68, 101, 99, 32, 50, 48, 50, 54, 32, 49, 54, 58, 48, 48, 58, 48, 48, 32, 71, 77, 84 ])
+kat-open = refl
+
+pub kat-open-upper : server_open [ 69, 120, 97, 109, 112, 108, 101, 46, 116, 101, 115, 116, 58, 56, 52, 52, 51 ] [ 83, 117, 110, 44, 32, 50, 48, 32, 68, 101, 99, 32, 50, 48, 50, 54, 32, 49, 54, 58, 48, 48, 58, 48, 48, 32, 71, 77, 84 ] ≡ None
+kat-open-upper = refl
+
+pub kat-open-noport : client_open [ 101, 120, 97, 109, 112, 108, 101, 46, 116, 101, 115, 116 ] ≡ None
+kat-open-noport = refl
+
+pub kat-open-date : server_open [ 101, 120, 97, 109, 112, 108, 101, 46, 116, 101, 115, 116, 58, 56, 52, 52, 51 ] [ 121, 101, 115, 116, 101, 114, 100, 97, 121 ] ≡ None
+kat-open-date = refl

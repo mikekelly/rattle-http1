@@ -12,7 +12,7 @@ from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use
     Bool, Err, List, None, Ok, Option, Result, Some, [], cond, drop, eqb, false, leb, length, ltb, min,
     not, take, true, ℕ, ◌&&◌, ◌||◌, ◌+◌, ◌-◌, ◌++◌, ◌∷◌
-from Rattle.rfc9112.specs.Bytes use HEAD_MAX, OUTPUT_MAX, ends_head
+from Rattle.rfc9112.specs.Bytes use HEAD_MAX, OUTPUT_MAX, auth_shape, ends_head, imf_shape
 from Rattle.rfc9112.specs.Message use
     Code, Failure, FieldsTooLarge, HeadFailed, HeadOk, HeadRefused, Malformed, Method, ReqHead,
     Request, RespHead, RespHeadOk, Response, ServerError, TooLarge, Truncated, Field, head_prefix, is_head,
@@ -87,6 +87,12 @@ server a d p o = record { auth = a; date = d; phase = p; out = o }
 -- A new connection: nothing read, nothing queued.
 abbrev pub server_new : List ℕ → List ℕ → Server
 server_new a d = server a d (SRead []) []
+
+-- Opening a connection (PLAN §1 "Configuration"): only with an authority of `host ":" port`
+-- shape and a date of IMF-fixdate shape, so that Host equality can admit no invalid Host and
+-- every response E writes carries a well-formed Date.
+abbrev pub server_open : List ℕ → List ℕ → Option Server
+server_open a d = cond (auth_shape a && imf_shape d) (Some (server_new a d)) None
 
 pub data SEvent : Type 0 where
   SInput : List ℕ → SEvent
@@ -214,6 +220,9 @@ client a p o = record { auth = a; phase = p; out = o }
 
 abbrev pub client_new : List ℕ → Client
 client_new a = client a CIdle []
+
+abbrev pub client_open : List ℕ → Option Client
+client_open a = cond (auth_shape a) (Some (client_new a)) None
 
 pub data CEvent : Type 0 where
   CSubmit : Request → CEvent

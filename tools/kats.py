@@ -49,7 +49,7 @@ from Rattle.rfc9112.specs.Engine use
     Close, Deliver, Dispatch, Fail, NeedInput, Refusal, Broken, SBody, SClosed, SDispatched, SEof,
     SFailed, SInput, SRead, SRespond, SResponding, SWritten, Write, client_new, client_step,
     CSubmit, CInput, CEof, CRead, CDone, CFailed, feed_client, feed_server, server, server_new,
-    server_step, step
+    server_step, step, server_open, client_open
 from std.Path use refl, ◌≡◌
 """
 
@@ -220,6 +220,11 @@ def engine_kats():
     out.append(f"pub kat-client-submit : (client_step (client_new {L(AUTH)}) (CSubmit {HEALTH})).1 ≡ step 0 [ Write {len(GET_HEALTH)} ]\nkat-client-submit = refl\n")
     out.append(f"pub kat-client-feed : (feed_client {cli} [] [ {L(ok[:20])}, {L(ok[20:])} ]).actions\n"
                f"    ≡ [ NeedInput, Deliver {resp(200, b'OK', okf, b'hello')}, Close ]\nkat-client-feed = refl\n")
+    out.append("-- Opening: a well-formed authority and date; anything else is refused.")
+    out.append(f"pub kat-open : server_open {L(AUTH)} {L(DATE)} ≡ Some {srv}\nkat-open = refl\n")
+    out.append(f"pub kat-open-upper : server_open {L(b'Example.test:8443')} {L(DATE)} ≡ None\nkat-open-upper = refl\n")
+    out.append(f"pub kat-open-noport : client_open {L(b'example.test')} ≡ None\nkat-open-noport = refl\n")
+    out.append(f"pub kat-open-date : server_open {L(AUTH)} {L(b'yesterday')} ≡ None\nkat-open-date = refl\n")
     return out
 
 

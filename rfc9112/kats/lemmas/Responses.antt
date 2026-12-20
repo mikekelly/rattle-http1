@@ -17,7 +17,7 @@ from Rattle.rfc9112.specs.Engine use
     Close, Deliver, Dispatch, Fail, NeedInput, Refusal, Broken, SBody, SClosed, SDispatched, SEof,
     SFailed, SInput, SRead, SRespond, SResponding, SWritten, Write, client_new, client_step,
     CSubmit, CInput, CEof, CRead, CDone, CFailed, feed_client, feed_server, server, server_new,
-    server_step, step
+    server_step, step, server_open, client_open
 from std.Path use refl, ◌≡◌
 
 -- A body of Content-Length bytes; the bytes after it are not consumed.
