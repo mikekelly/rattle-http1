@@ -1,0 +1,598 @@
+-- T-BOUND (PLAN §5; rattle-http INTERFACES.md I3: the engine "keeps no input copies beyond its
+-- bounded message state" and owns a bounded output queue). Every state that the step twin
+-- reaches from a new connection, by any events in any order, keeps its message state and its
+-- output queue within the profile's limits. Since http1_engine proves each engine event equal to
+-- the twin's step, the executable engines' retained state is bounded too.
+--
+-- The predicates of the proof (`sb`, `cb`, `req_head_ok`, …) are shut definitions, so that the
+-- branches of a `cond` are matched first-order; the statements are in the open `server_bounded`
+-- and `client_bounded`.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, Ok, Option, Result, Some, None, [], cond, eqb, false, leb, length, ltb, not, take,
+    drop, true, ℕ, ◌&&◌, ◌||◌, ◌+◌, ◌-◌, ◌++◌, ◌∷◌, ◌<◌, ◌≤◌, ◌≡◌
+from native.List use length-append, length-drop, length-take
+from native.Nat use min-le_left
+from native.Bool use eqb-eq-false_iff, leb-eq-false_iff, leb-eq-true_iff, ltb-eq-false_iff
+from std.Path use refl
+from Rattle.rfc9112.specs.Bytes use
+    BODY_MAX, FIELD_COUNT_MAX, HEAD_MAX, OUTPUT_MAX, REQUEST_LINE_MAX, STATUS_LINE_MAX, TARGET_MAX,
+    ends_head, find, find_crlf, same, slice
+from Rattle.rfc9112.specs.Message use
+    BadRequest, Code, ContentTooLarge, Failure, Fault, Field, FieldsTooLarge, HeadFailed, HeadOk, HeadRefused,
+    Malformed, Method, NotImplemented, Oversize, ReqHead, Request, RespHead, RespHeadOk, Response,
+    ServerError, Summary, TooLarge, Truncated, Unsupported, UriTooLong, body_length, fault_code,
+    fault_failure, field_line, fields_n, framing_invalid, head_prefix, is_bad, is_head, is_origin,
+    method_of, request_line_ok, status_line_ok, target_form, request_checks, request_head, request_line, request_profile,
+    response_checks, response_fields, response_head, status_at, status_line, summarize, version_11,
+    version_then, with_line
+from Rattle.rfc9112.specs.Encode use
+    EncodeError, NoCapacity, NotSendable, encode_request, encode_response, error_response,
+    request_send_ok, response_send_ok, serialize_request, serialize_response
+from Rattle.rfc9112.specs.Engine use
+    Broken, CBody, CClosed, CDone, CEof, CEvent, CFailed, CIdle, CInput, CPhase, CRead, CSubmit,
+    CWritten, Client, Misuse, Reason, SBody, SClosed, SDispatched, SEof, SEvent, SFailed, SInput,
+    SPhase, SRead, SRespond, SResponding, SWritten, Server, Step, Unencodable, absorb, body_take,
+    client, client_body, client_eof, client_fail, client_head, client_input, client_new, client_read,
+    client_step, client_submit, client_written, feed_client, feed_server, ignore_c, ignore_s,
+    queue_request, queue_response, refuse, server, server_body, server_eof, server_fail, server_head,
+    server_input, server_new, server_read, server_respond, server_step, server_written
+
+-- A test decides which branch a `cond` takes: a property of both branches, each under its test's
+-- value, holds of the `cond`.
+pub cond-elim : {A : Type 0} (P : A → Type 0) (b : Bool) (x y : A) → (b ≡ true → P x) → (b ≡ false → P y) → P (cond b x y)
+cond-elim P true x y f g = f refl
+cond-elim P false x y f g = g refl
+
+pub z-le : (n : ℕ) → zero ≤ n
+z-le n = omega
+
+pub head-pos : zero < HEAD_MAX
+head-pos = omega
+
+pub slice-le : (buf : List ℕ) (a b : ℕ) → length (slice buf a b) ≤ b - a
+slice-le buf a b =
+    let l = length-take (b - a) (drop a buf) in
+    let m = min-le_left (b - a) (length (drop a buf)) in
+    omega
+
+pub drop-le : (k : ℕ) (q : List ℕ) (n : ℕ) → length q ≤ n → length (drop k q) ≤ n
+drop-le k q n h = let l = length-drop k q in omega
+
+-- The body so far grows by what `body_take` allows, never past cl; unless it reached cl, it is
+-- shorter.
+pub body-lt : (cl : ℕ) (b rest : List ℕ) → length b ≤ cl → eqb (length (b ++ take (body_take cl b rest) rest)) cl ≡ false
+    → length (b ++ take (body_take cl b rest) rest) < cl
+body-lt cl b rest hb ne =
+    let la = length-append b (take (body_take cl b rest) rest) in
+    let lt = length-take (body_take cl b rest) rest in
+    let m1 = min-le_left (cl - length b) (length rest) in
+    let m2 = min-le_left (body_take cl b rest) (length rest) in
+    let n = (eqb-eq-false_iff (length (b ++ take (body_take cl b rest) rest)) cl).0 ne in
+    omega
+
+-- ---- Field lines: at most `room` of them.
+
+pub fields_le : ℕ → Result (List Field) Fault → Type 0
+fields_le n (Ok fs) = length fs ≤ n
+fields_le n (Err _) = Unit {0}
+
+pub fl-err : (n : ℕ) (f : Fault) → fields_le n (Err f)
+unfolding fields_le
+fl-err n f = tt
+
+pub fl-nil : (n : ℕ) → fields_le n (Ok [])
+unfolding fields_le
+fl-nil n = z-le n
+
+pub fl-facts : (n : ℕ) (fs : List Field) → fields_le n (Ok fs) → length fs ≤ n
+unfolding fields_le
+fl-facts n fs h = h
+
+pub with_line-le : (n : ℕ) (a : Result Field Fault) (r : Result (List Field) Fault) → fields_le n r → fields_le (suc n) (with_line a r)
+unfolding fields_le
+with_line-le n (Err f) r h = tt
+with_line-le n (Ok l) (Err f) h = tt
+with_line-le n (Ok l) (Ok ls) h =
+    let h0 : length ls ≤ n = h in
+    let q : length (l ∷ ls) ≡ suc (length ls) = refl in
+    omega
+
+pub fields_n-le : (buf : List ℕ) (e p n : ℕ) → fields_le n (fields_n buf e p n)
+fields_n-le buf e p zero = cond-elim (fields_le zero) (ltb (p + 2) e) _ _ (λ _. fl-err zero Oversize) (λ _. fl-nil zero)
+fields_n-le buf e p (suc room) =
+    cond-elim (fields_le (suc room)) (ltb (p + 2) e) _ _
+      (λ _. with_line-le room (field_line buf p (find_crlf buf p e)) (fields_n buf e (find_crlf buf p e + 2) room)
+              (fields_n-le buf e (find_crlf buf p e + 2) room))
+      (λ _. fl-nil (suc room))
+
+-- ---- Request heads: an accepted head's body length, target and field count are within the
+-- profile's limits.
+
+pub req_head_ok : ReqHead → Type 0
+req_head_ok (HeadRefused _) = Unit {0}
+req_head_ok (HeadOk m t fs cl) = (cl ≤ BODY_MAX) × (length t ≤ TARGET_MAX) × (length fs ≤ FIELD_COUNT_MAX)
+
+pub refused-ok : (c : Code) → req_head_ok (HeadRefused c)
+unfolding req_head_ok
+refused-ok c = tt
+
+pub accepted-ok : (m : Method) (t : List ℕ) (fs : List Field) (cl : ℕ) → cl ≤ BODY_MAX → length t ≤ TARGET_MAX
+    → length fs ≤ FIELD_COUNT_MAX → req_head_ok (HeadOk m t fs cl)
+unfolding req_head_ok
+accepted-ok m t fs cl a b c = (a, b, c)
+
+pub accepted-facts : (m : Method) (t : List ℕ) (fs : List Field) (cl : ℕ) → req_head_ok (HeadOk m t fs cl)
+    → (cl ≤ BODY_MAX) × (length t ≤ TARGET_MAX) × (length fs ≤ FIELD_COUNT_MAX)
+unfolding req_head_ok
+accepted-facts m t fs cl h = h
+
+pub request_profile-ok : (buf : List ℕ) (s1 s2 : ℕ) (fs : List Field) (s : Summary) (mo : Option Method)
+    → s2 - suc s1 ≤ TARGET_MAX → length fs ≤ FIELD_COUNT_MAX → req_head_ok (request_profile buf s1 s2 fs s mo)
+request_profile-ok buf s1 s2 fs s None ht hf = refused-ok NotImplemented
+request_profile-ok buf s1 s2 fs s (Some m) ht hf =
+    cond-elim req_head_ok (not (is_origin (target_form buf s1 (suc s1) s2))) _ _ (λ _. refused-ok NotImplemented) (λ _.
+      cond-elim req_head_ok (ltb 0 s.codings || ltb 0 s.expects || ltb 0 s.upgrades) _ _ (λ _. refused-ok NotImplemented) (λ _.
+        cond-elim req_head_ok (ltb BODY_MAX (body_length s)) _ _ (λ _. refused-ok ContentTooLarge) (λ hb.
+          let tl : length (slice buf (suc s1) s2) ≤ TARGET_MAX = let sl = slice-le buf (suc s1) s2 in omega in
+          accepted-ok m (slice buf (suc s1) s2) fs (body_length s) ((ltb-eq-false_iff BODY_MAX (body_length s)).0 hb) tl hf)))
+
+pub request_checks-ok : (auth buf : List ℕ) (s1 s2 : ℕ) (fs : List Field) (s : Summary)
+    → s2 - suc s1 ≤ TARGET_MAX → length fs ≤ FIELD_COUNT_MAX → req_head_ok (request_checks auth buf s1 s2 fs s)
+request_checks-ok auth buf s1 s2 fs s ht hf =
+    cond-elim req_head_ok (is_bad (target_form buf s1 (suc s1) s2)) _ _ (λ _. refused-ok BadRequest) (λ _.
+      cond-elim req_head_ok (not (eqb s.hosts 1) || not (same s.host auth)) _ _ (λ _. refused-ok BadRequest) (λ _.
+        cond-elim req_head_ok (framing_invalid s) _ _ (λ _. refused-ok BadRequest) (λ _.
+          cond-elim req_head_ok (not (s.conn_ok && s.expect_ok && s.upgrade_ok)) _ _ (λ _. refused-ok BadRequest) (λ _.
+            request_profile-ok buf s1 s2 fs s (method_of buf s1) ht hf))))
+
+pub version_then-ok : (auth buf : List ℕ) (s1 s2 : ℕ) (v : Bool) (r : Result (List Field) Fault)
+    → s2 - suc s1 ≤ TARGET_MAX → fields_le FIELD_COUNT_MAX r → req_head_ok (version_then auth buf s1 s2 v r)
+version_then-ok auth buf s1 s2 v (Err f) ht hf = refused-ok (fault_code f)
+version_then-ok auth buf s1 s2 v (Ok fs) ht hf =
+    cond-elim req_head_ok v _ _
+      (λ _. request_checks-ok auth buf s1 s2 fs (summarize fs) ht (fl-facts FIELD_COUNT_MAX fs hf))
+      (λ _. refused-ok NotImplemented)
+
+pub request_line-ok : (auth buf : List ℕ) (e l0 s1 s2 : ℕ) → req_head_ok (request_line auth buf e l0 s1 s2)
+request_line-ok auth buf e l0 s1 s2 =
+    cond-elim req_head_ok (not (request_line_ok buf l0 s1 s2)) _ _ (λ _. refused-ok BadRequest) (λ _.
+      cond-elim req_head_ok (ltb TARGET_MAX (s2 - suc s1)) _ _ (λ _. refused-ok UriTooLong) (λ ht.
+        cond-elim req_head_ok (ltb REQUEST_LINE_MAX l0) _ _ (λ _. refused-ok BadRequest) (λ _.
+          version_then-ok auth buf s1 s2 (version_11 buf (suc s2)) (fields_n buf e (l0 + 2) FIELD_COUNT_MAX)
+            ((ltb-eq-false_iff TARGET_MAX (s2 - suc s1)).0 ht)
+            (fields_n-le buf e (l0 + 2) FIELD_COUNT_MAX))))
+
+-- **What the request twin accepts is within the limits**: a head that `request_head` accepts
+-- has a Content-Length of at most BODY_MAX, a target of at most TARGET_MAX bytes and at most
+-- FIELD_COUNT_MAX field lines.
+pub request_head-ok : (auth buf : List ℕ) (e : ℕ) → req_head_ok (request_head auth buf e)
+request_head-ok auth buf e =
+    request_line-ok auth buf e (find_crlf buf 0 e) (find 32 buf 0 (find_crlf buf 0 e))
+      (find 32 buf (suc (find 32 buf 0 (find_crlf buf 0 e))) (find_crlf buf 0 e))
+
+-- ---- Response heads: likewise, with the reason phrase within the status line.
+
+pub resp_head_ok : RespHead → Type 0
+resp_head_ok (HeadFailed _) = Unit {0}
+resp_head_ok (RespHeadOk st reason fs cl) = (cl ≤ BODY_MAX) × (length reason ≤ STATUS_LINE_MAX) × (length fs ≤ FIELD_COUNT_MAX)
+
+pub failed-ok : (f : Failure) → resp_head_ok (HeadFailed f)
+unfolding resp_head_ok
+failed-ok f = tt
+
+pub resp-accepted-ok : (st : ℕ) (reason : List ℕ) (fs : List Field) (cl : ℕ) → cl ≤ BODY_MAX → length reason ≤ STATUS_LINE_MAX
+    → length fs ≤ FIELD_COUNT_MAX → resp_head_ok (RespHeadOk st reason fs cl)
+unfolding resp_head_ok
+resp-accepted-ok st reason fs cl a b c = (a, b, c)
+
+pub resp-accepted-facts : (st : ℕ) (reason : List ℕ) (fs : List Field) (cl : ℕ) → resp_head_ok (RespHeadOk st reason fs cl)
+    → (cl ≤ BODY_MAX) × (length reason ≤ STATUS_LINE_MAX) × (length fs ≤ FIELD_COUNT_MAX)
+unfolding resp_head_ok
+resp-accepted-facts st reason fs cl h = h
+
+pub response_checks-ok : (m : Method) (st : ℕ) (reason : List ℕ) (fs : List Field) (s : Summary)
+    → length reason ≤ STATUS_LINE_MAX → length fs ≤ FIELD_COUNT_MAX → resp_head_ok (response_checks m st reason fs s)
+response_checks-ok m st reason fs s hr hf =
+    cond-elim resp_head_ok (framing_invalid s || not s.conn_ok) _ _ (λ _. failed-ok Malformed) (λ _.
+      cond-elim resp_head_ok (eqb st 204 && (ltb 0 s.lengths || ltb 0 s.codings)) _ _ (λ _. failed-ok Malformed) (λ _.
+        cond-elim resp_head_ok (ltb 0 s.codings) _ _ (λ _. failed-ok Unsupported) (λ _.
+          cond-elim resp_head_ok (is_head m || eqb st 204 || eqb st 304) _ _
+            (λ _. resp-accepted-ok st reason fs 0 (z-le BODY_MAX) hr hf) (λ _.
+            cond-elim resp_head_ok (eqb s.lengths 0) _ _ (λ _. failed-ok Unsupported) (λ _.
+              cond-elim resp_head_ok (ltb BODY_MAX (body_length s)) _ _ (λ _. failed-ok TooLarge) (λ hb.
+                resp-accepted-ok st reason fs (body_length s) ((ltb-eq-false_iff BODY_MAX (body_length s)).0 hb) hr hf))))))
+
+pub response_fields-ok : (m : Method) (st : ℕ) (reason : List ℕ) (r : Result (List Field) Fault)
+    → length reason ≤ STATUS_LINE_MAX → fields_le FIELD_COUNT_MAX r → resp_head_ok (response_fields m st reason r)
+response_fields-ok m st reason (Err f) hr hf = failed-ok (fault_failure f)
+response_fields-ok m st reason (Ok fs) hr hf =
+    response_checks-ok m st reason fs (summarize fs) hr (fl-facts FIELD_COUNT_MAX fs hf)
+
+pub status_line-ok : (m : Method) (buf : List ℕ) (e l0 : ℕ) → resp_head_ok (status_line m buf e l0)
+status_line-ok m buf e l0 =
+    cond-elim resp_head_ok (not (status_line_ok buf l0)) _ _ (λ _. failed-ok Malformed) (λ _.
+      cond-elim resp_head_ok (ltb STATUS_LINE_MAX l0) _ _ (λ _. failed-ok TooLarge) (λ hl.
+        cond-elim resp_head_ok (not (version_11 buf 0)) _ _ (λ _. failed-ok Unsupported) (λ _.
+          cond-elim resp_head_ok (ltb (status_at buf) 100 || ltb 599 (status_at buf)) _ _ (λ _. failed-ok Malformed) (λ _.
+            cond-elim resp_head_ok (ltb (status_at buf) 200) _ _ (λ _. failed-ok Unsupported) (λ _.
+              let rl : length (slice buf 13 l0) ≤ STATUS_LINE_MAX =
+                  let a = (ltb-eq-false_iff STATUS_LINE_MAX l0).0 hl in let sl = slice-le buf 13 l0 in omega in
+              response_fields-ok m (status_at buf) (slice buf 13 l0) (fields_n buf e (l0 + 2) FIELD_COUNT_MAX) rl
+                (fields_n-le buf e (l0 + 2) FIELD_COUNT_MAX))))))
+
+-- **What the response twin accepts is within the limits**: Content-Length at most BODY_MAX,
+-- the reason phrase at most STATUS_LINE_MAX bytes, at most FIELD_COUNT_MAX field lines.
+pub response_head-ok : (m : Method) (buf : List ℕ) (e : ℕ) → resp_head_ok (response_head m buf e)
+response_head-ok m buf e = status_line-ok m buf e (find_crlf buf 0 e)
+
+-- ---- E's own error responses.
+
+-- One more byte of date is one more byte of response.
+pub error-step : (c : Code) (h : Bool) (x : ℕ) (d : List ℕ) → length (error_response c h (x ∷ d)) ≡ suc (length (error_response c h d))
+error-step BadRequest h x d = refl
+error-step ContentTooLarge h x d = refl
+error-step UriTooLong h x d = refl
+error-step FieldsTooLarge h x d = refl
+error-step NotImplemented h x d = refl
+error-step ServerError h x d = refl
+
+pub error-len : (c : Code) (h : Bool) (d : List ℕ) → length (error_response c h d) ≡ length (error_response c h []) + length d
+error-len c h [] = omega
+error-len c h (x ∷ d) =
+    let st = error-step c h x d in
+    let ih = error-len c h d in
+    let l : length (x ∷ d) ≡ suc (length d) = refl in
+    omega
+
+-- Without its date, each of E's responses is at most 256 bytes.
+error-small-test : (c : Code) (h : Bool) → leb (length (error_response c h [])) 256 ≡ true
+error-small-test BadRequest true = refl
+error-small-test BadRequest false = refl
+error-small-test ContentTooLarge true = refl
+error-small-test ContentTooLarge false = refl
+error-small-test UriTooLong true = refl
+error-small-test UriTooLong false = refl
+error-small-test FieldsTooLarge true = refl
+error-small-test FieldsTooLarge false = refl
+error-small-test NotImplemented true = refl
+error-small-test NotImplemented false = refl
+error-small-test ServerError true = refl
+error-small-test ServerError false = refl
+
+-- **E's error responses fit the output queue** for a date of IMF-fixdate length (29 bytes).
+pub error-fits : (c : Code) (h : Bool) (d : List ℕ) → length d ≤ 29 → length (error_response c h d) ≤ OUTPUT_MAX
+error-fits c h d hd =
+    let e = error-len c h d in
+    let s = (leb-eq-true_iff (length (error_response c h [])) 256).0 (error-small-test c h) in
+    omega
+
+-- ---- Encodings fit their capacity.
+
+pub fits : ℕ → Result (List ℕ) EncodeError → Type 0
+fits cap (Ok b) = length b ≤ cap
+fits cap (Err _) = Unit {0}
+
+pub fits-err : (cap : ℕ) (e : EncodeError) → fits cap (Err e)
+unfolding fits
+fits-err cap e = tt
+
+pub fits-ok : (cap : ℕ) (b : List ℕ) → length b ≤ cap → fits cap (Ok b)
+unfolding fits
+fits-ok cap b h = h
+
+pub fits-facts : (cap : ℕ) (b : List ℕ) → fits cap (Ok b) → length b ≤ cap
+unfolding fits
+fits-facts cap b h = h
+
+pub encode_response-fits : (m : Method) (r : Response) (cap : ℕ) → fits cap (encode_response m r cap)
+encode_response-fits m r cap =
+    cond-elim (fits cap) (ltb cap (length (serialize_response m r))) _ _ (λ _. fits-err cap NoCapacity)
+      (λ h. cond-elim (fits cap) (not (response_send_ok m r)) _ _ (λ _. fits-err cap NotSendable)
+        (λ _. fits-ok cap (serialize_response m r) ((ltb-eq-false_iff cap (length (serialize_response m r))).0 h)))
+
+pub encode_request-fits : (auth : List ℕ) (r : Request) (cap : ℕ) → fits cap (encode_request auth r cap)
+encode_request-fits auth r cap =
+    cond-elim (fits cap) (ltb cap (length (serialize_request r))) _ _ (λ _. fits-err cap NoCapacity)
+      (λ h. cond-elim (fits cap) (not (request_send_ok auth r)) _ _ (λ _. fits-err cap NotSendable)
+        (λ _. fits-ok cap (serialize_request r) ((ltb-eq-false_iff cap (length (serialize_request r))).0 h)))
+
+-- ---- The server.
+
+-- What the server retains: the head so far, strictly below HEAD_MAX (a head that reaches it is
+-- refused); in the body phase, the body so far strictly below its Content-Length, itself at
+-- most BODY_MAX, the target at most TARGET_MAX bytes and at most FIELD_COUNT_MAX field lines;
+-- in every phase, an output queue of at most OUTPUT_MAX bytes; and a date of at most 29 bytes
+-- (an IMF-fixdate, as `server_open` requires), so that E's own responses fit the queue.
+abbrev pub sphase_bounded : SPhase → Type 0
+sphase_bounded (SRead h) = length h < HEAD_MAX
+sphase_bounded (SBody m t fs cl b) = (length b < cl) × (cl ≤ BODY_MAX) × (length t ≤ TARGET_MAX) × (length fs ≤ FIELD_COUNT_MAX)
+sphase_bounded (SDispatched _) = Unit {0}
+sphase_bounded SResponding = Unit {0}
+sphase_bounded (SFailed _) = Unit {0}
+sphase_bounded SClosed = Unit {0}
+
+abbrev pub server_bounded : Server → Type 0
+server_bounded s = sphase_bounded s.phase × (length s.out ≤ OUTPUT_MAX) × (length s.date ≤ 29)
+
+pub sb : Server × Step → Type 0
+sb r = server_bounded r.0
+
+pub sb-at : (a d : List ℕ) (p : SPhase) (o : List ℕ) (st : Step) → sphase_bounded p → length o ≤ OUTPUT_MAX
+    → length d ≤ 29 → sb (server a d p o, st)
+unfolding sb
+sb-at a d p o st hp ho hd = (hp, ho, hd)
+
+pub sb-of : (r : Server × Step) → server_bounded r.0 → sb r
+unfolding sb
+sb-of r h = h
+
+pub sb-to : (r : Server × Step) → sb r → server_bounded r.0
+unfolding sb
+sb-to r h = h
+
+pub ignore-b : (s : Server) → server_bounded s → sb (ignore_s s)
+ignore-b s b = sb-of (ignore_s s) b
+
+pub fail-b : (s : Server) (r : Reason) → length s.date ≤ 29 → sb (server_fail s r)
+fail-b s r dd = sb-of (server_fail s r) (tt, z-le OUTPUT_MAX, dd)
+
+pub refuse-b : (s : Server) (c : Code) (h : Bool) (taken : ℕ) → length s.date ≤ 29 → sb (refuse s c h taken)
+refuse-b s c h taken dd = sb-of (refuse s c h taken) (tt, error-fits c h s.date dd, dd)
+
+pub server_body-b : (s : Server) (m : Method) (t : List ℕ) (fs : List Field) (cl : ℕ) (b rest : List ℕ) (taken : ℕ)
+    → length b ≤ cl → cl ≤ BODY_MAX → length t ≤ TARGET_MAX → length fs ≤ FIELD_COUNT_MAX
+    → length s.out ≤ OUTPUT_MAX → length s.date ≤ 29 → sb (server_body s m t fs cl b rest taken)
+server_body-b s m t fs cl b rest taken hb hc ht hf ho dd =
+    cond-elim sb (eqb (length (b ++ take (body_take cl b rest) rest)) cl) _ _
+      (λ _. sb-at s.auth s.date (SDispatched m) s.out _ tt ho dd)
+      (λ ne.
+        let lt : length (b ++ take (body_take cl b rest) rest) < cl = body-lt cl b rest hb ne in
+        sb-at s.auth s.date (SBody m t fs cl (b ++ take (body_take cl b rest) rest)) s.out _ (lt, hc, ht, hf) ho dd)
+
+pub server_head-b : (s : Server) (h rest : List ℕ) (taken : ℕ) (hd : ReqHead) → req_head_ok hd
+    → length s.out ≤ OUTPUT_MAX → length s.date ≤ 29 → sb (server_head s h rest taken hd)
+server_head-b s h rest taken (HeadRefused c) ok ho dd = refuse-b s c (head_prefix h) taken dd
+server_head-b s h rest taken (HeadOk m t fs cl) ok ho dd =
+    let f = accepted-facts m t fs cl ok in
+    server_body-b s m t fs cl [] rest taken (z-le cl) f.0 f.1 f.2 ho dd
+
+pub server_read-b : (s : Server) (h buf : List ℕ) → length s.out ≤ OUTPUT_MAX → length s.date ≤ 29 → sb (server_read s h buf)
+server_read-b s h buf ho dd =
+    cond-elim sb (ends_head (absorb h buf).0 (length (absorb h buf).0)) _ _
+      (λ _. server_head-b s (absorb h buf).0 (drop (absorb h buf).1 buf) (absorb h buf).1
+              (request_head s.auth (absorb h buf).0 (length (absorb h buf).0))
+              (request_head-ok s.auth (absorb h buf).0 (length (absorb h buf).0)) ho dd)
+      (λ _. cond-elim sb (leb HEAD_MAX (length (absorb h buf).0)) _ _
+              (λ _. refuse-b s FieldsTooLarge (head_prefix (absorb h buf).0) (absorb h buf).1 dd)
+              (λ full. sb-at s.auth s.date (SRead (absorb h buf).0) s.out _
+                         ((leb-eq-false_iff HEAD_MAX (length (absorb h buf).0)).0 full) ho dd))
+
+pub server_input-b : (s : Server) (p : SPhase) (buf : List ℕ) → server_bounded s → sphase_bounded p → sb (server_input s p buf)
+server_input-b s (SRead h) buf b bp = server_read-b s h buf b.1 b.2
+server_input-b s (SBody m t fs cl bd) buf b bp =
+    let l : length bd ≤ cl = let q = bp.0 in omega in
+    server_body-b s m t fs cl bd buf 0 l bp.1 bp.2 bp.3 b.1 b.2
+server_input-b s (SDispatched m) buf b bp = ignore-b s b
+server_input-b s SResponding buf b bp = ignore-b s b
+server_input-b s (SFailed r) buf b bp = ignore-b s b
+server_input-b s SClosed buf b bp = ignore-b s b
+
+pub server_eof-b : (s : Server) (p : SPhase) → server_bounded s → sb (server_eof s p)
+server_eof-b s (SRead []) b = sb-of (server_eof s (SRead [])) (tt, b.1, b.2)
+server_eof-b s (SRead (x ∷ h)) b = fail-b s (Broken Truncated) b.2
+server_eof-b s (SBody m t fs cl bd) b = fail-b s (Broken Truncated) b.2
+server_eof-b s (SDispatched m) b = ignore-b s b
+server_eof-b s SResponding b = ignore-b s b
+server_eof-b s (SFailed r) b = ignore-b s b
+server_eof-b s SClosed b = ignore-b s b
+
+pub queue_response-b : (s : Server) (m : Method) (res : Result (List ℕ) EncodeError) → fits OUTPUT_MAX res
+    → length s.date ≤ 29 → sb (queue_response s m res)
+queue_response-b s m (Ok bs) f dd = sb-of (queue_response s m (Ok bs)) (tt, fits-facts OUTPUT_MAX bs f, dd)
+queue_response-b s m (Err e) f dd =
+    sb-of (queue_response s m (Err e)) (tt, error-fits ServerError (is_head m) s.date dd, dd)
+
+pub server_respond-b : (s : Server) (p : SPhase) (r : Response) → server_bounded s → sb (server_respond s p r)
+server_respond-b s (SDispatched m) r b =
+    queue_response-b s m (encode_response m r OUTPUT_MAX) (encode_response-fits m r OUTPUT_MAX) b.2
+server_respond-b s (SRead h) r b = ignore-b s b
+server_respond-b s (SBody m t fs cl bd) r b = ignore-b s b
+server_respond-b s SResponding r b = ignore-b s b
+server_respond-b s (SFailed c) r b = ignore-b s b
+server_respond-b s SClosed r b = ignore-b s b
+
+pub server_written-b : (s : Server) (p : SPhase) (k : ℕ) → server_bounded s → sb (server_written s p k)
+server_written-b s (SFailed r) k b = sb-of (server_written s (SFailed r) k) (tt, drop-le k s.out OUTPUT_MAX b.1, b.2)
+server_written-b s SClosed k b = ignore-b s b
+server_written-b s SResponding k b =
+    cond-elim sb (leb k (length s.out)) _ _
+      (λ _. cond-elim sb (eqb (length (drop k s.out)) 0) _ _
+              (λ _. sb-at s.auth s.date SClosed [] _ tt (z-le OUTPUT_MAX) b.2)
+              (λ _. sb-at s.auth s.date SResponding (drop k s.out) _ tt (drop-le k s.out OUTPUT_MAX b.1) b.2))
+      (λ _. fail-b s Misuse b.2)
+server_written-b s (SRead h) k b = cond-elim sb (eqb k 0) _ _ (λ _. ignore-b s b) (λ _. fail-b s Misuse b.2)
+server_written-b s (SBody m t fs cl bd) k b = cond-elim sb (eqb k 0) _ _ (λ _. ignore-b s b) (λ _. fail-b s Misuse b.2)
+server_written-b s (SDispatched m) k b = cond-elim sb (eqb k 0) _ _ (λ _. ignore-b s b) (λ _. fail-b s Misuse b.2)
+
+-- **T-BOUND, one server step.** From a bounded state, every event leads to a bounded state.
+pub server-step-bounded : (s : Server) (ev : SEvent) → server_bounded s → server_bounded (server_step s ev).0
+server-step-bounded s (SInput buf) b = sb-to (server_step s (SInput buf)) (server_input-b s s.phase buf b b.0)
+server-step-bounded s SEof b = sb-to (server_step s SEof) (server_eof-b s s.phase b)
+server-step-bounded s (SRespond r) b = sb-to (server_step s (SRespond r)) (server_respond-b s s.phase r b)
+server-step-bounded s (SWritten k) b = sb-to (server_step s (SWritten k)) (server_written-b s s.phase k b)
+
+-- A new connection is bounded (nothing read, nothing queued), for a date of at most 29 bytes.
+pub server-bounded-new : (auth date : List ℕ) → length date ≤ 29 → server_bounded (server_new auth date)
+server-bounded-new auth date dd = (head-pos, z-le OUTPUT_MAX, dd)
+
+-- The state after a run of events, in order.
+abbrev pub server_run : Server → List SEvent → Server
+server_run s [] = s
+server_run s (ev ∷ evs) = server_run (server_step s ev).0 evs
+
+pub server-run-bounded : (s : Server) (evs : List SEvent) → server_bounded s → server_bounded (server_run s evs)
+server-run-bounded s [] b = b
+server-run-bounded s (ev ∷ evs) b = server-run-bounded (server_step s ev).0 evs (server-step-bounded s ev b)
+
+-- **T-BOUND (server).** Every state that a new connection reaches, by any events in any order,
+-- is bounded.
+pub server-reachable-bounded : (auth date : List ℕ) (evs : List SEvent) → length date ≤ 29
+    → server_bounded (server_run (server_new auth date) evs)
+server-reachable-bounded auth date evs dd = server-run-bounded (server_new auth date) evs (server-bounded-new auth date dd)
+
+-- So is every state that I3's adapter reaches by feeding chunks.
+pub feed_server-bounded : (s : Server) (pending : List ℕ) (cs : List (List ℕ)) → server_bounded s
+    → server_bounded (feed_server s pending cs).state
+feed_server-bounded s pending [] b = b
+feed_server-bounded s pending (c ∷ cs) b =
+    feed_server-bounded (server_step s (SInput (pending ++ c))).0
+      (drop (server_step s (SInput (pending ++ c))).1.consumed (pending ++ c)) cs
+      (server-step-bounded s (SInput (pending ++ c)) b)
+
+-- ---- The client.
+
+-- What the client retains: the head so far, strictly below HEAD_MAX; in the body phase, the body
+-- so far strictly below its Content-Length, itself at most BODY_MAX, the reason phrase at most
+-- STATUS_LINE_MAX bytes and at most FIELD_COUNT_MAX field lines; in every phase, an output
+-- queue (the request) of at most OUTPUT_MAX bytes.
+abbrev pub cphase_bounded : CPhase → Type 0
+cphase_bounded CIdle = Unit {0}
+cphase_bounded (CRead m h) = length h < HEAD_MAX
+cphase_bounded (CBody m st reason fs cl b) =
+    (length b < cl) × (cl ≤ BODY_MAX) × (length reason ≤ STATUS_LINE_MAX) × (length fs ≤ FIELD_COUNT_MAX)
+cphase_bounded CDone = Unit {0}
+cphase_bounded (CFailed _) = Unit {0}
+cphase_bounded CClosed = Unit {0}
+
+abbrev pub client_bounded : Client → Type 0
+client_bounded c = cphase_bounded c.phase × (length c.out ≤ OUTPUT_MAX)
+
+pub cb : Client × Step → Type 0
+cb r = client_bounded r.0
+
+pub cb-at : (a : List ℕ) (p : CPhase) (o : List ℕ) (st : Step) → cphase_bounded p → length o ≤ OUTPUT_MAX
+    → cb (client a p o, st)
+unfolding cb
+cb-at a p o st hp ho = (hp, ho)
+
+pub cb-of : (r : Client × Step) → client_bounded r.0 → cb r
+unfolding cb
+cb-of r h = h
+
+pub cb-to : (r : Client × Step) → cb r → client_bounded r.0
+unfolding cb
+cb-to r h = h
+
+pub ignore-cb : (c : Client) → client_bounded c → cb (ignore_c c)
+ignore-cb c b = cb-of (ignore_c c) b
+
+pub client_fail-b : (c : Client) (r : Reason) (taken : ℕ) → cb (client_fail c r taken)
+client_fail-b c r taken = cb-of (client_fail c r taken) (tt, z-le OUTPUT_MAX)
+
+pub client_body-b : (c : Client) (m : Method) (st : ℕ) (reason : List ℕ) (fs : List Field) (cl : ℕ) (b rest : List ℕ)
+    (taken : ℕ) → length b ≤ cl → cl ≤ BODY_MAX → length reason ≤ STATUS_LINE_MAX → length fs ≤ FIELD_COUNT_MAX
+    → length c.out ≤ OUTPUT_MAX → cb (client_body c m st reason fs cl b rest taken)
+client_body-b c m st reason fs cl b rest taken hb hc hr hf ho =
+    cond-elim cb (eqb (length (b ++ take (body_take cl b rest) rest)) cl) _ _
+      (λ _. cb-at c.auth CDone [] _ tt (z-le OUTPUT_MAX))
+      (λ ne.
+        let lt : length (b ++ take (body_take cl b rest) rest) < cl = body-lt cl b rest hb ne in
+        cb-at c.auth (CBody m st reason fs cl (b ++ take (body_take cl b rest) rest)) c.out _ (lt, hc, hr, hf) ho)
+
+pub client_head-b : (c : Client) (m : Method) (rest : List ℕ) (taken : ℕ) (hd : RespHead) → resp_head_ok hd
+    → length c.out ≤ OUTPUT_MAX → cb (client_head c m rest taken hd)
+client_head-b c m rest taken (HeadFailed f) ok ho = client_fail-b c (Broken f) taken
+client_head-b c m rest taken (RespHeadOk st reason fs cl) ok ho =
+    let f = resp-accepted-facts st reason fs cl ok in
+    client_body-b c m st reason fs cl [] rest taken (z-le cl) f.0 f.1 f.2 ho
+
+pub client_read-b : (c : Client) (m : Method) (h buf : List ℕ) → length c.out ≤ OUTPUT_MAX → cb (client_read c m h buf)
+client_read-b c m h buf ho =
+    cond-elim cb (ends_head (absorb h buf).0 (length (absorb h buf).0)) _ _
+      (λ _. client_head-b c m (drop (absorb h buf).1 buf) (absorb h buf).1
+              (response_head m (absorb h buf).0 (length (absorb h buf).0))
+              (response_head-ok m (absorb h buf).0 (length (absorb h buf).0)) ho)
+      (λ _. cond-elim cb (leb HEAD_MAX (length (absorb h buf).0)) _ _
+              (λ _. client_fail-b c (Broken TooLarge) (absorb h buf).1)
+              (λ full. cb-at c.auth (CRead m (absorb h buf).0) c.out _
+                         ((leb-eq-false_iff HEAD_MAX (length (absorb h buf).0)).0 full) ho))
+
+pub client_input-b : (c : Client) (p : CPhase) (buf : List ℕ) → client_bounded c → cphase_bounded p → cb (client_input c p buf)
+client_input-b c CIdle [] b bp = ignore-cb c b
+client_input-b c CIdle (x ∷ xs) b bp = client_fail-b c (Broken Malformed) 0
+client_input-b c (CRead m h) buf b bp = client_read-b c m h buf b.1
+client_input-b c (CBody m st reason fs cl bd) buf b bp =
+    let l : length bd ≤ cl = let q = bp.0 in omega in
+    client_body-b c m st reason fs cl bd buf 0 l bp.1 bp.2 bp.3 b.1
+client_input-b c CDone buf b bp = ignore-cb c b
+client_input-b c (CFailed r) buf b bp = ignore-cb c b
+client_input-b c CClosed buf b bp = ignore-cb c b
+
+pub client_eof-b : (c : Client) (p : CPhase) → client_bounded c → cb (client_eof c p)
+client_eof-b c CIdle b = cb-of (client_eof c CIdle) (tt, b.1)
+client_eof-b c (CRead m h) b = client_fail-b c (Broken Truncated) 0
+client_eof-b c (CBody m st reason fs cl bd) b = client_fail-b c (Broken Truncated) 0
+client_eof-b c CDone b = ignore-cb c b
+client_eof-b c (CFailed r) b = ignore-cb c b
+client_eof-b c CClosed b = ignore-cb c b
+
+pub queue_request-b : (c : Client) (m : Method) (res : Result (List ℕ) EncodeError) → fits OUTPUT_MAX res
+    → cb (queue_request c m res)
+queue_request-b c m (Ok bs) f = cb-of (queue_request c m (Ok bs)) (head-pos, fits-facts OUTPUT_MAX bs f)
+queue_request-b c m (Err e) f = client_fail-b c Unencodable 0
+
+pub client_submit-b : (c : Client) (p : CPhase) (r : Request) → client_bounded c → cb (client_submit c p r)
+client_submit-b c CIdle r b =
+    queue_request-b c r.method (encode_request c.auth r OUTPUT_MAX) (encode_request-fits c.auth r OUTPUT_MAX)
+client_submit-b c (CRead m h) r b = ignore-cb c b
+client_submit-b c (CBody m st reason fs cl bd) r b = ignore-cb c b
+client_submit-b c CDone r b = ignore-cb c b
+client_submit-b c (CFailed e) r b = ignore-cb c b
+client_submit-b c CClosed r b = ignore-cb c b
+
+pub client_written-b : (c : Client) (p : CPhase) (k : ℕ) → client_bounded c → cphase_bounded p → cb (client_written c p k)
+client_written-b c (CRead m h) k b bp =
+    cond-elim cb (leb k (length c.out)) _ _
+      (λ _. cb-at c.auth (CRead m h) (drop k c.out) _ bp (drop-le k c.out OUTPUT_MAX b.1))
+      (λ _. client_fail-b c Misuse 0)
+client_written-b c (CBody m st reason fs cl bd) k b bp =
+    cond-elim cb (leb k (length c.out)) _ _
+      (λ _. cb-at c.auth (CBody m st reason fs cl bd) (drop k c.out) _ bp (drop-le k c.out OUTPUT_MAX b.1))
+      (λ _. client_fail-b c Misuse 0)
+client_written-b c CIdle k b bp = cond-elim cb (eqb k 0) _ _ (λ _. ignore-cb c b) (λ _. client_fail-b c Misuse 0)
+client_written-b c CDone k b bp = ignore-cb c b
+client_written-b c (CFailed r) k b bp = ignore-cb c b
+client_written-b c CClosed k b bp = ignore-cb c b
+
+-- **T-BOUND, one client step.**
+pub client-step-bounded : (c : Client) (ev : CEvent) → client_bounded c → client_bounded (client_step c ev).0
+client-step-bounded c (CSubmit r) b = cb-to (client_step c (CSubmit r)) (client_submit-b c c.phase r b)
+client-step-bounded c (CInput buf) b = cb-to (client_step c (CInput buf)) (client_input-b c c.phase buf b b.0)
+client-step-bounded c CEof b = cb-to (client_step c CEof) (client_eof-b c c.phase b)
+client-step-bounded c (CWritten k) b = cb-to (client_step c (CWritten k)) (client_written-b c c.phase k b b.0)
+
+pub client-bounded-new : (auth : List ℕ) → client_bounded (client_new auth)
+client-bounded-new auth = (tt, z-le OUTPUT_MAX)
+
+abbrev pub client_run : Client → List CEvent → Client
+client_run c [] = c
+client_run c (ev ∷ evs) = client_run (client_step c ev).0 evs
+
+pub client-run-bounded : (c : Client) (evs : List CEvent) → client_bounded c → client_bounded (client_run c evs)
+client-run-bounded c [] b = b
+client-run-bounded c (ev ∷ evs) b = client-run-bounded (client_step c ev).0 evs (client-step-bounded c ev b)
+
+-- **T-BOUND (client).** Every state that a new client reaches, by any events in any order, is
+-- bounded.
+pub client-reachable-bounded : (auth : List ℕ) (evs : List CEvent) → client_bounded (client_run (client_new auth) evs)
+client-reachable-bounded auth evs = client-run-bounded (client_new auth) evs (client-bounded-new auth)
+
+pub feed_client-bounded : (c : Client) (pending : List ℕ) (cs : List (List ℕ)) → client_bounded c
+    → client_bounded (feed_client c pending cs).state
+feed_client-bounded c pending [] b = b
+feed_client-bounded c pending (x ∷ cs) b =
+    feed_client-bounded (client_step c (CInput (pending ++ x))).0
+      (drop (client_step c (CInput (pending ++ x))).1.consumed (pending ++ x)) cs
+      (client-step-bounded c (CInput (pending ++ x)) b)
