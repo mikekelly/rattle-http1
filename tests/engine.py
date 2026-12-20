@@ -73,6 +73,11 @@ def main():
         ("server open: no port", f"server {hx(b'example.test')} {d} eof", "unopened"),
         ("server open: six port digits", f"server {hx(b'example.test:844300')} {d} eof", "unopened"),
         ("server open: date shape", f"server {a} {hx(b'yesterday')} eof", "unopened"),
+        ("server open: day and month names", f"server {a} {hx(b'Foo, 20 Xxx 2026 16:00:00 GMT')} eof", "unopened"),
+        ("server open: lower-case day", f"server {a} {hx(b'sun, 20 Dec 2026 16:00:00 GMT')} eof", "unopened"),
+        ("server open: another valid date", f"server {a} {hx(b'Thu, 31 Dec 2026 23:59:59 GMT')} eof", "0;close"),
+        ("server open: 253-byte host", f"server {hx(b'h' * 253 + b':1')} {d} eof", "0;close"),
+        ("server open: 254-byte host", f"server {hx(b'h' * 254 + b':1')} {d} eof", "unopened"),
         ("server open: date one byte short", f"server {a} {hx(DATE[:-1])} eof", "unopened"),
         ("server open: shortest authority", f"server {hx(b'a:1')} {d} eof", "0;close"),
     ]
@@ -111,6 +116,8 @@ def main():
         ("client Closed absorbs eof", f"{C} eof eof w=1 in=41", "0;close 0 0 0"),
         ("client open: upper case", f"client {hx(b'Example.test:8443')} eof", "unopened"),
         ("client open: no port", f"client {hx(b'example.test')} eof", "unopened"),
+        ("client open: 253-byte host", f"client {hx(b'h' * 253 + b':443')} eof", "0;close"),
+        ("client open: 254-byte host", f"client {hx(b'h' * 254 + b':443')} eof", "unopened"),
     ]
     got = answers([line for _, line, _ in cases])
     for (label, line, want), g in zip(cases, got):

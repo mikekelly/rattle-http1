@@ -229,6 +229,11 @@ def pem_fields(n):
 PEM = pem_chain(22298 - len(response(fields=pem_fields(10000))))
 PEM_FIELDS = pem_fields(len(PEM))
 assert len(response(fields=PEM_FIELDS, body=PEM)) == 22298
+# PROFILE's generated maximum is the PEM body's: a chain of exactly 22,298 bytes (conformance
+# review N5), besides the whole response of that size above.
+PEM_MAX = pem_chain(22298)
+PEM_MAX_FIELDS = pem_fields(len(PEM_MAX))
+assert len(PEM_MAX) == 22298
 
 # (name, outstanding method, message, expectation, suffix)
 RESPONSES = [
@@ -236,6 +241,7 @@ RESPONSES = [
     ("200-binary", "POST", RS(fields=[CL(256)], body=BINARY), RC(200, b"OK", [CL(256)], BINARY), b""),
     ("pem-chain", "POST", RS(fields=PEM_FIELDS, body=PEM), RC(200, b"OK", PEM_FIELDS, PEM), b""),
     ("pem-chain-head", "HEAD", RS(fields=PEM_FIELDS), RC(200, b"OK", PEM_FIELDS), b""),
+    ("pem-chain-body-max", "POST", RS(fields=PEM_MAX_FIELDS, body=PEM_MAX), RC(200, b"OK", PEM_MAX_FIELDS, PEM_MAX), b""),
     ("head-ignores-cl", "HEAD", RS(fields=[CL(5)]), RC(200, b"OK", [CL(5)]), b"hello"),
     ("head-no-cl", "HEAD", RS(), RC(200, b"OK", []), b""),
     ("204", "POST", RS(b"204", b"No Content", [(b"Connection", b"close")]), RC(204, b"No Content", [(b"Connection", b"close")]), b"xyz"),
@@ -266,6 +272,15 @@ RESPONSES = [
     ("bad-version", "GET", RS(fields=[CL(0)], version=b"HTTP/x.1"), FAIL("malformed"), b""),
     ("chunked", "GET", RS(fields=[(b"Transfer-Encoding", b"chunked")]), FAIL("unsupported"), b""),
     ("cl-te", "GET", RS(fields=[CL(3), (b"Transfer-Encoding", b"chunked")]), FAIL("malformed"), b""),
+    # Conformance review S4: a valid transfer-coding list is refused as Unsupported whatever its
+    # last coding (close-delimited by RFC 9112 §6.3 rule 4: D-H3); only an invalid list, or one
+    # with Content-Length, is Malformed.
+    ("te-gzip", "GET", RS(fields=[(b"Transfer-Encoding", b"gzip")]), FAIL("unsupported"), b""),
+    ("te-chunked-gzip", "GET", RS(fields=[(b"Transfer-Encoding", b"chunked, gzip")]), FAIL("unsupported"), b""),
+    ("te-chunked-twice", "GET", RS(fields=[(b"Transfer-Encoding", b"chunked"), (b"Transfer-Encoding", b"chunked")]), FAIL("unsupported"), b""),
+    ("te-invalid", "GET", RS(fields=[(b"Transfer-Encoding", b"@")]), FAIL("malformed"), b""),
+    ("te-params", "GET", RS(fields=[(b"Transfer-Encoding", b"gzip;q=1")]), FAIL("malformed"), b""),
+    ("te-gzip-cl", "GET", RS(fields=[CL(0), (b"Transfer-Encoding", b"gzip")]), FAIL("malformed"), b""),
     ("cl-twice", "GET", RS(fields=[CL(3), CL(3)]), FAIL("malformed"), b""),
     ("cl-list", "GET", RS(fields=[(b"Content-Length", b"3, 3")]), FAIL("malformed"), b""),
     ("cl-not-digits", "GET", RS(fields=[(b"Content-Length", b"abc")]), FAIL("malformed"), b""),

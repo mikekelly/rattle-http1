@@ -57,6 +57,22 @@ def filler_resp_head(total):
     return msg, fields
 
 
+def fill_to(make, base, total):
+    """`base`, then filler fields of at most 4,000 bytes a line, so that the head that
+    `make(fields)` writes is exactly `total` bytes."""
+    fields = list(base)
+    need = total - len(make(fields))
+    while need > 0:
+        take = min(need, 4000)
+        if need - take and need - take < 16:
+            take -= 16
+        name = b"X-Fill-%d" % len(fields)
+        fields.append((name, b"f" * (take - len(name) - 4)))
+        need -= take
+    assert len(make(fields)) == total, (len(make(fields)), total)
+    return fields
+
+
 def main():
     t = Tally("limits")
     a = hx(AUTH)
@@ -175,6 +191,53 @@ def main():
         f"{dispatch_head} 0;write.{len(error_response(500, 1))} {hx(error_response(500, 1))}")
     add("largest response is queued whole", f"server {a} {d} in={hx(get)} respond=200/{hx(b'OK')}/{fx(rf)}/{hx(body)} w={len(big)} out",
         f"{dispatch_get} 0;write.{len(big)} 0;close -")
+
+    # The production output boundary (conformance review S8): OUTPUT_MAX is 73,728 bytes, the
+    # largest head (8,192) and the largest body (65,536). A valid response of exactly that size is
+    # queued whole; one byte more (a head of 8,193) is NoCapacity for the encoder, checked before
+    # sendability, and the server engine queues its 500 instead.
+    OUT = 8192 + 65536
+    rmax = fill_to(lambda fs: response(fields=fs), rf, 8192)
+    resp_max = response(fields=rmax, body=body)
+    assert len(resp_max) == OUT
+    rover = fill_to(lambda fs: response(fields=fs), rf, 8193)
+    resp_over = response(fields=rover, body=body)
+    assert len(resp_over) == OUT + 1
+    add("enc-resp 73728 bytes at OUTPUT_MAX", f"enc-resp GET 200 {hx(b'OK')} {fx(rmax)} {hx(body)} {OUT}", f"ok {hx(resp_max)}")
+    add("enc-resp 73729 bytes at OUTPUT_MAX", f"enc-resp GET 200 {hx(b'OK')} {fx(rover)} {hx(body)} {OUT}", "err no_capacity")
+    add("enc-resp 73729 bytes with room: its head is over 8,192", f"enc-resp GET 200 {hx(b'OK')} {fx(rover)} {hx(body)} {OUT + 1}", "err not_sendable")
+    add("server queues a 73728-byte response whole", f"server {a} {d} in={hx(get)} respond=200/{hx(b'OK')}/{fx(rmax)}/{hx(body)} out w={OUT} out",
+        f"{dispatch_get} 0;write.{OUT} {hx(resp_max)} 0;close -")
+    add("server: a 73729-byte response is the 500", f"server {a} {d} in={hx(get)} respond=200/{hx(b'OK')}/{fx(rover)}/{hx(body)} out",
+        f"{dispatch_get} 0;write.{len(error_response(500, 0))} {hx(error_response(500, 0))}")
+    # The same for the client's request: Host, Connection: close, Content-Length, filler; the
+    # body of 65,536 bytes.
+    qbase = [(b"Connection", b"close"), (b"Content-Length", b"65536")]
+    qmax = fill_to(lambda fs: request(b"POST", b"/b", fs), qbase, 8192)
+    req_max = request(b"POST", b"/b", qmax, body)
+    assert len(req_max) == OUT
+    qover = fill_to(lambda fs: request(b"POST", b"/b", fs), qbase, 8193)
+    assert len(request(b"POST", b"/b", qover, body)) == OUT + 1
+    add("enc-req 73728 bytes at OUTPUT_MAX", f"enc-req {a} POST {hx(b'/b')} {fx(trimmed(qmax))} {hx(body)} {OUT}", f"ok {hx(req_max)}")
+    add("enc-req 73729 bytes at OUTPUT_MAX", f"enc-req {a} POST {hx(b'/b')} {fx(trimmed(qover))} {hx(body)} {OUT}", "err no_capacity")
+    add("enc-req 73729 bytes with room: its head is over 8,192", f"enc-req {a} POST {hx(b'/b')} {fx(trimmed(qover))} {hx(body)} {OUT + 1}", "err not_sendable")
+    add("client queues a 73728-byte request whole", f"client {a} submit=POST/{hx(b'/b')}/{fx(trimmed(qmax))}/{hx(body)} out w={OUT} out",
+        f"0;write.{OUT} {hx(req_max)} 0 -")
+    add("client: a 73729-byte request is unencodable", f"client {a} submit=POST/{hx(b'/b')}/{fx(trimmed(qover))}/{hx(body)} out",
+        "0;fail.unencodable;close -")
+    # HEAD's GET representation (conformance review B1): at most BODY_MAX bytes, so that its
+    # Content-Length is checked exactly although no body is sent.
+    body1 = body + b"x"
+    for n, cl, want in ((65536, b"65536", "true"), (65537, b"65537", "false"), (65537, b"90000", "false"), (65536, b"65537", "false")):
+        hf2 = [(b"Date", DATE), (b"Content-Length", cl), (b"Connection", b"close")]
+        add(f"send-resp HEAD, representation {n}, CL {cl.decode()}", f"send-resp HEAD 200 {hx(b'OK')} {fx(hf2)} {hx(body1[:n])}", want)
+    hf3 = [(b"Date", DATE), (b"Content-Length", b"65536"), (b"Connection", b"close")]
+    add("enc-resp HEAD, representation 65536", f"enc-resp HEAD 200 {hx(b'OK')} {fx(hf3)} {hx(body)} {OUT}", f"ok {hx(response(fields=hf3))}")
+    hf4 = [(b"Date", DATE), (b"Content-Length", b"90000"), (b"Connection", b"close")]
+    add("enc-resp HEAD, representation 65537, CL 90000", f"enc-resp HEAD 200 {hx(b'OK')} {fx(hf4)} {hx(body1)} {OUT}", "err not_sendable")
+    head_req = request(b"HEAD", b"/", [(b"Connection", b"close")])
+    add("server HEAD: representation 65537 is the 500", f"server {a} {d} in={hx(head_req)} respond=200/{hx(b'OK')}/{fx(hf4)}/{hx(body1)} out",
+        f"{dispatch_head} 0;write.{len(error_response(500, 1))} {hx(error_response(500, 1))}")
 
     got = answers([line for _, line, _ in cases])
     for (label, line, want), g in zip(cases, got):

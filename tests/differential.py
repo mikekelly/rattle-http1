@@ -50,6 +50,11 @@ DELIBERATE_RESPONSE = {
     "no-reason-sp": "RFC 9112 §4: the SP before an empty reason is required",
     "600": "RFC 9110 §15: codes are 100-599 (Python accepts any three digits from 100)",
     "cut-head": "incomplete for us",
+    "te-gzip": "D-H3: close-delimited by a non-chunked coding (RFC 9112 §6.3 rule 4), refused (Python reads to close)",
+    "te-chunked-gzip": "the same",
+    "te-invalid": "RFC 9112 §6.1: transfer codings are tokens (E-3)",
+    "te-params": "E-3: no transfer-coding parameters",
+    "te-gzip-cl": "RFC 9112 §6.1: Content-Length with Transfer-Encoding refused",
 }
 
 # Requests that we refuse and Python's parse_request accepts (it checks only the request line's
@@ -99,7 +104,7 @@ DELIBERATE_REQUEST = {
 
 
 # Fixtures that we refuse and Python refuses too (agreement, listed so that a change shows).
-BOTH_REFUSE_RESPONSE = set(['099', '100', '204-te', 'bad-version', 'chunked', 'cl-big', 'cl-huge', 'cl-max-waits', 'cl-te', 'cl-twice', 'cut-body', 'mixed-1xx-before-te', 'mixed-malformed-before-version', 'status-2-digits', 'status-4-digits'])
+BOTH_REFUSE_RESPONSE = set(['099', '100', '204-te', 'bad-version', 'chunked', 'cl-big', 'cl-huge', 'cl-max-waits', 'cl-te', 'cl-twice', 'cut-body', 'mixed-1xx-before-te', 'mixed-malformed-before-version', 'status-2-digits', 'status-4-digits', 'te-chunked-twice'])
 BOTH_REFUSE_REQUEST = set(['empty', 'mixed-400-cl-before-method', 'mixed-400-line-before-414', 'row1-431-head', 'row10-cl-empty', 'row10-cl-hex', 'row10-cl-list', 'row16-413-huge', 'row2-bad-version', 'row2-empty-line-first', 'row2-empty-method', 'row2-lower-version', 'row2-three-sp', 'row6-http20'])
 
 

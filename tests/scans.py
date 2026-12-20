@@ -28,7 +28,8 @@ CLASSES = {
     "digit": DIGIT,
     "hostchar": set(b"abcdefghijklmnopqrstuvwxyz0123456789-."),  # PLAN §1, `auth`
 }
-PCT_CLASSES = {"pathchar", "abschar", "authchar"}  # "%" is the triplets' business (uri_ok)
+# "%" (37) is in none of pathchar, abschar and authchar: a percent triplet is uri_ok's business
+# (RFC 3986 §2.1, pct-encoded), so the class itself answers false for it.
 
 
 def main():
@@ -40,8 +41,6 @@ def main():
 
     for name, members in CLASSES.items():
         for c in range(256):
-            if name in PCT_CLASSES and c == 37:
-                continue
             add(f"in_class {name} {c}", f"prim in_class {name} {c}", "true" if c in members else "false")
     G = request(b"GET", b"/a", [(b"X", b"  v  ")])
     add("byte_at 0", f"prim byte_at {hx(G)} 0", str(G[0]))
@@ -148,6 +147,39 @@ def main():
     add("send-resp 101", f"send-resp GET 101 {hx(b'Switching')} {fx([rf[0], (b'Content-Length', b'0'), rf[2]])} -", "false")
     add("send-resp Trailer", f"send-resp GET 200 {hx(b'OK')} {fx(rf + [(b'Trailer', b'X')])} {hx(b'ok')}", "false")
     add("send-resp HEAD keeps CL", f"send-resp HEAD 200 {hx(b'OK')} {fx(rf)} {hx(b'ok')}", "true")
+    # Conformance review B1: 205 has no content, so its one Content-Length is 0 (RFC 9110
+    # §15.3.6), for HEAD too; 204 has none (RFC 9110 §8.6).
+    f205 = lambda cl: [rf[0], (b"Content-Length", cl), rf[2]]  # noqa: E731
+    add("send-resp 205 HEAD, CL 1", f"send-resp HEAD 205 {hx(b'Reset Content')} {fx(f205(b'1'))} -", "false")
+    add("send-resp 205 HEAD, CL 0", f"send-resp HEAD 205 {hx(b'Reset Content')} {fx(f205(b'0'))} -", "true")
+    add("send-resp 205 HEAD, no CL", f"send-resp HEAD 205 {hx(b'Reset Content')} {fx([rf[0], rf[2]])} -", "false")
+    add("send-resp 205 with body", f"send-resp GET 205 {hx(b'Reset Content')} {fx(f205(b'1'))} {hx(b'x')}", "false")
+    add("send-resp 204 HEAD with CL 0", f"send-resp HEAD 204 {hx(b'No Content')} {fx(f205(b'0'))} -", "false")
+    add("send-resp TE", f"send-resp GET 200 {hx(b'OK')} {fx(rf + [(b'TE', b'trailers')])} {hx(b'ok')}", "false")
+    # Conformance review S2: our client sends no Trailer, TE, Transfer-Encoding, Upgrade or Expect,
+    # and no Connection option but close (RFC 9110 §7.6.1, §10.1.4).
+    for label, extra in (("Trailer", [(b"Trailer", b"X")]), ("TE trailers", [(b"TE", b"trailers")]),
+                         ("TE chunked", [(b"TE", b"chunked")]), ("Connection: Host", [(b"Connection", b"Host")]),
+                         ("Upgrade", [(b"Upgrade", b"h2c")]), ("Expect", [(b"Expect", b"100-continue")])):
+        add(f"send-req {label}", f"send-req {hx(AUTH)} GET {hx(b'/health')} {fx(hf + extra)} -", "false")
+    add("send-req Connection: close, TE", f"send-req {hx(AUTH)} GET {hx(b'/health')} {fx(trimmed([(b'Connection', b'close, TE')]))} -", "false")
+    add("send-req close twice, any case", f"send-req {hx(AUTH)} GET {hx(b'/health')} {fx(hf + [(b'connection', b'CLOSE')])} -", "true")
+    # Conformance review S1: RFC 9110 §5.6.7's day-names and months, case-sensitive.
+    days, months = b"Mon Tue Wed Thu Fri Sat Sun".split(), b"Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split()
+    for i, dn in enumerate(days):
+        add(f"imf_shape {dn.decode()}", f"prim imf_shape {hx(dn + DATE[3:])}", "true")
+        add(f"imf_shape {dn.decode().upper()}", f"prim imf_shape {hx(dn.upper() + DATE[3:])}", "false")
+        add(f"imf_shape {dn.decode().lower()}", f"prim imf_shape {hx(dn.lower() + DATE[3:])}", "false")
+    for mn in months:
+        add(f"imf_shape {mn.decode()}", f"prim imf_shape {hx(DATE[:8] + mn + DATE[11:])}", "true")
+        add(f"imf_shape {mn.decode().upper()}", f"prim imf_shape {hx(DATE[:8] + mn.upper() + DATE[11:])}", "false")
+    add("imf_shape Foo/Xxx", f"prim imf_shape {hx(b'Foo, 20 Xxx 2026 16:00:00 GMT')}", "false")
+    add("imf_shape month as day", f"prim imf_shape {hx(b'Jan, 20 Dec 2026 16:00:00 GMT')}", "false")
+    add("imf_shape day as month", f"prim imf_shape {hx(b'Sun, 20 Sun 2026 16:00:00 GMT')}", "false")
+    # Conformance review S5: the host is 1 to 253 bytes (a canonical DnsName's maximum).
+    for n, want in ((253, "true"), (254, "false")):
+        add(f"auth_shape host {n}", f"prim auth_shape {hx(b'a' * n + b':65535')}", want)
+        add(f"auth_shape dotted host {n}", f"prim auth_shape {hx((b'a' * 62 + b'.') * 4 + b'a' * (n - 252) + b':1')}", want)
     for code in (400, 413, 414, 431, 501, 500):
         body = REASONS[code] + b"\n"
         fields = [(b"Date", DATE), (b"Content-Type", b"text/plain"), (b"Content-Length", b"%d" % len(body)), (b"Connection", b"close")]
@@ -169,7 +201,6 @@ def main():
             t.check(label, True, g.isdigit() and int(g) > 65536, f"{line[:120]} answered {g}")
         else:
             t.check(label, want, g, line[:160])
-    t.note("skipped: byte 37 (%) in pathchar, abschar and authchar, whose percent triplets uri_ok checks")
     t.done()
 
 
