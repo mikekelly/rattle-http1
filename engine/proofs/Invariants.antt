@@ -1,0 +1,21 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], cond, drop, eqb, false, leb, length, ltb, min, not,
+    take, true, ℕ, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from Rattle.http1_engine.crate.given use put-given, absorb-given
+use Rattle.rfc9112.specs.Engine as eng
+
+abbrev pub put {𝓁} : put-given {𝓁, _}
+put = record {
+  copy = λ now. now.out.old ++ now.copy-iterator ≡ now.args.out.old ++ now.args.xs.now;
+}
+
+abbrev pub absorb {𝓁} : absorb-given {𝓁, _}
+absorb = record {
+  take = λ now. (eng.absorb now.args.h.old now.args.buf.now
+      ≡ ((eng.absorb now.h.old now.take-iterator).0, now.i + (eng.absorb now.h.old now.take-iterator).1))
+    × (now.i + length now.take-iterator ≡ length now.buf.now);
+}

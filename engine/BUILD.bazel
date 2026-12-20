@@ -1,0 +1,16 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+# The I3 sans-IO engines of HTTP/1.1: the server and the client of one connection, one request
+# each, as Rattle types whose models are the twin's (//rfc9112 specs/Engine.antt). Every event
+# is an exact equation with the twin's step function.
+rattle_library(
+    name = "http1_engine",
+    deps = [
+        "//encode:http1_encode",
+        "//rfc9112",
+        "//types:http1_types",
+        "//wire:http1_wire",
+        "@rattle//library/std",
+    ],
+    visibility = ["//visibility:public"],
+)
