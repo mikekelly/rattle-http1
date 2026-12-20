@@ -159,19 +159,21 @@ request_send_ok auth r =
 
 -- **What our server sends** in answer to a request with method m (PROFILE "Responses", "Origin
 -- responses"): the client twin reads it back as `head_view m r`; never 304 (nor 1xx, which
--- parsing refuses); exactly one Date of IMF-fixdate shape (RFC 9110 §6.6.1); `Connection:
--- close`; Allow on 405 (RFC 9110 §15.5.6); no Transfer-Encoding, Upgrade, Expect, Trailer or
--- TE; for 204 no content and no Content-Length (RFC 9110 §15.3.5, §8.6: the client refuses
--- one); otherwise exactly one Content-Length, equal to the body's length, which is at most
--- BODY_MAX (for HEAD, the GET representation's, RFC 9110 §8.6, which the client never reads:
--- the bound makes the capped `decimal` exact); for 205 that body is empty, so the
--- Content-Length is 0 (RFC 9110 §15.3.6).
+-- parsing refuses); exactly one Date of IMF-fixdate shape (RFC 9110 §6.6.1); a `Connection:
+-- close` line and no other Connection option (every Connection line is exactly `close`: RFC
+-- 9110 §7.6.1 forbids nominating end-to-end fields); Allow on 405 (RFC 9110 §15.5.6); no
+-- Transfer-Encoding, Upgrade, Expect, Trailer or TE; for 204 no content and no Content-Length
+-- (RFC 9110 §15.3.5, §8.6: the client refuses one); otherwise exactly one Content-Length, equal
+-- to the body's length, which is at most BODY_MAX (for HEAD, the GET representation's, RFC 9110
+-- §8.6, which the client never reads: the bound makes the capped `decimal` exact); for 205 that
+-- body is empty, so the Content-Length is 0 (RFC 9110 §15.3.6).
 abbrev pub response_send_ok : Method → Response → Bool
 response_send_ok m r =
     response_as (parse_response m (serialize_response m r)) (head_view m r) (length (serialize_response m r))
       && not (eqb r.status 304)
       && eqb (outward r.fields).dates 1 && imf_shape (outward r.fields).date
       && ltb 0 (outward r.fields).closes
+      && eqb (outward r.fields).connections (outward r.fields).closes
       && (not (eqb r.status 405) || ltb 0 (outward r.fields).allows)
       && eqb (outward r.fields).forbidden 0
       && cond (eqb r.status 204) (eqb (length r.body) 0)

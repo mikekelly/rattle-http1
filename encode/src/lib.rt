@@ -426,7 +426,7 @@ fn response_ok_on(m: Method, r: &Response, b: &[u8]) -> bool
             && decimal(&o.length_value) == r.body.len()
     };
     back && r.status != 304 && o.dates == 1 && imf_shape(&o.date) && 0 < o.closes
-        && (r.status != 405 || 0 < o.allows) && o.forbidden == 0 && tail
+        && o.connections == o.closes && (r.status != 405 || 0 < o.allows) && o.forbidden == 0 && tail
 }
 
 /// **What our client sends** (PROFILE "The client"): the server twin with authority `auth`
@@ -441,10 +441,10 @@ pub fn request_send_ok(auth: &[u8], r: &Request) -> bool
 
 /// **What our server sends** in answer to a request with method `m` (PROFILE "Responses",
 /// "Origin responses"): the client twin reads the bytes back as `head_view m r`; never 304; one
-/// Date of IMF-fixdate shape; `Connection: close`; Allow on 405; no Transfer-Encoding, Upgrade,
-/// Expect, Trailer or TE; for 204 no content (and, by the read-back, no Content-Length);
-/// otherwise one Content-Length equal to the body's length, at most 65,536 bytes (for HEAD, the
-/// GET representation's); for 205 that body is empty.
+/// Date of IMF-fixdate shape; `Connection: close`, and every Connection line is exactly `close`;
+/// Allow on 405; no Transfer-Encoding, Upgrade, Expect, Trailer or TE; for 204 no content (and,
+/// by the read-back, no Content-Length); otherwise one Content-Length equal to the body's length,
+/// at most 65,536 bytes (for HEAD, the GET representation's); for 205 that body is empty.
 pub fn response_send_ok(m: Method, r: &Response) -> bool
     ensures { result ≡ enc.response_send_ok m r.now }
 {

@@ -27,6 +27,7 @@ response_ok_on m r b =
       && not (eqb r.status 304)
       && eqb (outward r.fields).dates 1 && imf_shape (outward r.fields).date
       && ltb 0 (outward r.fields).closes
+      && eqb (outward r.fields).connections (outward r.fields).closes
       && (not (eqb r.status 405) || ltb 0 (outward r.fields).allows)
       && eqb (outward r.fields).forbidden 0
       && cond (eqb r.status 204) (eqb (length r.body) 0)

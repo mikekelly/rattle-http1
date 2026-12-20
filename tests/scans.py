@@ -156,6 +156,11 @@ def main():
     add("send-resp 205 with body", f"send-resp GET 205 {hx(b'Reset Content')} {fx(f205(b'1'))} {hx(b'x')}", "false")
     add("send-resp 204 HEAD with CL 0", f"send-resp HEAD 204 {hx(b'No Content')} {fx(f205(b'0'))} -", "false")
     add("send-resp TE", f"send-resp GET 200 {hx(b'OK')} {fx(rf + [(b'TE', b'trailers')])} {hx(b'ok')}", "false")
+    # Our server sends no Connection option but close either (RFC 9110 §7.6.1; PROFILE: the
+    # server answers with Connection: close).
+    add("send-resp Connection: x-foo", f"send-resp GET 200 {hx(b'OK')} {fx(rf + [(b'Connection', b'x-foo')])} {hx(b'ok')}", "false")
+    add("send-resp HEAD Connection: keep-alive", f"send-resp HEAD 200 {hx(b'OK')} {fx(rf + [(b'Connection', b'keep-alive')])} {hx(b'ok')}", "false")
+    add("send-resp close twice, any case", f"send-resp GET 200 {hx(b'OK')} {fx(rf + [(b'connection', b'CLOSE')])} {hx(b'ok')}", "true")
     # Conformance review S2: our client sends no Trailer, TE, Transfer-Encoding, Upgrade or Expect,
     # and no Connection option but close (RFC 9110 §7.6.1, §10.1.4).
     for label, extra in (("Trailer", [(b"Trailer", b"X")]), ("TE trailers", [(b"TE", b"trailers")]),

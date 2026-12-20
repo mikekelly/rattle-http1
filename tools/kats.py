@@ -298,6 +298,12 @@ def sending_kats():
     f405 = [(b"Date", DATE), (b"Allow", b"GET, HEAD"), (b"Content-Length", b"0"), (b"Connection", b"close")]
     ek("405", "GET", resp(405, b"Method Not Allowed", f405, b""), f"Ok {L(head_bytes(405, b'Method Not Allowed', f405))}")
     ek("te-response", "GET", resp(200, b"OK", hf + [(b"TE", b"trailers")], b"ok"), "Err NotSendable")
+    # Our server, like our client, sends no Connection option but close (RFC 9110 §7.6.1).
+    ek("resp-connection-keep-alive", "GET", resp(200, b"OK", hf + [(b"Connection", b"keep-alive")], b"ok"), "Err NotSendable",
+       comment="A second Connection line with another option: not sent, although `close` is there.")
+    fcc = hf + [(b"connection", b"CLOSE")]
+    ek("resp-connection-close-twice", "GET", resp(200, b"OK", fcc, b"ok"), f"Ok {L(head_bytes(200, b'OK', fcc) + b'ok')}",
+       comment="Every Connection line `close`, in any case: sendable.")
     # Conformance review S2: our client sends no Trailer, TE, Transfer-Encoding, Upgrade or Expect,
     # and no Connection option but close.
     def hreq(extra):

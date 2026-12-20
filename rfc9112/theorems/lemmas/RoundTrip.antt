@@ -162,6 +162,6 @@ pub encode-response-roundtrip : (m : Method) (r : Response) (cap : ℕ) (s : Lis
 encode-response-roundtrip m r cap s h =
     let e = encoded (ltb cap (length (serialize_response m r))) (response_send_ok m r) _ _ (serialize_response m r) s h in
     let first : response_as (parse_response m (serialize_response m r)) (head_view m r) (length (serialize_response m r)) ≡ true =
-        and-l (and-l (and-l (and-l (and-l (and-l (and-l e.0)))))) in
+        and-l (and-l (and-l (and-l (and-l (and-l (and-l (and-l e.0))))))) in
     let back = response_as-eq (parse_response m (serialize_response m r)) (head_view m r) (length (serialize_response m r)) first in
     ap (λ x. parse_response m x) (sym e.1) ∙ back ∙ ap (λ x. RespComplete (head_view m r) (length x)) e.1
