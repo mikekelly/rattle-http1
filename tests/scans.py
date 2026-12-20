@@ -169,6 +169,7 @@ def main():
             t.check(label, True, g.isdigit() and int(g) > 65536, f"{line[:120]} answered {g}")
         else:
             t.check(label, want, g, line[:160])
+    t.note("skipped: byte 37 (%) in pathchar, abschar and authchar, whose percent triplets uri_ok checks")
     t.done()
 
 

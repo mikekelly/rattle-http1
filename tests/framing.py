@@ -14,8 +14,8 @@ import random
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from driver import (AUTH, DATE, Tally, answers, fx, hx, request, response, sum_request,  # noqa: E402
-                    sum_response, trimmed)
+from driver import (AUTH, DATE, Tally, answers, fx, hx, parse_fields, request, response,  # noqa: E402
+                    sum_request, sum_response, trimmed, unhx)
 from fixtures import REQUESTS, RESPONSES  # noqa: E402
 
 SEED = 20261220  # public seed of the random partitions
@@ -79,6 +79,34 @@ def prefix_want(server, i, d, whole, outcome):
     return f"{kinds}:{consumed}:{i - int(consumed)}:{s}|{outcome}"
 
 
+CODE_LETTER = {"refusal": None, "broken-malformed": "m", "broken-too_large": "l", "broken-unsupported": "u",
+               "broken-truncated": "t", "misuse": "x", "unencodable": "e"}
+
+
+def summary_of_step(word, left):
+    """The summary that a step's full answer (and the kept rest) gives: the driver's `server` and
+    `client` answers, reduced in Python to check the driver's own summaries."""
+    parts = word.split(";")
+    kinds, s = "", 0
+    for a in parts[1:]:
+        f = a.split(".")
+        if f[0] == "need":
+            continue
+        if f[0] == "write":
+            kinds += "W" + f[1]
+        elif f[0] == "dispatch":
+            kinds += "D"
+            s = sum_request(f[1], unhx(f[2]), parse_fields(f[3]), unhx(f[4]))
+        elif f[0] == "deliver":
+            kinds += "R"
+            s = sum_response(int(f[1]), unhx(f[2]), parse_fields(f[3]), unhx(f[4]))
+        elif f[0] == "close":
+            kinds += "C"
+        elif f[0] == "fail":
+            kinds += "F" + (f[1].split("-")[1] if f[1].startswith("refusal-") else CODE_LETTER[f[1]])
+    return f"{kinds}:{parts[0]}:{len(unhx(left))}:{s}"
+
+
 def fixtures():
     """(label, server?, role words, message with suffix, its message length, expectation)."""
     out = []
@@ -105,6 +133,14 @@ def main():
     for name, server, role, msg, full, exp in fixtures():
         n = len(full)
         whole, d, outcome = (server_want if server else client_want)(msg, exp, n)
+        # The one-Input run in full (`server`/`client`), reduced to its summary here.
+        if server:
+            lines.append(f"{role} in={hx(full)} left")
+        else:
+            m = role.split(" ")[2]
+            lines.append(f"client {hx(AUTH)} submit={m}/2f/{fx(trimmed([(b'Connection', b'close')]))}/- in={hx(full)} left")
+        wants.append(("one-Input", whole))
+        labels.append(f"one-Input {name}")
         # Every two-way split.
         lines.append(f"splits {role} {hx(full)}")
         wants.append(" ".join([whole] * (n + 1)))
@@ -132,6 +168,10 @@ def main():
         counts["eof"] += n + 1
     got = answers(lines)
     for label, line, want, g in zip(labels, lines, wants, got):
+        if isinstance(want, tuple):
+            w = g.split(" ")
+            t.check(label, want[1], summary_of_step(w[-2], w[-1]), "the full answer reduced to a summary")
+            continue
         if want != g:
             ws, gs = want.split(" "), g.split(" ")
             first = next((i for i, (a, b) in enumerate(zip(ws, gs)) if a != b), min(len(ws), len(gs)))
