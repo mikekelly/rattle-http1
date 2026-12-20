@@ -2,7 +2,8 @@
 -- completes one, and then exactly once and exactly that request; a refusal never dispatches and
 -- leaves exactly the error response queued.
 
-from RattleGenerated.Prelude use Bool, List, [], drop, ℕ, ◌++◌, ◌∷◌, ◌≡◌
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use Bool, List, [], drop, length, ℕ, ◌++◌, ◌∷◌, ◌≡◌
 from std.List use append-nil
 from std.Path use ap, refl, sym, ◌∙◌
 from Rattle.rfc9112.specs.Message use
@@ -110,3 +111,45 @@ client-delivers auth m b cs =
     sym (delivered-acts_of (feed_client (client auth (CRead m []) b) [] cs).actions)
       ∙ ap delivered (client-agree auth m b cs).1
       ∙ delivered-client_acts (parse_response m (concat cs))
+
+-- ---- Only when complete, and exactly once.
+
+abbrev pub head_or : {A : Type 0} → A → List A → A
+head_or d [] = d
+head_or d (x ∷ _) = x
+
+abbrev pub tail_of : {A : Type 0} → List A → List A
+tail_of [] = []
+tail_of (_ ∷ r) = r
+
+nil-cons : {A : Type 0} {q : A} {qs : List A} → [] ≡ q ∷ qs → ⊥
+nil-cons h = let k : 0 ≡ suc (length _) = ap length h in absurd omega
+
+dispatch-only-o : (o : ReqOutcome) (q : Request) (qs : List Request) → outcome_dispatch o ≡ q ∷ qs
+    → ((n : ℕ) × (o ≡ ReqComplete q n)) × (qs ≡ [])
+dispatch-only-o (ReqComplete r n) q qs h = ((n, ap (λ w. ReqComplete w n) (ap (head_or r) h)), sym (ap tail_of h))
+dispatch-only-o ReqIncomplete q qs h = absurd (nil-cons h)
+dispatch-only-o (Refused c hp) q qs h = absurd (nil-cons h)
+dispatch-only-o ReqTruncated q qs h = absurd (nil-cons h)
+
+-- **T-NODISPATCH (server), as stated.** A fed server that dispatches a request q has read a
+-- stream that completes exactly q, and dispatches nothing else.
+pub server-dispatch-only : (auth date : List ℕ) (cs : List (List ℕ)) (q : Request) (qs : List Request)
+    → dispatched (feed_server (server_new auth date) [] cs).actions ≡ q ∷ qs
+    → ((n : ℕ) × (parse_request auth (concat cs) ≡ ReqComplete q n)) × (qs ≡ [])
+server-dispatch-only auth date cs q qs h =
+    dispatch-only-o (parse_request auth (concat cs)) q qs (sym (server-dispatches auth date cs) ∙ h)
+
+deliver-only-o : (o : RespOutcome) (q : Response) (qs : List Response) → outcome_deliver o ≡ q ∷ qs
+    → ((n : ℕ) × (o ≡ RespComplete q n)) × (qs ≡ [])
+deliver-only-o (RespComplete r n) q qs h = ((n, ap (λ w. RespComplete w n) (ap (head_or r) h)), sym (ap tail_of h))
+deliver-only-o RespIncomplete q qs h = absurd (nil-cons h)
+deliver-only-o (RespFailed f) q qs h = absurd (nil-cons h)
+
+-- **T-NODISPATCH (client), as stated.** A client that delivers a response q has read a stream
+-- that completes exactly q, and delivers nothing else.
+pub client-deliver-only : (auth : List ℕ) (m : Method) (b : List ℕ) (cs : List (List ℕ)) (q : Response) (qs : List Response)
+    → delivered (feed_client (client auth (CRead m []) b) [] cs).actions ≡ q ∷ qs
+    → ((n : ℕ) × (parse_response m (concat cs) ≡ RespComplete q n)) × (qs ≡ [])
+client-deliver-only auth m b cs q qs h =
+    deliver-only-o (parse_response m (concat cs)) q qs (sym (client-delivers auth m b cs) ∙ h)
