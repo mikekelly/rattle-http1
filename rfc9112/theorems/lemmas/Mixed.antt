@@ -31,6 +31,7 @@ from Rattle.rfc9112theorems.specs.Lemmas.NoDispatch use
     delivered, delivered-acts_of, delivered-client_acts, outcome_deliver
 from Rattle.rfc9112theorems.specs.Lemmas.Events use clive, cphase_of, cpre-form, delivered-append, delivered-cond
 from Rattle.rfc9112theorems.specs.Lemmas.Association use client-submit, cond-true, only-o
+from Rattle.rfc9112theorems.specs.Lemmas.Suffix use response-complete-prefix
 
 -- The adapter's events: the next chunk of input, or an acknowledgement of k sent bytes.
 pub data Ev : Type 0 where
@@ -84,6 +85,7 @@ cwritten-le a CClosed b k l hk = absurd (false≢true l)
 abbrev pub AckP : List ℕ → Method → List ℕ → List ℕ → ℕ → Client → Type 0
 AckP auth m q y k c =
     ((client_step c (CWritten k)).0 ≡ client_after auth m (drop k q) y) × (delivered (client_step c (CWritten k)).1.actions ≡ [])
+      × ((client_step c (CWritten k)).1.consumed ≡ 0)
 
 ack-o : (auth : List ℕ) (m : Method) (q y : List ℕ) (k : ℕ) → k ≤ length q → (o : RespOutcome) → parse_response m y ≡ o
     → AckP auth m q y k (client_after auth m q y)
@@ -91,17 +93,20 @@ ack-o auth m q y k hk RespIncomplete e =
     let f = cpre-form auth m q y e in
     let w = cwritten-le auth (cphase_of auth m y) q k f.1 hk in
     subst (AckP auth m q y k) (sym f.0)
-      (ap (λ R. R.0) w.1 ∙ sym (cpre-form auth m (drop k q) y e).0, ap (λ R. delivered R.1.actions) w.1 ∙ w.2)
+      (ap (λ R. R.0) w.1 ∙ sym (cpre-form auth m (drop k q) y e).0, ap (λ R. delivered R.1.actions) w.1 ∙ w.2,
+       ap (λ R. R.1.consumed) w.1)
 ack-o auth m q y k hk (RespComplete r n) e =
-    subst (AckP auth m q y k) (sym (ap (client_state auth m q y) e)) (sym (ap (client_state auth m (drop k q) y) e), refl)
+    subst (AckP auth m q y k) (sym (ap (client_state auth m q y) e)) (sym (ap (client_state auth m (drop k q) y) e), refl, refl)
 ack-o auth m q y k hk (RespFailed f) e =
-    subst (AckP auth m q y k) (sym (ap (client_state auth m q y) e)) (sym (ap (client_state auth m (drop k q) y) e), refl)
+    subst (AckP auth m q y k) (sym (ap (client_state auth m q y) e)) (sym (ap (client_state auth m (drop k q) y) e), refl, refl)
 
 -- An acknowledgement of at most the queue: before the decision it drops that many bytes of the
--- queue; after it, it is ignored (the queue was discarded). Either way it delivers nothing.
+-- queue; after it, it is ignored (the queue was discarded). Either way it delivers nothing and
+-- consumes no input.
 pub client-ack-after : (auth : List ℕ) (m : Method) (q y : List ℕ) (k : ℕ) → k ≤ length q
     → ((client_step (client_after auth m q y) (CWritten k)).0 ≡ client_after auth m (drop k q) y)
       × (delivered (client_step (client_after auth m q y) (CWritten k)).1.actions ≡ [])
+      × ((client_step (client_after auth m q y) (CWritten k)).1.consumed ≡ 0)
 client-ack-after auth m q y k hk = ack-o auth m q y k hk (parse_response m y) refl
 
 -- ---- Any interleaving.
@@ -111,6 +116,7 @@ MixP auth m b y a es F =
     (F.state ≡ client_after auth m (drop (a + acked es) b) (y ++ chunks es))
       × (outcome_deliver (parse_response m y) ++ delivered F.actions ≡ outcome_deliver (parse_response m (y ++ chunks es)))
       × (F.left ≡ drop (ccons_of m (y ++ chunks es)) (y ++ chunks es))
+      × (ccons_of m y + F.consumed ≡ ccons_of m (y ++ chunks es))
 
 -- What the client's actions without NeedInput say of its deliveries.
 pub deliver-step : (o o' : RespOutcome) (acts : List Action) → client_acts o ++ acts_of acts ≡ client_acts o'
@@ -129,7 +135,8 @@ mix-from auth m b [] y a le =
     let a0 : a + 0 ≡ a = omega in
     (sym (ap₂ (λ j w. client_after auth m (drop j b) w) a0 an),
      append-nil (outcome_deliver (parse_response m y)) ∙ sym (ap (λ w. outcome_deliver (parse_response m w)) an),
-     sym (ap (λ w. drop (ccons_of m w) w) an))
+     sym (ap (λ w. drop (ccons_of m w) w) an),
+     let q : ccons_of m (y ++ []) ≡ ccons_of m y = ap (ccons_of m) an in omega)
 mix-from auth m b (Chunk x ∷ es) y a le =
     let st = client-step-agree auth m (drop a b) y x in
     let ih = mix-from auth m b es (y ++ x) a le in
@@ -149,7 +156,11 @@ mix-from auth m b (Chunk x ∷ es) y a le =
        ∙ ap (λ w. w ++ delivered F.actions) d1
        ∙ g.1
        ∙ ap (λ w. outcome_deliver (parse_response m w)) assoc,
-     g.2 ∙ ap (λ w. drop (ccons_of m w) w) assoc)
+     g.2 ∙ ap (λ w. drop (ccons_of m w) w) assoc,
+     let s1 = st.1 in
+     let g3 = g.3 in
+     let q : ccons_of m ((y ++ x) ++ chunks es) ≡ ccons_of m (y ++ (x ++ chunks es)) = ap (ccons_of m) assoc in
+     omega)
 mix-from auth m b (Ack k ∷ es) y a le =
     let le2 : a + (k + acked es) ≤ length b = le in
     let ld : length (drop a b) ≡ length b - a = length-drop a b in
@@ -164,7 +175,10 @@ mix-from auth m b (Ack k ∷ es) y a le =
     (g.0 ∙ ap (λ i. client_after auth m (drop i b) (y ++ chunks es)) j,
      ap (λ w. outcome_deliver (parse_response m y) ++ w) (delivered-append A F.actions ∙ ap (λ w. w ++ delivered F.actions) ak.1)
        ∙ g.1,
-     g.2)
+     g.2,
+     let g3 = g.3 in
+     let k0 = ak.2 in
+     omega)
 
 -- **N4 (client), interleaved acknowledgements.** From the client after a submit (method m,
 -- queue b), for any interleaving es of the response's chunks with acknowledgements summing to
@@ -175,10 +189,35 @@ mix-from auth m b (Ack k ∷ es) y a le =
 pub client-mixed : (auth : List ℕ) (m : Method) (b : List ℕ) (es : List Ev) → acked es ≤ length b
     → ((feed_mixed (client auth (CRead m []) b) [] es).state ≡ client_after auth m (drop (acked es) b) (chunks es))
       × (delivered (feed_mixed (client auth (CRead m []) b) [] es).actions ≡ outcome_deliver (parse_response m (chunks es)))
+      × ((feed_mixed (client auth (CRead m []) b) [] es).consumed ≡ ccons_of m (chunks es))
+      × ((feed_mixed (client auth (CRead m []) b) [] es).left ≡ drop (feed_mixed (client auth (CRead m []) b) [] es).consumed (chunks es))
 client-mixed auth m b es le =
     let g = mix-from auth m b es [] 0 (omega) in
     let j : 0 + acked es ≡ acked es = omega in
-    (g.0 ∙ ap (λ i. client_after auth m (drop i b) (chunks es)) j, g.1)
+    let g3 : ccons_of m [] + (feed_mixed (client auth (CRead m []) b) [] es).consumed ≡ ccons_of m (chunks es) = g.3 in
+    let z0 : ccons_of m [] ≡ 0 = refl in
+    let n : (feed_mixed (client auth (CRead m []) b) [] es).consumed ≡ ccons_of m (chunks es) = omega in
+    (g.0 ∙ ap (λ i. client_after auth m (drop i b) (chunks es)) j, g.1, n,
+     g.2 ∙ ap (λ k. drop k (chunks es)) (sym n))
+
+-- **N4, a delivery's bytes.** When the stream x = chunks es completes q in n bytes, the client
+-- delivers exactly [ q ], has consumed exactly n bytes, those n bytes alone complete q, the rest
+-- of x is left unconsumed, and the client is done with its queue discarded.
+pub client-mixed-complete : (auth : List ℕ) (m : Method) (b : List ℕ) (es : List Ev) (q : Response) (n : ℕ)
+    → acked es ≤ length b → parse_response m (chunks es) ≡ RespComplete q n
+    → (delivered (feed_mixed (client auth (CRead m []) b) [] es).actions ≡ [ q ])
+      × ((feed_mixed (client auth (CRead m []) b) [] es).consumed ≡ n)
+      × (parse_response m (take n (chunks es)) ≡ RespComplete q n)
+      × ((feed_mixed (client auth (CRead m []) b) [] es).left ≡ drop n (chunks es))
+      × ((feed_mixed (client auth (CRead m []) b) [] es).state ≡ client auth CDone [])
+client-mixed-complete auth m b es q n le e =
+    let c = client-mixed auth m b es le in
+    let cn : (feed_mixed (client auth (CRead m []) b) [] es).consumed ≡ n = c.2 ∙ ap (client_consumed (chunks es)) e in
+    (c.1 ∙ ap outcome_deliver e,
+     cn,
+     response-complete-prefix m (chunks es) q n e,
+     c.3 ∙ ap (λ k. drop k (chunks es)) cn,
+     c.0 ∙ ap (client_state auth m (drop (acked es) b) (chunks es)) e)
 
 -- **B4 / I-2 with interleaving.** A new client that submits r (encoded as b), then sees any
 -- interleaving es of response chunks and acknowledgements summing to at most |b|, delivers
@@ -200,3 +239,42 @@ pub client-i2-mixed-only : (auth : List ℕ) (r : Request) (b : List ℕ) (es : 
     → ((n : ℕ) × (parse_response r.method (chunks es) ≡ RespComplete q n)) × (qs ≡ [])
 client-i2-mixed-only auth r b es q qs h le d =
     only-o (parse_response r.method (chunks es)) q qs (sym (client-i2-mixed auth r b es h le) ∙ d)
+
+-- **B4 / I-2 with interleaving: consumption.** After the submit (which consumes nothing), the
+-- interleaved feed consumes exactly what the stream determines, `ccons_of r.method (chunks es)`,
+-- leaves the rest of the stream, and ends in the state that the stream determines.
+pub client-i2-mixed-feed : (auth : List ℕ) (r : Request) (b : List ℕ) (es : List Ev)
+    → encode_request auth r OUTPUT_MAX ≡ Ok b → acked es ≤ length b
+    → ((client_step (client_new auth) (CSubmit r)).1.consumed ≡ 0)
+      × ((feed_mixed (client_step (client_new auth) (CSubmit r)).0 [] es).consumed ≡ ccons_of r.method (chunks es))
+      × ((feed_mixed (client_step (client_new auth) (CSubmit r)).0 [] es).left
+           ≡ drop (feed_mixed (client_step (client_new auth) (CSubmit r)).0 [] es).consumed (chunks es))
+      × ((feed_mixed (client_step (client_new auth) (CSubmit r)).0 [] es).state
+           ≡ client_after auth r.method (drop (acked es) b) (chunks es))
+client-i2-mixed-feed auth r b es h le =
+    let c = client-mixed auth r.method b es le in
+    subst (λ R. (R.1.consumed ≡ 0)
+                  × ((feed_mixed R.0 [] es).consumed ≡ ccons_of r.method (chunks es))
+                  × ((feed_mixed R.0 [] es).left ≡ drop (feed_mixed R.0 [] es).consumed (chunks es))
+                  × ((feed_mixed R.0 [] es).state ≡ client_after auth r.method (drop (acked es) b) (chunks es)))
+      (sym (client-submit auth r b h)) (refl, c.2, c.3, c.0)
+
+-- **B4 / I-2 with interleaving, exactly.** If the exchange delivers q (and possibly more), then
+-- the stream completes q in some n bytes, nothing else is delivered, the feed consumed exactly
+-- those n bytes, which alone complete q, and left the rest of the stream.
+pub client-i2-mixed-exact : (auth : List ℕ) (r : Request) (b : List ℕ) (es : List Ev) (q : Response) (qs : List Response)
+    → encode_request auth r OUTPUT_MAX ≡ Ok b → acked es ≤ length b
+    → delivered ((client_step (client_new auth) (CSubmit r)).1.actions
+                   ++ (feed_mixed (client_step (client_new auth) (CSubmit r)).0 [] es).actions) ≡ q ∷ qs
+    → (n : ℕ) × (parse_response r.method (chunks es) ≡ RespComplete q n) × (qs ≡ [])
+        × ((feed_mixed (client_step (client_new auth) (CSubmit r)).0 [] es).consumed ≡ n)
+        × (parse_response r.method (take n (chunks es)) ≡ RespComplete q n)
+        × ((feed_mixed (client_step (client_new auth) (CSubmit r)).0 [] es).left ≡ drop n (chunks es))
+client-i2-mixed-exact auth r b es q qs h le d =
+    let o = client-i2-mixed-only auth r b es q qs h le d in
+    let n = o.0.0 in
+    let e : parse_response r.method (chunks es) ≡ RespComplete q n = o.0.1 in
+    let f = client-i2-mixed-feed auth r b es h le in
+    let cn : (feed_mixed (client_step (client_new auth) (CSubmit r)).0 [] es).consumed ≡ n =
+        f.1 ∙ ap (client_consumed (chunks es)) e in
+    (n, e, o.1, cn, response-complete-prefix r.method (chunks es) q n e, f.2 ∙ ap (λ k. drop k (chunks es)) cn)
