@@ -1,0 +1,189 @@
+//! The HTTP/1.1 messages of the profile and the outcomes of reading them, as Rattle types.
+//! Each has a `Model`: contracts see it as the twin's value (`rfc9112/specs/Message.antt`,
+//! `msg`), so a contract that equates a result with the twin is about these exact fields.
+
+#![targets("x86_64-linux")]
+#![total]
+
+use core::marker::Model;
+
+ghost { use Rattle.rfc9112.specs.Message as msg };
+ghost { use Rattle.rfc9112.specs.Bytes as bytes };
+
+/// RFC 9110 §9: the methods of the profile.
+#[derive(Clone, Copy)]
+pub enum Method {
+    Get,
+    Head,
+    Post,
+}
+
+impl Model for Method {
+    ghost Value = { msg.Method };
+    ghost Get = { msg.GET };
+    ghost Head = { msg.HEAD };
+    ghost Post = { msg.POST };
+}
+
+/// A field line: the name as received, the value without its surrounding OWS.
+#[derive(Drop)]
+pub struct Field {
+    pub name: Vec<u8>,
+    pub value: Vec<u8>,
+}
+
+impl Model for Field {
+    ghost Value = { msg.Field };
+    ghost Field = { λ name value. msg.field name value };
+}
+
+/// A request: method, raw origin-form target, every field line in order, body.
+#[derive(Drop)]
+pub struct Request {
+    pub method: Method,
+    pub target: Vec<u8>,
+    pub fields: Vec<Field>,
+    pub body: Vec<u8>,
+}
+
+impl Model for Request {
+    ghost Value = { msg.Request };
+    ghost Request = { λ method target fields body. msg.request method target fields body };
+}
+
+/// A response: status code, reason phrase, every field line in order, body.
+#[derive(Drop)]
+pub struct Response {
+    pub status: u16,
+    pub reason: Vec<u8>,
+    pub fields: Vec<Field>,
+    pub body: Vec<u8>,
+}
+
+impl Model for Response {
+    ghost Value = { msg.Response };
+    ghost Response = { λ status reason fields body. msg.response status reason fields body };
+}
+
+/// The server's refusals, and 500.
+#[derive(Clone, Copy)]
+pub enum Code {
+    BadRequest,
+    ContentTooLarge,
+    UriTooLong,
+    FieldsTooLarge,
+    NotImplemented,
+    ServerError,
+}
+
+impl Model for Code {
+    ghost Value = { msg.Code };
+    ghost BadRequest = { msg.BadRequest };
+    ghost ContentTooLarge = { msg.ContentTooLarge };
+    ghost UriTooLong = { msg.UriTooLong };
+    ghost FieldsTooLarge = { msg.FieldsTooLarge };
+    ghost NotImplemented = { msg.NotImplemented };
+    ghost ServerError = { msg.ServerError };
+}
+
+/// The client's failures.
+#[derive(Clone, Copy)]
+pub enum Failure {
+    Malformed,
+    TooLarge,
+    Unsupported,
+    Truncated,
+}
+
+impl Model for Failure {
+    ghost Value = { msg.Failure };
+    ghost Malformed = { msg.Malformed };
+    ghost TooLarge = { msg.TooLarge };
+    ghost Unsupported = { msg.Unsupported };
+    ghost Truncated = { msg.Truncated };
+}
+
+/// What reading a request from the bytes so far gives.
+#[derive(Drop)]
+pub enum ReqOutcome {
+    Incomplete,
+    Complete(Request, usize),
+    Refused(Code, bool),
+    Truncated,
+}
+
+impl Model for ReqOutcome {
+    ghost Value = { msg.ReqOutcome };
+    ghost Incomplete = { msg.ReqIncomplete };
+    ghost Complete = { λ r n. msg.ReqComplete r n };
+    ghost Refused = { λ c h. msg.Refused c h };
+    ghost Truncated = { msg.ReqTruncated };
+}
+
+/// What reading a response from the bytes so far gives.
+#[derive(Drop)]
+pub enum RespOutcome {
+    Incomplete,
+    Complete(Response, usize),
+    Failed(Failure),
+}
+
+impl Model for RespOutcome {
+    ghost Value = { msg.RespOutcome };
+    ghost Incomplete = { msg.RespIncomplete };
+    ghost Complete = { λ r n. msg.RespComplete r n };
+    ghost Failed = { λ f. msg.RespFailed f };
+}
+
+/// A parsed request head: refused, or method, target, fields and body length.
+#[derive(Drop)]
+pub enum ReqHead {
+    Refused(Code),
+    Ok(Method, Vec<u8>, Vec<Field>, usize),
+}
+
+impl Model for ReqHead {
+    ghost Value = { msg.ReqHead };
+    ghost Refused = { λ c. msg.HeadRefused c };
+    ghost Ok = { λ m t fs cl. msg.HeadOk m t fs cl };
+}
+
+/// A parsed response head: failed, or status, reason, fields and body length.
+#[derive(Drop)]
+pub enum RespHead {
+    Failed(Failure),
+    Ok(u16, Vec<u8>, Vec<Field>, usize),
+}
+
+impl Model for RespHead {
+    ghost Value = { msg.RespHead };
+    ghost Failed = { λ f. msg.HeadFailed f };
+    ghost Ok = { λ s r fs cl. msg.RespHeadOk s r fs cl };
+}
+
+/// The byte classes of the scans (`bytes.Class`).
+#[derive(Clone, Copy)]
+pub enum Class {
+    Tchar,
+    FieldChar,
+    PathChar,
+    AbsChar,
+    AuthChar,
+    SchemeChar,
+    Ows,
+    Digit,
+    HostChar,
+}
+
+impl Model for Class {
+    ghost Value = { bytes.Class };
+    ghost Tchar = { bytes.Tchar };
+    ghost FieldChar = { bytes.FieldChar };
+    ghost PathChar = { bytes.PathChar };
+    ghost AbsChar = { bytes.AbsChar };
+    ghost AuthChar = { bytes.AuthChar };
+    ghost SchemeChar = { bytes.SchemeChar };
+    ghost Ows = { bytes.Ows };
+    ghost Digit = { bytes.Digit };
+    ghost HostChar = { bytes.HostChar };
+}

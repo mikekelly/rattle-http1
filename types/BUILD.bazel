@@ -1,0 +1,12 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+# The HTTP/1.1 messages and outcomes, as Rattle types whose models are the twin's
+# (//rfc9112 specs/Message.antt and specs/Bytes.antt).
+rattle_library(
+    name = "http1_types",
+    deps = [
+        "//rfc9112",
+        "@rattle//library/std",
+    ],
+    visibility = ["//visibility:public"],
+)
