@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# tools/b ARGS...: `bazel ARGS` on this lead's slice (cores 16-23, nice 19), quiet output.
+#
+# Takes the same exclusive lock as rattle-http/tools/slice-lock (CONVENTIONS.md, "Host rules"),
+# but keeps the lock's descriptor out of Bazel: slice-lock execs Bazel with the descriptor
+# open, so the Bazel server that the client starts inherits it and holds the slice after the
+# build ends (the next build on the slice then waits on its own server). Here the lock is held
+# by this script while Bazel runs, and Bazel gets the descriptor closed (`9>&-`).
+set -uo pipefail
+cd "$(dirname "$0")/.."
+slice=16-23
+dir="${XDG_CACHE_HOME:-$HOME/.cache}/rattle-http"
+mkdir -p "$dir"
+exec 9>"$dir/slice-$slice.lock"
+flock -w "${SLICE_LOCK_WAIT:-3600}" 9 || { echo "tools/b: slice $slice busy" >&2; exit 4; }
+free_gb=$(( $(df -B1 --output=avail /home | tail -1 | tr -dc '0-9') / 1000000000 ))
+[ "$free_gb" -ge 30 ] || { echo "tools/b: only ${free_gb} GB free under /home" >&2; exit 3; }
+log="${TMPDIR:-/tmp}/rattle-http1-b.$$.log"
+RATTLE_SLICE=$slice nice -n 19 taskset -c $slice bazel "$@" >"$log" 2>&1 9>&-
+status=$?
+grep -E "^(error|warning: unused)|^ *--> |^    goal|^ERROR" "$log" | grep -v "Use --sandbox_debug" | awk "!seen[\$0]++" | head -${B_LINES:-60}
+echo "exit $status (log $log)"
+exit $status

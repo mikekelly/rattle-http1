@@ -1,0 +1,365 @@
+-- The bytes of HTTP/1.1: the limits of the profile, the byte classes of RFC 9110 §5.6 and
+-- RFC 9112, and the scans that the message twin (Message.antt) is made of.
+--
+-- Written from RFC 9110 and RFC 9112 and from rattle-http's PROFILE.md (revision 4), "HTTP/1.1
+-- profile" and "Size limits". Byte strings are `List ℕ` of numbers below 256, byte 0 first.
+-- Positions are 0-based; a range [a, b) holds the bytes at a, a + 1, …, b − 1. Every scan is a
+-- total function, recursive on a count of positions still to look at, so that each reads as
+-- "look at the next byte". Reading past the end of a list gives 0, which is in no class here.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, leb, length, ltb, min, not, true, ℕ,
+    ◌&&◌, ◌||◌, ◌+◌, ◌-◌, ◌*◌, ◌++◌, ◌∷◌, drop, take
+from native.List use get_or
+
+-- PROFILE "Size limits". Each applies to the current message only.
+
+-- Request-target: 2,048 bytes; above that, 414 (RFC 9112 §3: a server that receives a
+-- request-target longer than any URI it wishes to parse MUST respond with 414).
+abbrev pub TARGET_MAX : ℕ
+TARGET_MAX = 2048
+
+-- Request line (method SP request-target SP HTTP-version, its CRLF excluded): 2,100 bytes.
+abbrev pub REQUEST_LINE_MAX : ℕ
+REQUEST_LINE_MAX = 2100
+
+-- Status line (its CRLF excluded): 512 bytes.
+abbrev pub STATUS_LINE_MAX : ℕ
+STATUS_LINE_MAX = 512
+
+-- One field line (its CRLF excluded): 4,096 bytes; above that, 431.
+abbrev pub FIELD_LINE_MAX : ℕ
+FIELD_LINE_MAX = 4096
+
+-- Field lines in one head: 32; more, 431.
+abbrev pub FIELD_COUNT_MAX : ℕ
+FIELD_COUNT_MAX = 32
+
+-- The head: the start line through the CRLF CRLF that ends it, inclusive: 8,192 bytes.
+abbrev pub HEAD_MAX : ℕ
+HEAD_MAX = 8192
+
+-- The body, in either direction: 65,536 bytes; above that, 413 (client: TooLarge).
+abbrev pub BODY_MAX : ℕ
+BODY_MAX = 65536
+
+-- A Content-Length value is computed only up to CAP = BODY_MAX + 1: every larger value is
+-- refused alike, and the cap keeps the twin small. (`decimal` below.)
+abbrev pub CAP : ℕ
+CAP = 65537
+
+-- The output queue of one connection: 73,728 bytes.
+abbrev pub OUTPUT_MAX : ℕ
+OUTPUT_MAX = 73728
+
+-- The byte at position i, 0 past the end.
+abbrev pub byte_at : List ℕ → ℕ → ℕ
+byte_at buf i = get_or buf i 0
+
+-- The bytes of the range [a, b).
+abbrev pub slice : List ℕ → ℕ → ℕ → List ℕ
+slice buf a b = take (b - a) (drop a buf)
+
+abbrev pub between : ℕ → ℕ → ℕ → Bool
+between lo hi c = leb lo c && leb c hi
+
+-- RFC 5234 Appendix B.1: DIGIT, ALPHA; RFC 9110 §5.6.3: OWS is SP and HTAB.
+abbrev pub is_digit : ℕ → Bool
+is_digit c = between 48 57 c
+
+abbrev pub is_alpha : ℕ → Bool
+is_alpha c = between 65 90 c || between 97 122 c
+
+abbrev pub is_ows : ℕ → Bool
+is_ows c = eqb c 32 || eqb c 9
+
+-- RFC 9110 §5.6.2: tchar = "!" / "#" / "$" / "%" / "&" / "'" / "*" / "+" / "-" / "." / "^" /
+-- "_" / "`" / "|" / "~" / DIGIT / ALPHA.
+abbrev pub is_tchar : ℕ → Bool
+is_tchar c =
+    is_alpha c || is_digit c || eqb c 33 || between 35 39 c || eqb c 42 || eqb c 43
+      || eqb c 45 || eqb c 46 || between 94 96 c || eqb c 124 || eqb c 126
+
+-- RFC 9110 §5.5: field-content is field-vchar (VCHAR / obs-text) with SP and HTAB between;
+-- after OWS is trimmed, every byte is HTAB, SP, VCHAR (0x21–0x7E) or obs-text (0x80–0xFF).
+-- CR, LF, NUL, the other controls and DEL are refused (§5.5: "a recipient MUST either reject
+-- the message or replace each of those characters with SP"; this profile rejects). RFC 9112
+-- §4's reason-phrase = 1*( HTAB / SP / VCHAR / obs-text ) is the same class.
+abbrev pub is_field_char : ℕ → Bool
+is_field_char c = eqb c 9 || between 32 126 c || between 128 255 c
+
+-- RFC 3986 §3.3: pchar = unreserved / pct-encoded / sub-delims / ":" / "@", with "/" and "?"
+-- (path and query). This class is everything but the "%" of pct-encoded, which `uri_ok` checks
+-- with its two hex digits: ALPHA DIGIT "-" "." "_" "~" "!" "$" "&" "'" "(" ")" "*" "+" "," ";"
+-- "=" ":" "@" "/" "?".
+abbrev pub is_path_char : ℕ → Bool
+is_path_char c =
+    is_alpha c || is_digit c || eqb c 33 || eqb c 36 || between 38 47 c || eqb c 58 || eqb c 59
+      || eqb c 61 || eqb c 63 || eqb c 64 || eqb c 95 || eqb c 126
+
+-- After an absolute-form scheme, also "[" and "]" (an IP-literal host, RFC 3986 §3.2.2). No "#":
+-- a request-target has no fragment.
+abbrev pub is_abs_char : ℕ → Bool
+is_abs_char c = is_path_char c || eqb c 91 || eqb c 93
+
+-- RFC 9112 §3.2.3, authority-form = uri-host ":" port: unreserved, sub-delims, ":", "[", "]"
+-- (and "%" of pct-encoded, as above). No "/", "?" or "@".
+abbrev pub is_auth_char : ℕ → Bool
+is_auth_char c =
+    is_alpha c || is_digit c || eqb c 33 || eqb c 36 || between 38 46 c || eqb c 58 || eqb c 59
+      || eqb c 61 || eqb c 91 || eqb c 93 || eqb c 95 || eqb c 126
+
+-- RFC 3986 §3.1: scheme = ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ).
+abbrev pub is_scheme_char : ℕ → Bool
+is_scheme_char c = is_alpha c || is_digit c || eqb c 43 || eqb c 45 || eqb c 46
+
+-- RFC 5234: HEXDIG, either case (RFC 3986 §2.1).
+abbrev pub is_hex : ℕ → Bool
+is_hex c = is_digit c || between 65 70 c || between 97 102 c
+
+-- The classes that the scans check.
+pub data Class : Type 0 where
+  Tchar : Class
+  FieldChar : Class
+  PathChar : Class
+  AbsChar : Class
+  AuthChar : Class
+  SchemeChar : Class
+  Ows : Class
+  Digit : Class
+  HostChar : Class
+
+abbrev pub in_class : Class → ℕ → Bool
+in_class Tchar c = is_tchar c
+in_class FieldChar c = is_field_char c
+in_class PathChar c = is_path_char c
+in_class AbsChar c = is_abs_char c
+in_class AuthChar c = is_auth_char c
+in_class SchemeChar c = is_scheme_char c
+in_class Ows c = is_ows c
+in_class Digit c = is_digit c
+in_class HostChar c = between 97 122 c || is_digit c || eqb c 45 || eqb c 46
+
+-- Every byte of the n positions from a is in the class.
+abbrev pub all_in_n : Class → List ℕ → ℕ → ℕ → Bool
+all_in_n _ _ _ zero = true
+all_in_n k buf a (suc n) = in_class k (byte_at buf a) && all_in_n k buf (suc a) n
+
+-- Every byte of [a, b) is in the class (true when the range is empty).
+abbrev pub all_in : Class → List ℕ → ℕ → ℕ → Bool
+all_in k buf a b = all_in_n k buf a (b - a)
+
+-- The first of the n positions from a that holds x, else a + n.
+abbrev pub find_n : ℕ → List ℕ → ℕ → ℕ → ℕ
+find_n _ _ a zero = a
+find_n x buf a (suc n) = cond (eqb (byte_at buf a) x) a (find_n x buf (suc a) n)
+
+-- The first position of [a, b) that holds x, else b (or a, if b < a).
+abbrev pub find : ℕ → List ℕ → ℕ → ℕ → ℕ
+find x buf a b = find_n x buf a (b - a)
+
+-- RFC 9112 §2.1: lines end in CRLF. A CRLF begins at i.
+abbrev pub crlf_at : List ℕ → ℕ → Bool
+crlf_at buf i = eqb (byte_at buf i) 13 && eqb (byte_at buf (suc i)) 10
+
+abbrev pub find_crlf_n : List ℕ → ℕ → ℕ → ℕ
+find_crlf_n _ a zero = a
+find_crlf_n buf a (suc n) = cond (crlf_at buf a) a (find_crlf_n buf (suc a) n)
+
+-- The first i of [a, b) at which a CRLF begins, else b.
+abbrev pub find_crlf : List ℕ → ℕ → ℕ → ℕ
+find_crlf buf a b = find_crlf_n buf a (b - a)
+
+-- RFC 9112 §2.1: the head ends with an empty line, so it ends at e when the four bytes before
+-- e are CR LF CR LF.
+abbrev pub ends_head : List ℕ → ℕ → Bool
+ends_head buf e =
+    leb 4 e && eqb (byte_at buf (e - 4)) 13 && eqb (byte_at buf (e - 3)) 10
+      && eqb (byte_at buf (e - 2)) 13 && eqb (byte_at buf (e - 1)) 10
+
+-- The least of the n candidate ends a, a + 1, … at which the head ends.
+abbrev pub search_n : List ℕ → ℕ → ℕ → Option ℕ
+search_n _ _ zero = None
+search_n buf a (suc n) = cond (ends_head buf a) (Some a) (search_n buf (suc a) n)
+
+-- The least end in [a, b] (both included).
+abbrev pub search : List ℕ → ℕ → ℕ → Option ℕ
+search buf a b = search_n buf a (suc b - a)
+
+-- The end of the head: the least e ≤ min(|buf|, HEAD_MAX) after a CR LF CR LF. Only CRLF ends a
+-- line: RFC 9112 §2.2's MAY to take a bare LF as a line terminator is not taken.
+abbrev pub head_end : List ℕ → Option ℕ
+head_end buf = search buf 4 (min (length buf) HEAD_MAX)
+
+-- The first position of [a, a + n) whose byte is not in the class, else a + n. With `Ows`,
+-- this drops leading OWS (RFC 9112 §5.1: "A field line value might be preceded and/or followed
+-- by optional whitespace (OWS) … excluded by parsers").
+abbrev pub skip_n : Class → List ℕ → ℕ → ℕ → ℕ
+skip_n _ _ a zero = a
+skip_n k buf a (suc n) = cond (in_class k (byte_at buf a)) (skip_n k buf (suc a) n) a
+
+abbrev pub skip : Class → List ℕ → ℕ → ℕ → ℕ
+skip k buf a b = skip_n k buf a (b - a)
+
+-- From b down, over n positions: the end of the range once its trailing bytes of the class are
+-- dropped.
+abbrev pub rskip_n : Class → List ℕ → ℕ → ℕ → ℕ
+rskip_n _ _ b zero = b
+rskip_n k buf b (suc n) = cond (in_class k (byte_at buf (b - 1))) (rskip_n k buf (b - 1) n) b
+
+abbrev pub rskip : Class → List ℕ → ℕ → ℕ → ℕ
+rskip k buf a b = rskip_n k buf b (b - a)
+
+-- [a, b) is in the class, with each "%" followed by two hex digits (RFC 3986 §2.1:
+-- pct-encoded = "%" HEXDIG HEXDIG, validated and never decoded). The count `fuel` only bounds
+-- the recursion: a "%" moves three positions on, any other byte one, so b − a suffices.
+abbrev pub uri_n : Class → List ℕ → ℕ → ℕ → ℕ → Bool
+uri_n _ _ _ _ zero = true
+uri_n k buf a b (suc fuel) =
+    cond (leb b a) true
+      (cond (eqb (byte_at buf a) 37)
+        (ltb (a + 2) b && is_hex (byte_at buf (a + 1)) && is_hex (byte_at buf (a + 2)) && uri_n k buf (a + 3) b fuel)
+        (in_class k (byte_at buf a) && uri_n k buf (suc a) b fuel))
+
+abbrev pub uri_ok : Class → List ℕ → ℕ → ℕ → Bool
+uri_ok k buf a b = uri_n k buf a b (b - a)
+
+-- RFC 9110 §5.1: field names are case-insensitive. ASCII lower case of one byte.
+abbrev pub lower : ℕ → ℕ
+lower c = cond (between 65 90 c) (c + 32) c
+
+-- The bytes from a on equal a lower-case literal, ignoring ASCII case.
+abbrev pub lower_at : List ℕ → ℕ → List ℕ → Bool
+lower_at _ _ [] = true
+lower_at buf a (c ∷ cs) = eqb (lower (byte_at buf a)) c && lower_at buf (suc a) cs
+
+-- [a, b) equals a lower-case literal, ignoring ASCII case.
+abbrev pub lower_is : List ℕ → ℕ → ℕ → List ℕ → Bool
+lower_is buf a b lit = eqb (b - a) (length lit) && lower_at buf a lit
+
+-- A whole name equals a lower-case literal, ignoring case (RFC 9110 §5.1).
+abbrev pub named : List ℕ → List ℕ → Bool
+named name lit = lower_is name 0 (length name) lit
+
+-- The bytes from a on equal a literal, exactly (methods and versions are case-sensitive).
+abbrev pub same_at : List ℕ → ℕ → List ℕ → Bool
+same_at _ _ [] = true
+same_at buf a (c ∷ cs) = eqb (byte_at buf a) c && same_at buf (suc a) cs
+
+-- [a, b) equals a literal, exactly.
+abbrev pub is_lit : List ℕ → ℕ → ℕ → List ℕ → Bool
+is_lit buf a b lit = eqb (b - a) (length lit) && same_at buf a lit
+
+-- Byte strings equal, as a test.
+abbrev pub same : List ℕ → List ℕ → Bool
+same [] [] = true
+same [] (_ ∷ _) = false
+same (_ ∷ _) [] = false
+same (x ∷ xs) (y ∷ ys) = eqb x y && same xs ys
+
+-- RFC 9110 §8.6: Content-Length = 1*DIGIT.
+abbrev pub all_digits : List ℕ → Bool
+all_digits [] = true
+all_digits (d ∷ ds) = is_digit d && all_digits ds
+
+abbrev pub length_syntax : List ℕ → Bool
+length_syntax [] = false
+length_syntax (d ∷ ds) = is_digit d && all_digits ds
+
+-- The decimal value of digits, left to right, capped at CAP: once a value passes BODY_MAX it is
+-- refused whatever it is, so the cap changes no outcome.
+abbrev pub decimal_from : ℕ → List ℕ → ℕ
+decimal_from acc [] = acc
+decimal_from acc (d ∷ ds) = decimal_from (min (acc * 10 + (d - 48)) CAP) ds
+
+abbrev pub decimal : List ℕ → ℕ
+decimal ds = decimal_from 0 ds
+
+-- Literals.
+abbrev pub CRLF : List ℕ
+CRLF = [ 13, 10 ]
+
+-- "HTTP/1.1"
+abbrev pub HTTP11 : List ℕ
+HTTP11 = [ 72, 84, 84, 80, 47, 49, 46, 49 ]
+
+-- "chunked" (RFC 9112 §7.1), lower case.
+abbrev pub CHUNKED : List ℕ
+CHUNKED = [ 99, 104, 117, 110, 107, 101, 100 ]
+
+-- RFC 9110 §5.6.1: a comma list. What one scan of the elements of a list value tells: whether
+-- every element is valid (empty elements are allowed and skipped, §5.6.1.2), how many non-empty
+-- elements there are, how many of them are `chunked`, and whether the last one is.
+pub record ListInfo : Type 0 where
+  pub ok : Bool
+  pub count : ℕ
+  pub chunked : ℕ
+  pub last : Bool
+
+abbrev pub list_info : Bool → ℕ → ℕ → Bool → ListInfo
+list_info o n c l = record { ok = o; count = n; chunked = c; last = l }
+
+abbrev pub empty_list : ListInfo
+empty_list = list_info true 0 0 false
+
+-- The grammar of an element: a token (RFC 9110 §5.6.2: Connection options, transfer codings
+-- without parameters, expectations without a value), or `token ["/" token]` (§7.8, Upgrade's
+-- protocol). E-3: parameters are not in either, so a parameterised element is invalid here.
+pub data Element : Type 0 where
+  Token : Element
+  Protocol : Element
+
+abbrev pub element_ok : Element → List ℕ → ℕ → ℕ → Bool
+element_ok Token v a b = all_in Tchar v a b
+element_ok Protocol v a b =
+    cond (eqb (find 47 v a b) b) (all_in Tchar v a b)
+      (ltb a (find 47 v a b) && ltb (suc (find 47 v a b)) b && all_in Tchar v a (find 47 v a b)
+        && all_in Tchar v (suc (find 47 v a b)) b)
+
+-- One more element [a, b) (already without its OWS).
+abbrev pub add_element : Element → ListInfo → List ℕ → ℕ → ℕ → ListInfo
+add_element k i v a b =
+    cond (eqb a b) i
+      (list_info (i.ok && element_ok k v a b) (i.count + 1)
+        (cond (lower_is v a b CHUNKED) (i.chunked + 1) i.chunked) (lower_is v a b CHUNKED))
+
+-- The elements of v from position a on, each ending at the next comma (or the end of v), its
+-- OWS dropped; `fuel` bounds the recursion (|v| − a + 1 suffices).
+abbrev pub list_n : Element → ListInfo → List ℕ → ℕ → ℕ → ListInfo
+list_n _ i _ _ zero = i
+list_n k i v a (suc fuel) =
+    cond (ltb (find 44 v a (length v)) (length v))
+      (list_n k (add_element k i v (skip Ows v a (find 44 v a (length v)))
+                   (rskip Ows v (skip Ows v a (find 44 v a (length v))) (find 44 v a (length v))))
+         v (suc (find 44 v a (length v))) fuel)
+      (add_element k i v (skip Ows v a (length v)) (rskip Ows v (skip Ows v a (length v)) (length v)))
+
+-- The list value v, added to what earlier lines of the same field gave (§5.3: the lines of a
+-- field combine in order).
+abbrev pub scan_list : Element → ListInfo → List ℕ → ListInfo
+scan_list k i v = list_n k i v 0 (suc (length v))
+
+-- RFC 9110 §5.6.7: the shape of an IMF-fixdate, `Sun, 06 Nov 1994 08:49:37 GMT`: 29 bytes,
+-- ", " after a three-letter day, SP, 2DIGIT, SP, three letters, SP, 4DIGIT, SP, 2DIGIT ":"
+-- 2DIGIT ":" 2DIGIT, " GMT". The names and ranges are F's to get right (A-CLK); E checks that
+-- the value is one well-formed field value of this shape.
+abbrev pub imf_shape : List ℕ → Bool
+imf_shape d =
+    eqb (length d) 29 && is_alpha (byte_at d 0) && is_alpha (byte_at d 1) && is_alpha (byte_at d 2)
+      && eqb (byte_at d 3) 44 && eqb (byte_at d 4) 32 && is_digit (byte_at d 5) && is_digit (byte_at d 6)
+      && eqb (byte_at d 7) 32 && is_alpha (byte_at d 8) && is_alpha (byte_at d 9) && is_alpha (byte_at d 10)
+      && eqb (byte_at d 11) 32 && is_digit (byte_at d 12) && is_digit (byte_at d 13) && is_digit (byte_at d 14)
+      && is_digit (byte_at d 15) && eqb (byte_at d 16) 32 && is_digit (byte_at d 17) && is_digit (byte_at d 18)
+      && eqb (byte_at d 19) 58 && is_digit (byte_at d 20) && is_digit (byte_at d 21) && eqb (byte_at d 22) 58
+      && is_digit (byte_at d 23) && is_digit (byte_at d 24) && eqb (byte_at d 25) 32 && eqb (byte_at d 26) 71
+      && eqb (byte_at d 27) 77 && eqb (byte_at d 28) 84
+
+-- The configured authority, `host ":" port`: lower-case letters, digits, "-" and "." for the
+-- host (a canonical DnsName is of that form), then ":" and 1 to 5 digits. F builds it from its
+-- DnsName and port; E checks the shape so that Host equality can admit no invalid Host.
+abbrev pub auth_shape : List ℕ → Bool
+auth_shape a =
+    ltb 0 (find 58 a 0 (length a)) && all_in HostChar a 0 (find 58 a 0 (length a))
+      && ltb (suc (find 58 a 0 (length a))) (length a) && leb (length a) (find 58 a 0 (length a) + 6)
+      && all_in Digit a (suc (find 58 a 0 (length a))) (length a)

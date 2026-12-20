@@ -1,0 +1,11 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+# The twin: the bounded HTTP/1.1 profile of rattle-http PROFILE.md (revision 4), from RFC 9110 and
+# RFC 9112, as total AnTT functions on bytes (specs/): the head grammar, parse_request,
+# parse_response, the serializers, the error responses and the I3 engine steps. lemmas/ holds
+# facts about the twin that cite no goal (stability, resumption, the partition theorem).
+rattle_library(
+    name = "rfc9112",
+    deps = ["@rattle//library/std"],
+    visibility = ["//visibility:public"],
+)

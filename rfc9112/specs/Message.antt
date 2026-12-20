@@ -1,0 +1,530 @@
+-- The HTTP/1.1 messages of the profile, and how a recipient reads one from bytes.
+--
+-- Written from RFC 9112 (message syntax and framing) and RFC 9110 (semantics), and from
+-- rattle-http's PROFILE.md revision 4, "HTTP/1.1 profile". docs/PLAN.md §3 is the frozen table
+-- of the order in which the checks below are made, with what each limit counts;
+-- docs/SPEC-REVIEW.md cites each strict choice and omission by section. The twin reads only
+-- bytes: no socket, clock or state.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], cond, eqb, false, leb, length, ltb, not,
+    true, ℕ, ◌&&◌, ◌||◌, ◌+◌, ◌-◌, ◌*◌, ◌++◌, ◌∷◌
+from Rattle.rfc9112.specs.Bytes use
+    AbsChar, AuthChar, BODY_MAX, CAP, Digit, FIELD_COUNT_MAX, FIELD_LINE_MAX, FieldChar, HEAD_MAX,
+    ListInfo, Ows, PathChar, Protocol, REQUEST_LINE_MAX, STATUS_LINE_MAX, SchemeChar, TARGET_MAX,
+    Tchar, Token, all_in, byte_at, decimal, empty_list, find, find_crlf, head_end, is_alpha, is_digit,
+    is_lit, is_ows, length_syntax, lower, named, rskip, same, same_at, scan_list, skip, slice, uri_ok
+
+-- RFC 9110 §9: the methods of the profile. Any other valid token is 501.
+pub data Method : Type 0 where
+  GET : Method
+  HEAD : Method
+  POST : Method
+
+abbrev pub is_head : Method → Bool
+is_head GET = false
+is_head HEAD = true
+is_head POST = false
+
+-- RFC 9112 §5.1: a field line, `name ":" OWS value OWS`. The name exactly as received (its
+-- case kept); the value without the OWS around it.
+pub record Field : Type 0 where
+  pub name : List ℕ
+  pub value : List ℕ
+
+abbrev pub field : List ℕ → List ℕ → Field
+field n v = record { name = n; value = v }
+
+-- A request: its method, its raw origin-form target (path and query bytes as received), every
+-- field line in received order (repeated ones and Host included, RFC 9110 §5.3), and its body.
+pub record Request : Type 0 where
+  pub method : Method
+  pub target : List ℕ
+  pub fields : List Field
+  pub body : List ℕ
+
+abbrev pub request : Method → List ℕ → List Field → List ℕ → Request
+request m t fs b = record { method = m; target = t; fields = fs; body = b }
+
+-- A response: status code, reason phrase bytes, every field line in order, and its body.
+pub record Response : Type 0 where
+  pub status : ℕ
+  pub reason : List ℕ
+  pub fields : List Field
+  pub body : List ℕ
+
+abbrev pub response : ℕ → List ℕ → List Field → List ℕ → Response
+response s r fs b = record { status = s; reason = r; fields = fs; body = b }
+
+-- The server's refusals (PROFILE "Dispositions"), and 500 for a response it cannot send.
+pub data Code : Type 0 where
+  BadRequest : Code
+  ContentTooLarge : Code
+  UriTooLong : Code
+  FieldsTooLarge : Code
+  NotImplemented : Code
+  ServerError : Code
+
+abbrev pub code_number : Code → ℕ
+code_number BadRequest = 400
+code_number ContentTooLarge = 413
+code_number UriTooLong = 414
+code_number FieldsTooLarge = 431
+code_number NotImplemented = 501
+code_number ServerError = 500
+
+-- The client's failures: an invalid response, one over a limit, valid HTTP outside the
+-- profile (1xx, close-delimited, Transfer-Encoding, another version), and EOF before the end.
+pub data Failure : Type 0 where
+  Malformed : Failure
+  TooLarge : Failure
+  Unsupported : Failure
+  Truncated : Failure
+
+-- What reading a request from the bytes so far gives. `Refused c h`: h is `head_prefix` of the
+-- bytes, so that the refusal carries no content (RFC 9110 §9.3.2). `ReqTruncated` only at EOF.
+pub data ReqOutcome : Type 0 where
+  ReqIncomplete : ReqOutcome
+  ReqComplete : Request → ℕ → ReqOutcome
+  Refused : Code → Bool → ReqOutcome
+  ReqTruncated : ReqOutcome
+
+pub data RespOutcome : Type 0 where
+  RespIncomplete : RespOutcome
+  RespComplete : Response → ℕ → RespOutcome
+  RespFailed : Failure → RespOutcome
+
+-- "HEAD " (with its SP): an unambiguous HEAD, recognised before any other check.
+abbrev pub HEAD_SP : List ℕ
+HEAD_SP = [ 72, 69, 65, 68, 32 ]
+
+abbrev pub head_prefix : List ℕ → Bool
+head_prefix buf = same_at buf 0 HEAD_SP
+
+-- A fault in a field line: invalid (server 400, client Malformed) or over a limit (431,
+-- TooLarge).
+pub data Fault : Type 0 where
+  Invalid : Fault
+  Oversize : Fault
+
+abbrev pub fault_code : Fault → Code
+fault_code Invalid = BadRequest
+fault_code Oversize = FieldsTooLarge
+
+abbrev pub fault_failure : Fault → Failure
+fault_failure Invalid = Malformed
+fault_failure Oversize = TooLarge
+
+-- The value of the field line [p, q) whose colon is at c: [v1, v2), without its OWS.
+abbrev pub value_start : List ℕ → ℕ → ℕ → ℕ
+value_start buf c q = skip Ows buf (suc c) q
+
+abbrev pub value_end : List ℕ → ℕ → ℕ → ℕ
+value_end buf c q = rskip Ows buf (value_start buf c q) q
+
+-- One field line [p, q) (RFC 9112 §5.1, §5.2), its first colon at c = find ":". In order:
+-- longer than FIELD_LINE_MAX is Oversize; a first byte of SP or HTAB is obs-fold, or whitespace
+-- after the start line (§2.2, §5.2: refused, not unfolded); no colon, an empty name, or a name
+-- byte that is not a tchar (which covers whitespace before the colon, §5.1: "MUST respond with
+-- 400") is Invalid; a value byte outside the field-content class (RFC 9110 §5.5) is Invalid.
+abbrev pub field_at : List ℕ → ℕ → ℕ → ℕ → Result Field Fault
+field_at buf p q c =
+    cond (ltb FIELD_LINE_MAX (q - p)) (Err Oversize)
+      (cond (is_ows (byte_at buf p)) (Err Invalid)
+        (cond (eqb c q || eqb c p || not (all_in Tchar buf p c)
+                 || not (all_in FieldChar buf (value_start buf c q) (value_end buf c q)))
+          (Err Invalid)
+          (Ok (field (slice buf p c) (slice buf (value_start buf c q) (value_end buf c q))))))
+
+abbrev pub field_line : List ℕ → ℕ → ℕ → Result Field Fault
+field_line buf p q = field_at buf p q (find 58 buf p q)
+
+abbrev pub with_line : Result Field Fault → Result (List Field) Fault → Result (List Field) Fault
+with_line (Err f) _ = Err f
+with_line (Ok _) (Err f) = Err f
+with_line (Ok l) (Ok ls) = Ok (l ∷ ls)
+
+-- The field lines from p to the head's end e, at most `room` of them: a line begins at p while
+-- more than the final CRLF is left (p + 2 < e), and ends at the next CRLF. The first faulty line
+-- decides; a line beyond the room left is Oversize (more than FIELD_COUNT_MAX lines, 431).
+abbrev pub fields_n : List ℕ → ℕ → ℕ → ℕ → Result (List Field) Fault
+fields_n buf e p zero = cond (ltb (p + 2) e) (Err Oversize) (Ok [])
+fields_n buf e p (suc room) =
+    cond (ltb (p + 2) e)
+      (with_line (field_line buf p (find_crlf buf p e)) (fields_n buf e (find_crlf buf p e + 2) room))
+      (Ok [])
+
+-- The field lines after a start line that ends (its CRLF) at l0.
+abbrev pub fields : List ℕ → ℕ → ℕ → Result (List Field) Fault
+fields buf l0 e = fields_n buf e (l0 + 2) FIELD_COUNT_MAX
+
+-- Field names, lower case.
+abbrev pub HOST : List ℕ
+HOST = [ 104, 111, 115, 116 ]
+
+abbrev pub CONTENT_LENGTH : List ℕ
+CONTENT_LENGTH = [ 99, 111, 110, 116, 101, 110, 116, 45, 108, 101, 110, 103, 116, 104 ]
+
+abbrev pub TRANSFER_ENCODING : List ℕ
+TRANSFER_ENCODING = [ 116, 114, 97, 110, 115, 102, 101, 114, 45, 101, 110, 99, 111, 100, 105, 110, 103 ]
+
+abbrev pub EXPECT : List ℕ
+EXPECT = [ 101, 120, 112, 101, 99, 116 ]
+
+abbrev pub UPGRADE : List ℕ
+UPGRADE = [ 117, 112, 103, 114, 97, 100, 101 ]
+
+abbrev pub CONNECTION : List ℕ
+CONNECTION = [ 99, 111, 110, 110, 101, 99, 116, 105, 111, 110 ]
+
+-- What the framing and profile checks need from the fields: how many lines carry each name
+-- (case-insensitive), the value of the last Host and Content-Length line, the combined
+-- Transfer-Encoding list, and whether every Expect, Upgrade and Connection list is valid.
+pub record Summary : Type 0 where
+  pub hosts : ℕ
+  pub host : List ℕ
+  pub lengths : ℕ
+  pub length_value : List ℕ
+  pub codings : ℕ
+  pub te : ListInfo
+  pub expects : ℕ
+  pub expect_ok : Bool
+  pub upgrades : ℕ
+  pub upgrade_ok : Bool
+  pub conn_ok : Bool
+
+abbrev pub no_fields : Summary
+no_fields = record {
+    hosts = 0; host = []; lengths = 0; length_value = []; codings = 0; te = empty_list;
+    expects = 0; expect_ok = true; upgrades = 0; upgrade_ok = true; conn_ok = true }
+
+-- One more field line counted.
+abbrev pub note : Summary → Field → Summary
+note s f =
+    cond (named f.name HOST) (record s { hosts = s.hosts + 1; host = f.value })
+      (cond (named f.name CONTENT_LENGTH) (record s { lengths = s.lengths + 1; length_value = f.value })
+        (cond (named f.name TRANSFER_ENCODING)
+          (record s { codings = s.codings + 1; te = scan_list Token s.te f.value })
+          (cond (named f.name EXPECT)
+            (record s { expects = s.expects + 1; expect_ok = s.expect_ok && (scan_list Token empty_list f.value).ok })
+            (cond (named f.name UPGRADE)
+              (record s { upgrades = s.upgrades + 1; upgrade_ok = s.upgrade_ok && (scan_list Protocol empty_list f.value).ok })
+              (cond (named f.name CONNECTION)
+                (record s { conn_ok = s.conn_ok && (scan_list Token empty_list f.value).ok })
+                s)))))
+
+abbrev pub summarize_from : Summary → List Field → Summary
+summarize_from s [] = s
+summarize_from s (f ∷ fs) = summarize_from (note s f) fs
+
+abbrev pub summarize : List Field → Summary
+summarize fs = summarize_from no_fields fs
+
+-- RFC 9112 §6.3 rule 4, §7.1: a valid Transfer-Encoding list whose last coding is chunked, and
+-- chunked only once.
+abbrev pub te_ok : ListInfo → Bool
+te_ok i = i.ok && eqb i.chunked 1 && i.last
+
+-- The Content-Length value (0 when there is none), capped at CAP.
+abbrev pub body_length : Summary → ℕ
+body_length s = cond (eqb s.lengths 0) 0 (decimal s.length_value)
+
+-- Rows 9–10 and 11's validity, shared by both directions: Content-Length with
+-- Transfer-Encoding; a repeated or non-1*DIGIT Content-Length; an invalid Transfer-Encoding.
+abbrev pub framing_invalid : Summary → Bool
+framing_invalid s =
+    (ltb 0 s.lengths && ltb 0 s.codings)
+      || ltb 1 s.lengths || (eqb s.lengths 1 && not (length_syntax s.length_value))
+      || (ltb 0 s.codings && not (te_ok s.te))
+
+-- Literals: "HTTP/", "GET", "HEAD", "POST", "CONNECT", "OPTIONS".
+abbrev pub HTTP_SLASH : List ℕ
+HTTP_SLASH = [ 72, 84, 84, 80, 47 ]
+
+abbrev pub GET_LIT : List ℕ
+GET_LIT = [ 71, 69, 84 ]
+
+abbrev pub HEAD_LIT : List ℕ
+HEAD_LIT = [ 72, 69, 65, 68 ]
+
+abbrev pub POST_LIT : List ℕ
+POST_LIT = [ 80, 79, 83, 84 ]
+
+abbrev pub CONNECT_LIT : List ℕ
+CONNECT_LIT = [ 67, 79, 78, 78, 69, 67, 84 ]
+
+abbrev pub OPTIONS_LIT : List ℕ
+OPTIONS_LIT = [ 79, 80, 84, 73, 79, 78, 83 ]
+
+-- RFC 9112 §2.3: HTTP-version = "HTTP/" DIGIT "." DIGIT, case-sensitive, as [a, b).
+abbrev pub version_ok : List ℕ → ℕ → ℕ → Bool
+version_ok buf a b =
+    eqb (b - a) 8 && same_at buf a HTTP_SLASH && is_digit (byte_at buf (a + 5))
+      && eqb (byte_at buf (a + 6)) 46 && is_digit (byte_at buf (a + 7))
+
+-- The version beginning at a is 1.1 (given version_ok).
+abbrev pub version_11 : List ℕ → ℕ → Bool
+version_11 buf a = eqb (byte_at buf (a + 5)) 49 && eqb (byte_at buf (a + 7)) 49
+
+-- RFC 9112 §3: request-line = method SP request-target SP HTTP-version, the line being [0, l0),
+-- s1 its first SP and s2 the next. Exactly two SP (the version has none), a non-empty token
+-- method (RFC 9110 §9.1), a non-empty target, a well-formed version.
+abbrev pub request_line_ok : List ℕ → ℕ → ℕ → ℕ → Bool
+request_line_ok buf l0 s1 s2 =
+    ltb s2 l0 && ltb 0 s1 && ltb (suc s1) s2 && all_in Tchar buf 0 s1 && version_ok buf (suc s2) l0
+
+-- RFC 9110 §9.1: methods are case-sensitive. The method [0, s1), if it is one of the profile's.
+abbrev pub method_of : List ℕ → ℕ → Option Method
+method_of buf s1 =
+    cond (is_lit buf 0 s1 GET_LIT) (Some GET)
+      (cond (is_lit buf 0 s1 HEAD_LIT) (Some HEAD) (cond (is_lit buf 0 s1 POST_LIT) (Some POST) None))
+
+-- RFC 9112 §3.2: the forms of request-target, by method, for the target [a, b) (non-empty)
+-- of a request whose method is [0, s1). CONNECT takes authority-form only (§3.2.3); a target
+-- starting with "/" is origin-form (§3.2.1); "*" is asterisk-form, only for OPTIONS (§3.2.4);
+-- else absolute-form (§3.2.2). PLAN §3 "Targets"; E-3: the inner grammar of authority- and
+-- absolute-form is not checked.
+pub data Form : Type 0 where
+  Origin : Form
+  Asterisk : Form
+  Authority : Form
+  Absolute : Form
+  BadTarget : Form
+
+-- uri-host ":" port, ending in ":" 1*DIGIT.
+abbrev pub authority_ok : List ℕ → ℕ → ℕ → Bool
+authority_ok buf a b =
+    uri_ok AuthChar buf a b && ltb (rskip Digit buf a b) b && ltb a (rskip Digit buf a b)
+      && eqb (byte_at buf (rskip Digit buf a b - 1)) 58
+
+-- scheme ":" then URI bytes, percent triplets checked.
+abbrev pub absolute_ok : List ℕ → ℕ → ℕ → Bool
+absolute_ok buf a b =
+    is_alpha (byte_at buf a) && ltb (find 58 buf a b) b && all_in SchemeChar buf a (find 58 buf a b)
+      && uri_ok AbsChar buf (suc (find 58 buf a b)) b
+
+abbrev pub target_form : List ℕ → ℕ → ℕ → ℕ → Form
+target_form buf s1 a b =
+    cond (is_lit buf 0 s1 CONNECT_LIT) (cond (authority_ok buf a b) Authority BadTarget)
+      (cond (eqb (byte_at buf a) 47) (cond (uri_ok PathChar buf a b) Origin BadTarget)
+        (cond (eqb (b - a) 1 && eqb (byte_at buf a) 42)
+          (cond (is_lit buf 0 s1 OPTIONS_LIT) Asterisk BadTarget)
+          (cond (absolute_ok buf a b) Absolute BadTarget)))
+
+abbrev pub is_bad : Form → Bool
+is_bad BadTarget = true
+is_bad Origin = false
+is_bad Asterisk = false
+is_bad Authority = false
+is_bad Absolute = false
+
+abbrev pub is_origin : Form → Bool
+is_origin Origin = true
+is_origin Asterisk = false
+is_origin Authority = false
+is_origin Absolute = false
+is_origin BadTarget = false
+
+-- A parsed request head: refused, or the parts of the message and the length of its body.
+pub data ReqHead : Type 0 where
+  HeadRefused : Code → ReqHead
+  HeadOk : Method → List ℕ → List Field → ℕ → ReqHead
+
+-- Stage 3 (row 13–15) and stage 4 (row 16), for a head that stage 2 found valid.
+abbrev pub request_profile : List ℕ → ℕ → ℕ → List Field → Summary → Option Method → ReqHead
+request_profile _ _ _ _ _ None = HeadRefused NotImplemented
+request_profile buf s1 s2 fs s (Some m) =
+    cond (not (is_origin (target_form buf s1 (suc s1) s2))) (HeadRefused NotImplemented)
+      (cond (ltb 0 s.codings || ltb 0 s.expects || ltb 0 s.upgrades) (HeadRefused NotImplemented)
+        (cond (ltb BODY_MAX (body_length s)) (HeadRefused ContentTooLarge)
+          (HeadOk m (slice buf (suc s1) s2) fs (body_length s))))
+
+-- Stage 2 (rows 7–12), once every field line is valid: the target for the method; exactly one
+-- Host, equal to the configured authority (RFC 9112 §3.2; PROFILE); the framing fields; the
+-- Connection, Expect and Upgrade lists. Then stages 3 and 4.
+abbrev pub request_checks : List ℕ → List ℕ → ℕ → ℕ → List Field → Summary → ReqHead
+request_checks auth buf s1 s2 fs s =
+    cond (is_bad (target_form buf s1 (suc s1) s2)) (HeadRefused BadRequest)
+      (cond (not (eqb s.hosts 1) || not (same s.host auth)) (HeadRefused BadRequest)
+        (cond (framing_invalid s) (HeadRefused BadRequest)
+          (cond (not (s.conn_ok && s.expect_ok && s.upgrade_ok)) (HeadRefused BadRequest)
+            (request_profile buf s1 s2 fs s (method_of buf s1)))))
+
+abbrev pub request_fields : List ℕ → List ℕ → ℕ → ℕ → Result (List Field) Fault → ReqHead
+request_fields _ _ _ _ (Err f) = HeadRefused (fault_code f)
+request_fields auth buf s1 s2 (Ok fs) = request_checks auth buf s1 s2 fs (summarize fs)
+
+-- Row 5 then row 6: the field lines, then the version.
+abbrev pub version_then : List ℕ → List ℕ → ℕ → ℕ → Bool → Result (List Field) Fault → ReqHead
+version_then _ _ _ _ _ (Err f) = HeadRefused (fault_code f)
+version_then auth buf s1 s2 v (Ok fs) =
+    cond v (request_checks auth buf s1 s2 fs (summarize fs)) (HeadRefused NotImplemented)
+
+-- Stage 1 (rows 2–6) on a head that ends at e, the request line being [0, l0) with its first
+-- two SP at s1 and s2: structure (400), target over TARGET_MAX (414), line over
+-- REQUEST_LINE_MAX (400), the field lines (431 / 400), another version (501); then
+-- `request_checks`.
+abbrev pub request_line : List ℕ → List ℕ → ℕ → ℕ → ℕ → ℕ → ReqHead
+request_line auth buf e l0 s1 s2 =
+    cond (not (request_line_ok buf l0 s1 s2)) (HeadRefused BadRequest)
+      (cond (ltb TARGET_MAX (s2 - suc s1)) (HeadRefused UriTooLong)
+        (cond (ltb REQUEST_LINE_MAX l0) (HeadRefused BadRequest)
+          (version_then auth buf s1 s2 (version_11 buf (suc s2)) (fields buf l0 e))))
+
+abbrev pub request_head : List ℕ → List ℕ → ℕ → ReqHead
+request_head auth buf e =
+    request_line auth buf e (find_crlf buf 0 e) (find 32 buf 0 (find_crlf buf 0 e))
+      (find 32 buf (suc (find 32 buf 0 (find_crlf buf 0 e))) (find_crlf buf 0 e))
+
+-- The request, once its head [0, e) is read: refused, or complete when the body's bytes are
+-- there (RFC 9112 §6.3 rules 6–7: Content-Length, or none for an empty body).
+abbrev pub finish_request : List ℕ → ℕ → ReqHead → ReqOutcome
+finish_request buf _ (HeadRefused c) = Refused c (head_prefix buf)
+finish_request buf e (HeadOk m t fs cl) =
+    cond (leb (e + cl) (length buf)) (ReqComplete (request m t fs (slice buf e (e + cl))) (e + cl)) ReqIncomplete
+
+-- Row 1: no head end within HEAD_MAX is 431 once HEAD_MAX bytes are there, else incomplete.
+abbrev pub decide_request : List ℕ → List ℕ → Option ℕ → ReqOutcome
+decide_request _ buf None =
+    cond (leb HEAD_MAX (length buf)) (Refused FieldsTooLarge (head_prefix buf)) ReqIncomplete
+decide_request auth buf (Some e) = finish_request buf e (request_head auth buf e)
+
+-- **The request twin.** What a server with configured authority `auth` reads from `buf`, the
+-- bytes received so far. `ReqComplete r n`: the request takes the first n bytes; the rest is
+-- the next message's, untouched.
+abbrev pub parse_request : List ℕ → List ℕ → ReqOutcome
+parse_request auth buf = decide_request auth buf (head_end buf)
+
+-- At EOF (RFC 9112 §8; PROFILE "EOF"): an incomplete request is truncated, never complete.
+abbrev pub eof_request : ReqOutcome → ReqOutcome
+eof_request ReqIncomplete = ReqTruncated
+eof_request (ReqComplete r n) = ReqComplete r n
+eof_request (Refused c h) = Refused c h
+eof_request ReqTruncated = ReqTruncated
+
+abbrev pub parse_request_eof : List ℕ → List ℕ → ReqOutcome
+parse_request_eof auth buf = eof_request (parse_request auth buf)
+
+-- RFC 9112 §4: status-line = HTTP-version SP status-code SP [ reason-phrase ], on [0, l0); the
+-- second SP is required. status-code = 3DIGIT; reason-phrase bytes are HTAB, SP, VCHAR,
+-- obs-text.
+abbrev pub status_line_ok : List ℕ → ℕ → Bool
+status_line_ok buf l0 =
+    leb 13 l0 && version_ok buf 0 8 && eqb (byte_at buf 8) 32 && is_digit (byte_at buf 9)
+      && is_digit (byte_at buf 10) && is_digit (byte_at buf 11) && eqb (byte_at buf 12) 32
+      && all_in FieldChar buf 13 l0
+
+abbrev pub status_at : List ℕ → ℕ
+status_at buf = (byte_at buf 9 - 48) * 100 + (byte_at buf 10 - 48) * 10 + (byte_at buf 11 - 48)
+
+pub data RespHead : Type 0 where
+  HeadFailed : Failure → RespHead
+  RespHeadOk : ℕ → List ℕ → List Field → ℕ → RespHead
+
+-- The client's framing (RFC 9112 §6.3, knowing the request's method m), rows 7–11: invalid
+-- framing fields, an invalid Connection list, and 204 with Content-Length or Transfer-Encoding
+-- (RFC 9110 §8.6, RFC 9112 §6.1: a server MUST NOT send them) are Malformed; a valid
+-- Transfer-Encoding is Unsupported (no chunked); a HEAD response, 204 and 304 end after the
+-- head whatever their fields say (rule 1); with no Content-Length the body would be
+-- close-delimited (rule 8), Unsupported (D-H3); above BODY_MAX, TooLarge.
+abbrev pub response_checks : Method → ℕ → List ℕ → List Field → Summary → RespHead
+response_checks m st reason fs s =
+    cond (framing_invalid s || not s.conn_ok) (HeadFailed Malformed)
+      (cond (eqb st 204 && (ltb 0 s.lengths || ltb 0 s.codings)) (HeadFailed Malformed)
+        (cond (ltb 0 s.codings) (HeadFailed Unsupported)
+          (cond (is_head m || eqb st 204 || eqb st 304) (RespHeadOk st reason fs 0)
+            (cond (eqb s.lengths 0) (HeadFailed Unsupported)
+              (cond (ltb BODY_MAX (body_length s)) (HeadFailed TooLarge)
+                (RespHeadOk st reason fs (body_length s)))))))
+
+abbrev pub response_fields : Method → ℕ → List ℕ → Result (List Field) Fault → RespHead
+response_fields _ _ _ (Err f) = HeadFailed (fault_failure f)
+response_fields m st reason (Ok fs) = response_checks m st reason fs (summarize fs)
+
+-- Client rows 2–6 on a head that ends at e, the status line being [0, l0): structure
+-- (Malformed), over STATUS_LINE_MAX (TooLarge), another version (Unsupported, strict), a code
+-- outside 100–599 (Malformed, RFC 9110 §15), 1xx (Unsupported, D-H3), the field lines; then
+-- `response_checks`.
+abbrev pub status_line : Method → List ℕ → ℕ → ℕ → RespHead
+status_line m buf e l0 =
+    cond (not (status_line_ok buf l0)) (HeadFailed Malformed)
+      (cond (ltb STATUS_LINE_MAX l0) (HeadFailed TooLarge)
+        (cond (not (version_11 buf 0)) (HeadFailed Unsupported)
+          (cond (ltb (status_at buf) 100 || ltb 599 (status_at buf)) (HeadFailed Malformed)
+            (cond (ltb (status_at buf) 200) (HeadFailed Unsupported)
+              (response_fields m (status_at buf) (slice buf 13 l0) (fields buf l0 e))))))
+
+abbrev pub response_head : Method → List ℕ → ℕ → RespHead
+response_head m buf e = status_line m buf e (find_crlf buf 0 e)
+
+abbrev pub finish_response : List ℕ → ℕ → RespHead → RespOutcome
+finish_response _ _ (HeadFailed f) = RespFailed f
+finish_response buf e (RespHeadOk st reason fs cl) =
+    cond (leb (e + cl) (length buf)) (RespComplete (response st reason fs (slice buf e (e + cl))) (e + cl)) RespIncomplete
+
+abbrev pub decide_response : Method → List ℕ → Option ℕ → RespOutcome
+decide_response _ buf None = cond (leb HEAD_MAX (length buf)) (RespFailed TooLarge) RespIncomplete
+decide_response m buf (Some e) = finish_response buf e (response_head m buf e)
+
+-- **The response twin.** What a client whose outstanding request has method m reads from the
+-- bytes received so far.
+abbrev pub parse_response : Method → List ℕ → RespOutcome
+parse_response m buf = decide_response m buf (head_end buf)
+
+-- At EOF: an incomplete response is Truncated (PROFILE "EOF").
+abbrev pub eof_response : RespOutcome → RespOutcome
+eof_response RespIncomplete = RespFailed Truncated
+eof_response (RespComplete r n) = RespComplete r n
+eof_response (RespFailed f) = RespFailed f
+
+abbrev pub parse_response_eof : Method → List ℕ → RespOutcome
+parse_response_eof m buf = eof_response (parse_response m buf)
+
+-- A non-empty element [x, y) of v, in front of the rest.
+abbrev pub opt : List ℕ → ℕ → ℕ → List (List ℕ) → List (List ℕ)
+opt v x y rest = cond (eqb x y) rest (slice v x y ∷ rest)
+
+-- RFC 9110 §7.6.1: connection-specific fields, kept apart from end-to-end ones. The options of
+-- a Connection value: its non-empty list elements (as `list_n` cuts them), in order.
+abbrev pub options_n : List ℕ → ℕ → ℕ → List (List ℕ)
+options_n _ _ zero = []
+options_n v a (suc fuel) =
+    cond (ltb (find 44 v a (length v)) (length v))
+      (opt v (skip Ows v a (find 44 v a (length v))) (rskip Ows v (skip Ows v a (find 44 v a (length v))) (find 44 v a (length v)))
+        (options_n v (suc (find 44 v a (length v))) fuel))
+      (opt v (skip Ows v a (length v)) (rskip Ows v (skip Ows v a (length v)) (length v)) [])
+
+abbrev pub options : List Field → List (List ℕ)
+options [] = []
+options (f ∷ fs) = cond (named f.name CONNECTION) (options_n f.value 0 (suc (length f.value)) ++ options fs) (options fs)
+
+abbrev pub lower_all : List ℕ → List ℕ
+lower_all [] = []
+lower_all (c ∷ cs) = lower c ∷ lower_all cs
+
+abbrev pub nominated : List (List ℕ) → List ℕ → Bool
+nominated [] _ = false
+nominated (o ∷ os) n = same (lower_all o) (lower_all n) || nominated os n
+
+-- The fixed connection-specific names (§7.6.1), or one that a Connection option names.
+abbrev pub connection_specific : List (List ℕ) → List ℕ → Bool
+connection_specific opts n =
+    named n CONNECTION || named n [ 107, 101, 101, 112, 45, 97, 108, 105, 118, 101 ]
+      || named n [ 112, 114, 111, 120, 121, 45, 99, 111, 110, 110, 101, 99, 116, 105, 111, 110 ]
+      || named n [ 116, 101 ] || named n TRANSFER_ENCODING || named n UPGRADE || nominated opts n
+
+abbrev pub bool_eq : Bool → Bool → Bool
+bool_eq a b = cond a b (not b)
+
+abbrev pub split_fields : List (List ℕ) → Bool → List Field → List Field
+split_fields _ _ [] = []
+split_fields opts keep (f ∷ fs) =
+    cond (bool_eq (connection_specific opts f.name) keep) (f ∷ split_fields opts keep fs) (split_fields opts keep fs)
+
+-- The end-to-end fields and the connection-specific ones of a list, each in received order.
+abbrev pub end_to_end : List Field → List Field
+end_to_end fs = split_fields (options fs) false fs
+
+abbrev pub connection_fields : List Field → List Field
+connection_fields fs = split_fields (options fs) true fs

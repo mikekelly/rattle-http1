@@ -1,0 +1,5 @@
+//! The bounded HTTP/1.1 profile of rattle-http's PROFILE.md (revision 4), as a specification.
+//! This crate has no code: its `specs/` hold the twin that the contracts of `http1_wire` and
+//! `http1_engine` cite, and its `lemmas/` facts about the twin.
+
+#![targets("x86_64-linux")]

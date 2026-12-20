@@ -1,0 +1,330 @@
+-- The I3 engines (rattle-http INTERFACES.md "I3. Sans-IO engines", HTTP part) as step
+-- functions: the server and the client of one connection, one request each.
+--
+-- docs/PLAN.md §5 has the transition tables that these functions transcribe. While a message
+-- is being read, the engine consumes every byte it is presented, up to the end of that message,
+-- into its own bounded state (the head so far, then the parsed head and the body so far), so
+-- what it decides is about exactly the bytes it consumed. The head ends when one more byte
+-- completes CR LF CR LF (only the last four bytes are looked at); the head is parsed once by
+-- `request_head` / `response_head` of Message.antt, on exactly the head's bytes.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], cond, drop, eqb, false, leb, length, ltb, min,
+    not, take, true, ℕ, ◌&&◌, ◌||◌, ◌+◌, ◌-◌, ◌++◌, ◌∷◌
+from Rattle.rfc9112.specs.Bytes use HEAD_MAX, OUTPUT_MAX, ends_head
+from Rattle.rfc9112.specs.Message use
+    Code, Failure, FieldsTooLarge, HeadFailed, HeadOk, HeadRefused, Malformed, Method, ReqHead,
+    Request, RespHead, RespHeadOk, Response, ServerError, TooLarge, Truncated, Field, head_prefix, is_head,
+    request, request_head, response, response_head
+from Rattle.rfc9112.specs.Encode use EncodeError, encode_request, encode_response, error_response
+
+-- Why an engine failed: the server refused the request with this code; a response failed (the
+-- client) or a message was cut short by EOF (either); an acknowledgement beyond the exposed
+-- output (the adapter's misuse); the client's request cannot be sent.
+pub data Reason : Type 0 where
+  Refusal : Code → Reason
+  Broken : Failure → Reason
+  Misuse : Reason
+  Unencodable : Reason
+
+-- I3's actions. `Dispatch r` is I3's `Request(id, r)` and `Deliver r` its `Response(id, r)`:
+-- one request per connection, so the id is implicit. `Write n`: the output queue's first n
+-- bytes (always the whole queue) are ready to send.
+pub data Action : Type 0 where
+  NeedInput : Action
+  Write : ℕ → Action
+  Dispatch : Request → Action
+  Deliver : Response → Action
+  Close : Action
+  Fail : Reason → Action
+
+-- What one step reports: the bytes of the presented input that it consumed, and its actions.
+pub record Step : Type 0 where
+  pub consumed : ℕ
+  pub actions : List Action
+
+abbrev pub step : ℕ → List Action → Step
+step n acts = record { consumed = n; actions = acts }
+
+abbrev pub one_more : List ℕ × ℕ → List ℕ × ℕ
+one_more r = (r.0, suc r.1)
+
+-- Appending the presented bytes to the head read so far, one at a time, until one completes
+-- the head (CR LF CR LF at its end) or the head reaches HEAD_MAX bytes: the new head, and how
+-- many bytes were taken.
+abbrev pub absorb : List ℕ → List ℕ → List ℕ × ℕ
+absorb h [] = (h, 0)
+absorb h (x ∷ xs) =
+    cond (ends_head (h ++ [ x ]) (suc (length h)) || leb HEAD_MAX (suc (length h)))
+      (h ++ [ x ], 1)
+      (one_more (absorb (h ++ [ x ]) xs))
+
+-- The body so far, b, of a body of cl bytes, extended from the presented bytes: how many of
+-- them it takes (never past the end of this message).
+abbrev pub body_take : ℕ → List ℕ → List ℕ → ℕ
+body_take cl b rest = min (cl - length b) (length rest)
+
+-- **The server.** Its configuration (the authority that Host must equal, the connection's
+-- IMF-fixdate), its phase and its output queue.
+pub data SPhase : Type 0 where
+  SRead : List ℕ → SPhase
+  SBody : Method → List ℕ → List Field → ℕ → List ℕ → SPhase
+  SDispatched : Method → SPhase
+  SResponding : SPhase
+  SFailed : Reason → SPhase
+  SClosed : SPhase
+
+pub record Server : Type 0 where
+  pub auth : List ℕ
+  pub date : List ℕ
+  pub phase : SPhase
+  pub out : List ℕ
+
+abbrev pub server : List ℕ → List ℕ → SPhase → List ℕ → Server
+server a d p o = record { auth = a; date = d; phase = p; out = o }
+
+-- A new connection: nothing read, nothing queued.
+abbrev pub server_new : List ℕ → List ℕ → Server
+server_new a d = server a d (SRead []) []
+
+pub data SEvent : Type 0 where
+  SInput : List ℕ → SEvent
+  SEof : SEvent
+  SRespond : Response → SEvent
+  SWritten : ℕ → SEvent
+
+-- A refusal: queue E's error response, fail (PROFILE "Dispositions"; I3: "moves the engine to
+-- Failed after queueing the twin's bounded error response"). `taken` bytes were consumed.
+abbrev pub refuse : Server → Code → Bool → ℕ → Server × Step
+refuse s c h taken =
+    (server s.auth s.date (SFailed (Refusal c)) (error_response c h s.date),
+     step taken [ Fail (Refusal c), Write (length (error_response c h s.date)) ])
+
+-- The body phase: take what the body still needs; complete → dispatch (I3 `Request`).
+abbrev pub server_body : Server → Method → List ℕ → List Field → ℕ → List ℕ → List ℕ → ℕ → Server × Step
+server_body s m t fs cl b rest taken =
+    cond (eqb (length (b ++ take (body_take cl b rest) rest)) cl)
+      (server s.auth s.date (SDispatched m) s.out,
+       step (taken + body_take cl b rest) [ Dispatch (request m t fs (b ++ take (body_take cl b rest) rest)) ])
+      (server s.auth s.date (SBody m t fs cl (b ++ take (body_take cl b rest) rest)) s.out,
+       step (taken + body_take cl b rest) [ NeedInput ])
+
+-- A complete head h: refused, or on to its body with the rest of the presented bytes.
+abbrev pub server_head : Server → List ℕ → List ℕ → ℕ → ReqHead → Server × Step
+server_head s h rest taken (HeadRefused c) = refuse s c (head_prefix h) taken
+server_head s h rest taken (HeadOk m t fs cl) = server_body s m t fs cl [] rest taken
+
+-- The read phase on presented bytes `buf`, the head so far being h.
+abbrev pub server_read : Server → List ℕ → List ℕ → Server × Step
+server_read s h buf =
+    cond (ends_head (absorb h buf).0 (length (absorb h buf).0))
+      (server_head s (absorb h buf).0 (drop (absorb h buf).1 buf) (absorb h buf).1
+        (request_head s.auth (absorb h buf).0 (length (absorb h buf).0)))
+      (cond (leb HEAD_MAX (length (absorb h buf).0))
+        (refuse s FieldsTooLarge (head_prefix (absorb h buf).0) (absorb h buf).1)
+        (server s.auth s.date (SRead (absorb h buf).0) s.out, step (absorb h buf).1 [ NeedInput ]))
+
+-- A failure with nothing queued: EOF cut the request short, or the adapter misused the queue.
+abbrev pub server_fail : Server → Reason → Server × Step
+server_fail s r = (server s.auth s.date (SFailed r) [], step 0 [ Fail r, Close ])
+
+abbrev pub ignore_s : Server → Server × Step
+ignore_s s = (s, step 0 [])
+
+abbrev pub server_input : Server → SPhase → List ℕ → Server × Step
+server_input s (SRead h) buf = server_read s h buf
+server_input s (SBody m t fs cl b) buf = server_body s m t fs cl b buf 0
+server_input s (SDispatched _) _ = ignore_s s
+server_input s SResponding _ = ignore_s s
+server_input s (SFailed _) _ = ignore_s s
+server_input s SClosed _ = ignore_s s
+
+-- EOF: before any byte, an orderly close; within a request, Truncated (RFC 9112 §8), with no
+-- response and no dispatch; after dispatch, the response is still sent (a half-close).
+abbrev pub server_eof : Server → SPhase → Server × Step
+server_eof s (SRead []) = (server s.auth s.date SClosed s.out, step 0 [ Close ])
+server_eof s (SRead (_ ∷ _)) = server_fail s (Broken Truncated)
+server_eof s (SBody _ _ _ _ _) = server_fail s (Broken Truncated)
+server_eof s (SDispatched _) = ignore_s s
+server_eof s SResponding = ignore_s s
+server_eof s (SFailed _) = ignore_s s
+server_eof s SClosed = ignore_s s
+
+-- The one response to the dispatched request: the encoding for its method, under the output
+-- limit, or else E's 500 (PROFILE "HTTP output queue": "refuse the response with 500").
+abbrev pub queue_response : Server → Method → Result (List ℕ) EncodeError → Server × Step
+queue_response s _ (Ok b) = (server s.auth s.date SResponding b, step 0 [ Write (length b) ])
+queue_response s m (Err _) =
+    (server s.auth s.date SResponding (error_response ServerError (is_head m) s.date),
+     step 0 [ Write (length (error_response ServerError (is_head m) s.date)) ])
+
+abbrev pub server_respond : Server → SPhase → Response → Server × Step
+server_respond s (SDispatched m) r = queue_response s m (encode_response m r OUTPUT_MAX)
+server_respond s (SRead _) _ = ignore_s s
+server_respond s (SBody _ _ _ _ _) _ = ignore_s s
+server_respond s SResponding _ = ignore_s s
+server_respond s (SFailed _) _ = ignore_s s
+server_respond s SClosed _ = ignore_s s
+
+-- An acknowledgement of k sent bytes, k at most the exposed queue (I3: `WriteCompleted(k)`
+-- with k ≤ n). When the response is all sent, close. A failed engine drains its error response
+-- and stays failed (absorbing); more than is exposed is the adapter's misuse.
+abbrev pub drained : List ℕ → ℕ → List Action
+drained q k = cond (eqb (length (drop k q)) 0) [ Close ] [ Write (length (drop k q)) ]
+
+abbrev pub server_written : Server → SPhase → ℕ → Server × Step
+server_written s (SFailed r) k =
+    (server s.auth s.date (SFailed r) (drop k s.out),
+     step 0 (cond (ltb 0 (length s.out)) (drained s.out k) []))
+server_written s SClosed _ = ignore_s s
+server_written s SResponding k =
+    cond (leb k (length s.out))
+      (cond (eqb (length (drop k s.out)) 0)
+        (server s.auth s.date SClosed [], step 0 [ Close ])
+        (server s.auth s.date SResponding (drop k s.out), step 0 [ Write (length (drop k s.out)) ]))
+      (server_fail s Misuse)
+server_written s (SRead h) k = cond (eqb k 0) (ignore_s s) (server_fail s Misuse)
+server_written s (SBody m t fs cl b) k = cond (eqb k 0) (ignore_s s) (server_fail s Misuse)
+server_written s (SDispatched m) k = cond (eqb k 0) (ignore_s s) (server_fail s Misuse)
+
+abbrev pub server_step : Server → SEvent → Server × Step
+server_step s (SInput buf) = server_input s s.phase buf
+server_step s SEof = server_eof s s.phase
+server_step s (SRespond r) = server_respond s s.phase r
+server_step s (SWritten k) = server_written s s.phase k
+
+-- **The client.** Its authority (the Host it sends), its phase and its output queue (the
+-- request).
+pub data CPhase : Type 0 where
+  CIdle : CPhase
+  CRead : Method → List ℕ → CPhase
+  CBody : Method → ℕ → List ℕ → List Field → ℕ → List ℕ → CPhase
+  CDone : CPhase
+  CFailed : Reason → CPhase
+  CClosed : CPhase
+
+pub record Client : Type 0 where
+  pub auth : List ℕ
+  pub phase : CPhase
+  pub out : List ℕ
+
+abbrev pub client : List ℕ → CPhase → List ℕ → Client
+client a p o = record { auth = a; phase = p; out = o }
+
+abbrev pub client_new : List ℕ → Client
+client_new a = client a CIdle []
+
+pub data CEvent : Type 0 where
+  CSubmit : Request → CEvent
+  CInput : List ℕ → CEvent
+  CEof : CEvent
+  CWritten : ℕ → CEvent
+
+abbrev pub ignore_c : Client → Client × Step
+ignore_c c = (c, step 0 [])
+
+-- A failure: the request still queued is discarded (I3: "Queued application data is
+-- discarded on failure").
+abbrev pub client_fail : Client → Reason → ℕ → Client × Step
+client_fail c r taken = (client c.auth (CFailed r) [], step taken [ Fail r, Close ])
+
+-- Submitting the one request: its exact encoding is queued, or nothing is (capacity and
+-- sendability are reported without exposing a partial message).
+abbrev pub queue_request : Client → Method → Result (List ℕ) EncodeError → Client × Step
+queue_request c m (Ok b) = (client c.auth (CRead m []) b, step 0 [ Write (length b) ])
+queue_request c _ (Err _) = client_fail c Unencodable 0
+
+abbrev pub client_body : Client → Method → ℕ → List ℕ → List Field → ℕ → List ℕ → List ℕ → ℕ → Client × Step
+client_body c m st reason fs cl b rest taken =
+    cond (eqb (length (b ++ take (body_take cl b rest) rest)) cl)
+      (client c.auth CDone [],
+       step (taken + body_take cl b rest) [ Deliver (response st reason fs (b ++ take (body_take cl b rest) rest)), Close ])
+      (client c.auth (CBody m st reason fs cl (b ++ take (body_take cl b rest) rest)) c.out,
+       step (taken + body_take cl b rest) [ NeedInput ])
+
+abbrev pub client_head : Client → Method → List ℕ → ℕ → RespHead → Client × Step
+client_head c m rest taken (HeadFailed f) = client_fail c (Broken f) taken
+client_head c m rest taken (RespHeadOk st reason fs cl) = client_body c m st reason fs cl [] rest taken
+
+abbrev pub client_read : Client → Method → List ℕ → List ℕ → Client × Step
+client_read c m h buf =
+    cond (ends_head (absorb h buf).0 (length (absorb h buf).0))
+      (client_head c m (drop (absorb h buf).1 buf) (absorb h buf).1
+        (response_head m (absorb h buf).0 (length (absorb h buf).0)))
+      (cond (leb HEAD_MAX (length (absorb h buf).0))
+        (client_fail c (Broken TooLarge) (absorb h buf).1)
+        (client c.auth (CRead m (absorb h buf).0) c.out, step (absorb h buf).1 [ NeedInput ]))
+
+abbrev pub client_input : Client → CPhase → List ℕ → Client × Step
+client_input c CIdle [] = ignore_c c
+client_input c CIdle (_ ∷ _) = client_fail c (Broken Malformed) 0
+client_input c (CRead m h) buf = client_read c m h buf
+client_input c (CBody m st reason fs cl b) buf = client_body c m st reason fs cl b buf 0
+client_input c CDone _ = ignore_c c
+client_input c (CFailed _) _ = ignore_c c
+client_input c CClosed _ = ignore_c c
+
+abbrev pub client_eof : Client → CPhase → Client × Step
+client_eof c CIdle = (client c.auth CClosed c.out, step 0 [ Close ])
+client_eof c (CRead _ _) = client_fail c (Broken Truncated) 0
+client_eof c (CBody _ _ _ _ _ _) = client_fail c (Broken Truncated) 0
+client_eof c CDone = ignore_c c
+client_eof c (CFailed _) = ignore_c c
+client_eof c CClosed = ignore_c c
+
+abbrev pub client_submit : Client → CPhase → Request → Client × Step
+client_submit c CIdle r = queue_request c r.method (encode_request c.auth r OUTPUT_MAX)
+client_submit c (CRead _ _) _ = ignore_c c
+client_submit c (CBody _ _ _ _ _ _) _ = ignore_c c
+client_submit c CDone _ = ignore_c c
+client_submit c (CFailed _) _ = ignore_c c
+client_submit c CClosed _ = ignore_c c
+
+-- Sending the request: k ≤ the exposed queue drops k; more is misuse. Nothing is queued in
+-- the other phases.
+abbrev pub client_written : Client → CPhase → ℕ → Client × Step
+client_written c (CRead m h) k =
+    cond (leb k (length c.out))
+      (client c.auth (CRead m h) (drop k c.out), step 0 (cond (eqb (length (drop k c.out)) 0) [] [ Write (length (drop k c.out)) ]))
+      (client_fail c Misuse 0)
+client_written c (CBody m st reason fs cl b) k =
+    cond (leb k (length c.out))
+      (client c.auth (CBody m st reason fs cl b) (drop k c.out), step 0 (cond (eqb (length (drop k c.out)) 0) [] [ Write (length (drop k c.out)) ]))
+      (client_fail c Misuse 0)
+client_written c CIdle k = cond (eqb k 0) (ignore_c c) (client_fail c Misuse 0)
+client_written c CDone _ = ignore_c c
+client_written c (CFailed _) _ = ignore_c c
+client_written c CClosed _ = ignore_c c
+
+abbrev pub client_step : Client → CEvent → Client × Step
+client_step c (CSubmit r) = client_submit c c.phase r
+client_step c (CInput buf) = client_input c c.phase buf
+client_step c CEof = client_eof c c.phase
+client_step c (CWritten k) = client_written c c.phase k
+
+-- I3's adapter: each Input presents the bytes not yet consumed followed by the next chunk.
+-- `feed` returns the final state, the total consumed, every action in order, and the bytes
+-- left unconsumed.
+pub record Fed (S : Type 0) : Type 0 where
+  pub state : S
+  pub consumed : ℕ
+  pub actions : List Action
+  pub left : List ℕ
+
+abbrev pub fed_cons : {S : Type 0} → Step → Fed S → Fed S
+fed_cons st f = record { state = f.state; consumed = st.consumed + f.consumed; actions = st.actions ++ f.actions; left = f.left }
+
+abbrev pub feed_server : Server → List ℕ → List (List ℕ) → Fed Server
+feed_server s pending [] = record { state = s; consumed = 0; actions = []; left = pending }
+feed_server s pending (c ∷ cs) =
+    fed_cons (server_step s (SInput (pending ++ c))).1
+      (feed_server (server_step s (SInput (pending ++ c))).0
+         (drop (server_step s (SInput (pending ++ c))).1.consumed (pending ++ c)) cs)
+
+abbrev pub feed_client : Client → List ℕ → List (List ℕ) → Fed Client
+feed_client s pending [] = record { state = s; consumed = 0; actions = []; left = pending }
+feed_client s pending (c ∷ cs) =
+    fed_cons (client_step s (CInput (pending ++ c))).1
+      (feed_client (client_step s (CInput (pending ++ c))).0
+         (drop (client_step s (CInput (pending ++ c))).1.consumed (pending ++ c)) cs)

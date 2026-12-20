@@ -1,0 +1,3 @@
+//! Known answers for the HTTP/1.1 twin (`rfc9112`), computed by AnTT's kernel. No code.
+
+#![targets("x86_64-linux")]
