@@ -7,8 +7,11 @@ from RattleGenerated.Prelude use
     take, true, ℕ, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
 from Rattle.http1_wire.crate.given use
     all_in-given, all_digits-given, decimal-given, find-given, find_crlf-given, head_end-given, lower_at-given,
-    rskip-given, same-given, same_at-given, scan_list-given, skip-given, slice-given, uri_ok-given
+    copy-given, fields-given, summarize-given, rskip-given, same-given, same_at-given, scan_list-given, skip-given, slice-given, uri_ok-given
 use Rattle.rfc9112.specs.Bytes as bytes
+use Rattle.rfc9112.specs.Message as msg
+from Rattle.rfc9112.specs.Message use fields_n, summarize_from
+from Rattle.http1_wire.specs use prepend
 from Rattle.rfc9112.specs.Bytes use
     all_in_n, decimal_from, find_n, find_crlf_n, lower_at as lower_at_spec, rskip_n, same as same_spec,
     same_at as same_at_spec, search_n, skip_n, uri_n, list_n
@@ -21,7 +24,8 @@ all_in = record {
 
 abbrev pub find {𝓁} : find-given {𝓁, _}
 find = record {
-  scan = λ now. bytes.find now.x now.buf.now now.args.a now.b ≡ find_n now.x now.buf.now now.i (now.b - now.i);
+  scan = λ now. (bytes.find now.x now.buf.now now.args.a now.b ≡ find_n now.x now.buf.now now.i (now.b - now.i))
+    × (now.args.a ≤ now.i) × ((now.i ≤ now.b) ⊎ (now.i ≡ now.args.a));
   scan-measure = λ now. now.b - now.i;
 }
 
@@ -95,4 +99,28 @@ scan_list = record {
     × (now.acc.count + now.fuel ≤ now.args.info.count + now.n) × (now.acc.chunked + now.fuel ≤ now.args.info.chunked + now.n)
     × (now.fuel ≤ now.n) × (now.n ≡ length now.v.now);
   scan-measure = λ now. now.fuel;
+}
+
+abbrev pub fields {𝓁} : fields-given {𝓁, _}
+fields = record {
+  lines = λ now. (msg.fields now.buf.now now.args.l0 now.e ≡ prepend now.out (fields_n now.buf.now now.e (now.l + 2) now.room))
+    × (now.room ≤ 32);
+  lines-measure = λ now. now.room;
+}
+
+abbrev pub copy {𝓁} : copy-given {𝓁, _}
+copy = record {
+  copy = λ now. now.out ++ now.copy-iterator ≡ now.args.v.now;
+}
+
+abbrev pub summarize {𝓁} : summarize-given {𝓁, _}
+summarize = record {
+  each = λ now. (msg.summarize now.args.fs.now ≡ summarize_from now.s now.each-iterator)
+    × (now.s.hosts + length now.each-iterator ≤ length now.fs.now)
+    × (now.s.lengths + length now.each-iterator ≤ length now.fs.now)
+    × (now.s.codings + length now.each-iterator ≤ length now.fs.now)
+    × (now.s.expects + length now.each-iterator ≤ length now.fs.now)
+    × (now.s.upgrades + length now.each-iterator ≤ length now.fs.now)
+    × (now.s.te.count + length now.each-iterator * 9223372036854775808 ≤ length now.fs.now * 9223372036854775808)
+    × (now.s.te.chunked + length now.each-iterator * 9223372036854775808 ≤ length now.fs.now * 9223372036854775808);
 }

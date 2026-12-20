@@ -13,14 +13,27 @@ from native.List use
     drop-length, drop_of_length-le, elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
 from std.List use Perm, append-nil, append_assoc, map, reverse
 from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.http1_wire.specs use prepend
 from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_lists
 
 pub mod Steps
 from Rattle.http1_wire.crate.proofs.Steps use
     all_in-step, all_in-done, find-step, find-done, find_crlf-step, find_crlf-done, skip-step, skip-done,
-    rskip-step, rskip-done, search-step, search-done, uri-step, slice-step, slice-done-b, slice-done-len, same-lengths, list-continue, add_element-count
+    rskip-step, rskip-done, search-step, search-done, uri-step, slice-step, slice-done-b, slice-done-len, same-lengths, list-continue, add_element-count,
+    fields-step, fields-stop, fields-full, prepend-nil, prepend-line, prepend-err, prepend-done
+
+from Rattle.http1_wire.crate.needs use fields-returns-else-l-e-goal
 
 pub ruleset default_tactic = (auto, with_elements, elements, append-nil, append_assoc,
     all_in-step, all_in-done, find-step, find-done, find_crlf-step, find_crlf-done, skip-step, skip-done,
     rskip-step, rskip-done, search-step, search-done, uri-step, slice-step, slice-done-b, slice-done-len, same-lengths, list-continue, add_element-count,
+    fields-step, fields-stop, fields-full, prepend-nil, prepend-line, prepend-err, prepend-done,
     drop_next, drop-length, drop_of_length-le)
+
+
+pub fields-returns-else-l-e {𝓁} : fields-returns-else-l-e-goal {𝓁}
+fields-returns-else-l-e known =
+    let le : known.args.e ≤ known.lines.l + 4 =
+        elim known.not-then-l-e.branch [ inl way ↦ omega (way.if-l-e.is) | inr way ↦ omega (way.if-e.is) ] in
+    let stop = fields-stop known.args.buf.now known.args.e known.lines.l known.lines.room le in
+    sym (known.lines.invariant.0 ∙ ap (prepend known.lines.out) stop ∙ prepend-done known.lines.out)

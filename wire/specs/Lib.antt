@@ -1,2 +1,19 @@
--- This crate's own specs: none yet beyond the twin's (//rfc9112).
-from RattleGenerated.Prelude use ℕ
+-- This crate's own specs: the record of a Summary from its fields, and `prepend`, which the
+-- loop of `fields` keeps. Everything else is the twin's (//rfc9112).
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use Bool, Err, List, Ok, Result, ℕ, ◌++◌
+from Rattle.rfc9112.specs.Bytes use ListInfo
+from Rattle.rfc9112.specs.Message use Fault, Field, Summary
+
+-- The summary with these fields, in the order of the twin's `Summary`.
+abbrev pub summary :
+    ℕ → List ℕ → ℕ → List ℕ → ℕ → ListInfo → ℕ → Bool → ℕ → Bool → Bool → Summary
+summary hosts host lengths length_value codings te expects expect_ok upgrades upgrade_ok conn_ok = record {
+    hosts = hosts; host = host; lengths = lengths; length_value = length_value; codings = codings; te = te;
+    expects = expects; expect_ok = expect_ok; upgrades = upgrades; upgrade_ok = upgrade_ok; conn_ok = conn_ok }
+
+-- The lines read so far in front of what the rest gives: the first fault decides.
+abbrev pub prepend : List Field → Result (List Field) Fault → Result (List Field) Fault
+prepend _ (Err f) = Err f
+prepend acc (Ok ls) = Ok (acc ++ ls)

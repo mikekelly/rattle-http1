@@ -11,7 +11,7 @@
 #![total]
 
 use core::marker::Model;
-use http1_types::Class;
+use http1_types::{Class, Field};
 
 ghost { use Rattle.rfc9112.specs.Bytes as bytes };
 ghost { use Rattle.rfc9112.specs.Message as msg };
@@ -139,6 +139,7 @@ pub fn all_in(k: Class, buf: &[u8], a: usize, b: usize) -> bool
 /// The first position of `[a, b)` that holds `x`, else `b` (or `a` if `b < a`).
 pub fn find(x: u8, buf: &[u8], a: usize, b: usize) -> usize
     ensures { result ≡ bytes.find x buf.now a b }
+    ensures bound { (a ≤ result) × ((result ≤ b) ⊎ (result ≡ a)) }
 {
     let mut i = a;
     'scan: while i < b {
@@ -492,4 +493,185 @@ pub fn auth_shape(a: &[u8]) -> bool
     let c = find(58, a, 0, n);
     0 < c && all_in(Class::HostChar, a, 0, c) && c < n && c + 1 < n && n <= c + 6
         && all_in(Class::Digit, a, c + 1, n)
+}
+
+/// A fault in a field line (`msg.Fault`): invalid (400, Malformed) or over a limit (431,
+/// TooLarge).
+#[derive(Clone, Copy)]
+pub enum Fault {
+    Invalid,
+    Oversize,
+}
+
+impl Model for Fault {
+    ghost Value = { msg.Fault };
+    ghost Invalid = { msg.Invalid };
+    ghost Oversize = { msg.Oversize };
+}
+
+/// One field line `[p, q)` (RFC 9112 §5.1, §5.2): its name as received and its value without
+/// the OWS around it; Oversize above 4,096 bytes, Invalid for obs-fold, a missing colon, an
+/// empty or non-token name, or a value byte outside the field-content class.
+pub fn field_line(buf: &[u8], p: usize, q: usize) -> Result<Field, Fault>
+    ensures { result ≡ msg.field_line buf.now p q }
+{
+    let len: usize = if p < q { q - p } else { 0 };
+    if 4096 < len {
+        return Err(Fault::Oversize);
+    }
+    if is_ows(byte_at(buf, p)) {
+        return Err(Fault::Invalid);
+    }
+    let c = find(58, buf, p, q);
+    if c == q || c == p {
+        return Err(Fault::Invalid);
+    }
+    if !all_in(Class::Tchar, buf, p, c) {
+        return Err(Fault::Invalid);
+    }
+    let v1 = skip(Class::Ows, buf, c + 1, q);
+    let v2 = rskip(Class::Ows, buf, v1, q);
+    if !all_in(Class::FieldChar, buf, v1, v2) {
+        return Err(Fault::Invalid);
+    }
+    Ok(Field { name: slice(buf, p, c), value: slice(buf, v1, v2) })
+}
+
+/// The field lines after a start line whose CRLF begins at `l0`, up to the head's end `e`: at
+/// most 32 of them (more is Oversize); the first faulty line decides.
+pub fn fields(buf: &[u8], l0: usize, e: usize) -> Result<Vec<Field>, Fault>
+    ensures { result ≡ msg.fields buf.now l0 e }
+{
+    let mut out: Vec<Field> = Vec::new();
+    let mut l = l0;
+    let mut room: usize = 32;
+    'lines: loop {
+        if !(l < e && 4 < e - l) {
+            return Ok(out);
+        }
+        if room == 0 {
+            return Err(Fault::Oversize);
+        }
+        let p = l + 2;
+        let q = find_crlf(buf, p, e);
+        match field_line(buf, p, q) {
+            Ok(f) => out.push(f),
+            Err(f) => return Err(f),
+        }
+        l = q;
+        room -= 1;
+    }
+}
+
+/// Field names, lower case: host, content-length, transfer-encoding, expect, upgrade,
+/// connection.
+const HOST: [u8; 4] = [104, 111, 115, 116];
+const CONTENT_LENGTH: [u8; 14] = [99, 111, 110, 116, 101, 110, 116, 45, 108, 101, 110, 103, 116, 104];
+const TRANSFER_ENCODING: [u8; 17] = [116, 114, 97, 110, 115, 102, 101, 114, 45, 101, 110, 99, 111, 100, 105, 110, 103];
+const EXPECT: [u8; 6] = [101, 120, 112, 101, 99, 116];
+const UPGRADE: [u8; 7] = [117, 112, 103, 114, 97, 100, 101];
+const CONNECTION: [u8; 10] = [99, 111, 110, 110, 101, 99, 116, 105, 111, 110];
+
+/// What the framing and profile checks need from the fields (`msg.Summary`): how many lines
+/// carry each name, the value of the last Host and Content-Length line, the combined
+/// Transfer-Encoding list, and whether every Expect, Upgrade and Connection list is valid.
+#[derive(Drop)]
+pub struct Summary {
+    pub hosts: usize,
+    pub host: Vec<u8>,
+    pub lengths: usize,
+    pub length_value: Vec<u8>,
+    pub codings: usize,
+    pub te: ListInfo,
+    pub expects: usize,
+    pub expect_ok: bool,
+    pub upgrades: usize,
+    pub upgrade_ok: bool,
+    pub conn_ok: bool,
+}
+
+impl Model for Summary {
+    ghost Value = { msg.Summary };
+    ghost Summary = {
+        λ hosts host lengths length_value codings te expects expect_ok upgrades upgrade_ok conn_ok.
+            specs.summary hosts host lengths length_value codings te expects expect_ok upgrades upgrade_ok conn_ok
+    };
+}
+
+/// A copy of `v`.
+fn copy(v: &[u8]) -> Vec<u8>
+    ensures { result ≡ v.now }
+{
+    let mut out: Vec<u8> = Vec::new();
+    'copy: for &x in v {
+        out.push(x);
+    }
+    out
+}
+
+/// One more field line counted.
+fn note(mut s: Summary, f: &Field) -> Summary
+    requires {
+        (s.hosts < 2 ^ 64 - 1) × (s.lengths < 2 ^ 64 - 1) × (s.codings < 2 ^ 64 - 1) × (s.expects < 2 ^ 64 - 1)
+          × (s.upgrades < 2 ^ 64 - 1) × (s.te.count ≤ 2 ^ 127) × (s.te.chunked ≤ 2 ^ 127)
+    }
+    ensures { result ≡ msg.note s f.now }
+    ensures bound {
+        (result.hosts ≤ s.hosts + 1) × (result.lengths ≤ s.lengths + 1) × (result.codings ≤ s.codings + 1)
+          × (result.expects ≤ s.expects + 1) × (result.upgrades ≤ s.upgrades + 1)
+          × (result.te.count ≤ s.te.count + 2 ^ 63) × (result.te.chunked ≤ s.te.chunked + 2 ^ 63)
+    }
+{
+    if named(&f.name, &HOST) {
+        s.hosts += 1;
+        s.host = copy(&f.value);
+        return s;
+    }
+    if named(&f.name, &CONTENT_LENGTH) {
+        s.lengths += 1;
+        s.length_value = copy(&f.value);
+        return s;
+    }
+    if named(&f.name, &TRANSFER_ENCODING) {
+        s.codings += 1;
+        s.te = scan_list(Element::Token, s.te, &f.value);
+        return s;
+    }
+    if named(&f.name, &EXPECT) {
+        s.expects += 1;
+        s.expect_ok = s.expect_ok && scan_list(Element::Token, empty_list(), &f.value).ok;
+        return s;
+    }
+    if named(&f.name, &UPGRADE) {
+        s.upgrades += 1;
+        s.upgrade_ok = s.upgrade_ok && scan_list(Element::Protocol, empty_list(), &f.value).ok;
+        return s;
+    }
+    if named(&f.name, &CONNECTION) {
+        s.conn_ok = s.conn_ok && scan_list(Element::Token, empty_list(), &f.value).ok;
+    }
+    s
+}
+
+/// What the framing and profile checks need from the field lines `fs`, in order.
+pub fn summarize(fs: &[Field]) -> Summary
+    ensures { result ≡ msg.summarize fs.now }
+{
+    let mut s = Summary {
+        hosts: 0,
+        host: Vec::new(),
+        lengths: 0,
+        length_value: Vec::new(),
+        codings: 0,
+        te: empty_list(),
+        expects: 0,
+        expect_ok: true,
+        upgrades: 0,
+        upgrade_ok: true,
+        conn_ok: true,
+    };
+    'each: for f in fs {
+        s = note(s, f);
+    }
+    s
 }

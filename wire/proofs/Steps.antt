@@ -10,9 +10,12 @@ from native.List use get_or, get_elem?, drop_of_length-le, take-nil
 from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_next
 from std.Path use ap, subst, sym, ◌∙◌
 from std.Bool use and-false
+from std.List use append_assoc, append-nil
+from Rattle.rfc9112.specs.Message use Fault, Field, Oversize, fields_n, field_line, with_line
+from Rattle.http1_wire.specs use prepend
 from Rattle.rfc9112.specs.Bytes use
     Class, all_in_n, byte_at, crlf_at, ends_head, find_n, find_crlf_n, in_class, rskip_n, search_n, skip_n, uri_n,
-    is_hex, same, Element, ListInfo, add_element, list_n, skip, rskip, find, Ows, list_info
+    is_hex, same, Element, ListInfo, add_element, list_n, skip, rskip, find, Ows, list_info, find_crlf
 
 pub all_in-step : (k : Class) (buf : List ℕ) (i b : ℕ) → i < b →
     all_in_n k buf i (b - i) ≡ (in_class k (byte_at buf i) && all_in_n k buf (i + 1) (b - (i + 1)))
@@ -142,3 +145,43 @@ list-continue k i v a fuel lt nz =
 pub add_element-count : (k : Element) (i : ListInfo) (v : List ℕ) (a b : ℕ) →
     ((add_element k i v a b).count ≤ i.count + 1) × ((add_element k i v a b).chunked ≤ i.chunked + 1)
 add_element-count k i v a b = grind_qf
+
+pub fields-step : (buf : List ℕ) (e l room : ℕ) → l + 4 < e → 0 < room →
+    fields_n buf e (l + 2) room
+      ≡ with_line (field_line buf (l + 2) (find_crlf buf (l + 2) e)) (fields_n buf e (find_crlf buf (l + 2) e + 2) (room - 1))
+fields-step buf e l room lt nz =
+    let r : room ≡ suc (room - 1) = omega in
+    let tb : ltb (l + 2 + 2) e ≡ true = grind in
+    ap (λ m. fields_n buf e (l + 2) m) r
+      ∙ ap (λ t. cond t (with_line (field_line buf (l + 2) (find_crlf buf (l + 2) e))
+                          (fields_n buf e (find_crlf buf (l + 2) e + 2) (room - 1))) (Ok [])) tb
+
+pub fields-stop : (buf : List ℕ) (e l room : ℕ) → e ≤ l + 4 → fields_n buf e (l + 2) room ≡ Ok []
+fields-stop buf e l zero le =
+    let tb : ltb (l + 2 + 2) e ≡ false = grind in
+    ap (λ t. cond t (Err Oversize) (Ok [])) tb
+fields-stop buf e l (suc room) le =
+    let tb : ltb (l + 2 + 2) e ≡ false = grind in
+    ap (λ t. cond t (with_line (field_line buf (l + 2) (find_crlf buf (l + 2) e))
+                      (fields_n buf e (find_crlf buf (l + 2) e + 2) room)) (Ok [])) tb
+
+pub fields-full : (buf : List ℕ) (e l : ℕ) → l + 4 < e → fields_n buf e (l + 2) zero ≡ Err Oversize
+fields-full buf e l lt =
+    let tb : ltb (l + 2 + 2) e ≡ true = grind in
+    ap (λ t. cond t (Err Oversize) (Ok [])) tb
+
+pub prepend-nil : (r : Result (List Field) Fault) → prepend [] r ≡ r
+prepend-nil (Err f) = refl
+prepend-nil (Ok ls) = refl
+
+pub prepend-line : (out : List Field) (f : Field) (r : Result (List Field) Fault) →
+    prepend out (with_line (Ok f) r) ≡ prepend (out ++ [ f ]) r
+prepend-line out f (Err g) = refl
+prepend-line out f (Ok ls) = ap Ok (sym (append_assoc out [ f ] ls))
+
+pub prepend-err : (out : List Field) (f : Fault) (r : Result (List Field) Fault) →
+    prepend out (with_line (Err f) r) ≡ Err f
+prepend-err out f r = refl
+
+pub prepend-done : (out : List Field) → prepend out (Ok []) ≡ Ok out
+prepend-done out = ap Ok (append-nil out)
