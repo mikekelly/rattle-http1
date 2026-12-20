@@ -2,20 +2,23 @@
 -- twin's (//rfc9112 specs/Encode.antt).
 
 from Prim.Native.Nat use suc, zero
-from RattleGenerated.Prelude use Bool, List, cond, eqb, length, ltb, not, ℕ, ◌&&◌, ◌||◌
-from Rattle.rfc9112.specs.Bytes use decimal, imf_shape
+from RattleGenerated.Prelude use Bool, List, cond, eqb, leb, length, ltb, not, ℕ, ◌&&◌, ◌||◌
+from Rattle.rfc9112.specs.Bytes use BODY_MAX, decimal, imf_shape
 from Rattle.rfc9112.specs.Message use Method, Request, Response, parse_request, parse_response
 from Rattle.rfc9112.specs.Encode use Outward, completes_as, head_view, outward, response_as
 
 -- The Outward with these fields, in the order of the twin's record.
-abbrev pub outward_of : ℕ → ℕ → List ℕ → ℕ → ℕ → List ℕ → ℕ → Outward
-outward_of closes dates date allows lengths length_value forbidden = record {
-    closes = closes; dates = dates; date = date; allows = allows; lengths = lengths;
+abbrev pub outward_of : ℕ → ℕ → ℕ → List ℕ → ℕ → ℕ → List ℕ → ℕ → Outward
+outward_of connections closes dates date allows lengths length_value forbidden = record {
+    connections = connections; closes = closes; dates = dates; date = date; allows = allows; lengths = lengths;
     length_value = length_value; forbidden = forbidden }
 
 -- enc.request_send_ok, with b for the request's bytes.
 abbrev pub request_ok_on : List ℕ → Request → List ℕ → Bool
-request_ok_on auth r b = completes_as (parse_request auth b) r (length b) && ltb 0 (outward r.fields).closes
+request_ok_on auth r b =
+    completes_as (parse_request auth b) r (length b) && ltb 0 (outward r.fields).closes
+      && eqb (outward r.fields).connections (outward r.fields).closes
+      && eqb (outward r.fields).forbidden 0
 
 -- enc.response_send_ok, with b for the response's bytes.
 abbrev pub response_ok_on : Method → Response → List ℕ → Bool
@@ -26,5 +29,7 @@ response_ok_on m r b =
       && ltb 0 (outward r.fields).closes
       && (not (eqb r.status 405) || ltb 0 (outward r.fields).allows)
       && eqb (outward r.fields).forbidden 0
-      && cond (eqb r.status 204 || eqb r.status 205) (eqb (length r.body) 0)
-           (eqb (outward r.fields).lengths 1 && eqb (decimal (outward r.fields).length_value) (length r.body))
+      && cond (eqb r.status 204) (eqb (length r.body) 0)
+           ((not (eqb r.status 205) || eqb (length r.body) 0)
+             && eqb (outward r.fields).lengths 1 && leb (length r.body) BODY_MAX
+             && eqb (decimal (outward r.fields).length_value) (length r.body))

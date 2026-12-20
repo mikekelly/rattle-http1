@@ -25,7 +25,7 @@ from Rattle.rfc9112.specs.Message use
     BadRequest, Code, ContentTooLarge, Failure, Fault, Field, FieldsTooLarge, HeadFailed, HeadOk, HeadRefused, Invalid,
     Malformed, Method, NotImplemented, Oversize, ReqHead, Request, RespHead, RespHeadOk, Response,
     ServerError, Summary, TooLarge, Truncated, Unsupported, UriTooLong, body_length, fault_code,
-    fault_failure, field_line, fields_n, framing_invalid, head_prefix, is_bad, is_head, is_origin,
+    fault_failure, field_line, fields_n, framing_invalid, request_framing_invalid, head_prefix, is_bad, is_head, is_origin,
     method_of, request_line_ok, status_line_ok, target_form, field, field_at, value_end, value_start, request_checks, request_head, request_line, request_profile,
     response_checks, response_fields, response_head, status_at, status_line, summarize, version_11,
     version_then, with_line
@@ -214,7 +214,7 @@ pub request_checks-ok : (auth buf : List ℕ) (s1 s2 : ℕ) (fs : List Field) (s
 request_checks-ok auth buf s1 s2 fs s ht hf hb0 =
     cond-elim req_head_ok (is_bad (target_form buf s1 (suc s1) s2)) _ _ (λ _. refused-ok BadRequest) (λ _.
       cond-elim req_head_ok (not (eqb s.hosts 1) || not (same s.host auth)) _ _ (λ _. refused-ok BadRequest) (λ _.
-        cond-elim req_head_ok (framing_invalid s) _ _ (λ _. refused-ok BadRequest) (λ _.
+        cond-elim req_head_ok (request_framing_invalid s) _ _ (λ _. refused-ok BadRequest) (λ _.
           cond-elim req_head_ok (not (s.conn_ok && s.expect_ok && s.upgrade_ok)) _ _ (λ _. refused-ok BadRequest) (λ _.
             request_profile-ok buf s1 s2 fs s (method_of buf s1) ht hf hb0))))
 

@@ -28,6 +28,7 @@ fields_same = record {
 abbrev pub outward {𝓁} : outward-given {𝓁, _}
 outward = record {
   each = λ now. (enc.outward now.args.fs.now ≡ outward_from now.o now.each-iterator)
+    × (now.o.connections + length now.each-iterator ≤ length now.fs.now)
     × (now.o.closes + length now.each-iterator ≤ length now.fs.now)
     × (now.o.dates + length now.each-iterator ≤ length now.fs.now)
     × (now.o.allows + length now.each-iterator ≤ length now.fs.now)

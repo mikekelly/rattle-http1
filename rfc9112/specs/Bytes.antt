@@ -340,26 +340,100 @@ list_n k i v a (suc fuel) =
 abbrev pub scan_list : Element → ListInfo → List ℕ → ListInfo
 scan_list k i v = list_n k i v 0 (suc (length v))
 
+-- RFC 9110 §5.6.7: the names of an IMF-fixdate, case-sensitive: day-name = "Mon" / "Tue" /
+-- "Wed" / "Thu" / "Fri" / "Sat" / "Sun", month = "Jan" / … / "Dec".
+abbrev pub MON : List ℕ
+MON = [ 77, 111, 110 ]
+
+abbrev pub TUE : List ℕ
+TUE = [ 84, 117, 101 ]
+
+abbrev pub WED : List ℕ
+WED = [ 87, 101, 100 ]
+
+abbrev pub THU : List ℕ
+THU = [ 84, 104, 117 ]
+
+abbrev pub FRI : List ℕ
+FRI = [ 70, 114, 105 ]
+
+abbrev pub SAT : List ℕ
+SAT = [ 83, 97, 116 ]
+
+abbrev pub SUN : List ℕ
+SUN = [ 83, 117, 110 ]
+
+abbrev pub JAN : List ℕ
+JAN = [ 74, 97, 110 ]
+
+abbrev pub FEB : List ℕ
+FEB = [ 70, 101, 98 ]
+
+abbrev pub MAR : List ℕ
+MAR = [ 77, 97, 114 ]
+
+abbrev pub APR : List ℕ
+APR = [ 65, 112, 114 ]
+
+abbrev pub MAY : List ℕ
+MAY = [ 77, 97, 121 ]
+
+abbrev pub JUN : List ℕ
+JUN = [ 74, 117, 110 ]
+
+abbrev pub JUL : List ℕ
+JUL = [ 74, 117, 108 ]
+
+abbrev pub AUG : List ℕ
+AUG = [ 65, 117, 103 ]
+
+abbrev pub SEP : List ℕ
+SEP = [ 83, 101, 112 ]
+
+abbrev pub OCT : List ℕ
+OCT = [ 79, 99, 116 ]
+
+abbrev pub NOV : List ℕ
+NOV = [ 78, 111, 118 ]
+
+abbrev pub DEC : List ℕ
+DEC = [ 68, 101, 99 ]
+
+-- The day-name at [0, 3).
+abbrev pub day_name : List ℕ → Bool
+day_name d =
+    same_at d 0 MON || same_at d 0 TUE || same_at d 0 WED || same_at d 0 THU
+      || same_at d 0 FRI || same_at d 0 SAT || same_at d 0 SUN
+
+-- The month at [8, 11).
+abbrev pub month_name : List ℕ → Bool
+month_name d =
+    same_at d 8 JAN || same_at d 8 FEB || same_at d 8 MAR || same_at d 8 APR
+      || same_at d 8 MAY || same_at d 8 JUN || same_at d 8 JUL || same_at d 8 AUG
+      || same_at d 8 SEP || same_at d 8 OCT || same_at d 8 NOV || same_at d 8 DEC
+
 -- RFC 9110 §5.6.7: the shape of an IMF-fixdate, `Sun, 06 Nov 1994 08:49:37 GMT`: 29 bytes,
--- ", " after a three-letter day, SP, 2DIGIT, SP, three letters, SP, 4DIGIT, SP, 2DIGIT ":"
--- 2DIGIT ":" 2DIGIT, " GMT". The names and ranges are F's to get right (A-CLK); E checks that
--- the value is one well-formed field value of this shape.
+-- a day-name, ", ", 2DIGIT, SP, a month, SP, 4DIGIT, SP, 2DIGIT ":" 2DIGIT ":" 2DIGIT, " GMT".
+-- Calendar validity (the day of the month, the day-name agreeing with the date), the time's
+-- ranges and the clock are F's to get right (A-CLK); E checks that the value is one
+-- well-formed field value of this shape.
 abbrev pub imf_shape : List ℕ → Bool
 imf_shape d =
-    eqb (length d) 29 && is_alpha (byte_at d 0) && is_alpha (byte_at d 1) && is_alpha (byte_at d 2)
+    eqb (length d) 29 && day_name d
       && eqb (byte_at d 3) 44 && eqb (byte_at d 4) 32 && is_digit (byte_at d 5) && is_digit (byte_at d 6)
-      && eqb (byte_at d 7) 32 && is_alpha (byte_at d 8) && is_alpha (byte_at d 9) && is_alpha (byte_at d 10)
+      && eqb (byte_at d 7) 32 && month_name d
       && eqb (byte_at d 11) 32 && is_digit (byte_at d 12) && is_digit (byte_at d 13) && is_digit (byte_at d 14)
       && is_digit (byte_at d 15) && eqb (byte_at d 16) 32 && is_digit (byte_at d 17) && is_digit (byte_at d 18)
       && eqb (byte_at d 19) 58 && is_digit (byte_at d 20) && is_digit (byte_at d 21) && eqb (byte_at d 22) 58
       && is_digit (byte_at d 23) && is_digit (byte_at d 24) && eqb (byte_at d 25) 32 && eqb (byte_at d 26) 71
       && eqb (byte_at d 27) 77 && eqb (byte_at d 28) 84
 
--- The configured authority, `host ":" port`: lower-case letters, digits, "-" and "." for the
--- host (a canonical DnsName is of that form), then ":" and 1 to 5 digits. F builds it from its
--- DnsName and port; E checks the shape so that Host equality can admit no invalid Host.
+-- The configured authority, `host ":" port`: 1 to 253 lower-case letters, digits, "-" and "."
+-- for the host (a canonical DnsName is of that form and at most 253 bytes), then ":" and 1 to 5
+-- digits, so at most 259 bytes. F builds it from its DnsName and port; E checks the shape so
+-- that Host equality can admit no invalid Host, and the engines retain a bounded copy.
 abbrev pub auth_shape : List ℕ → Bool
 auth_shape a =
     ltb 0 (find 58 a 0 (length a)) && all_in HostChar a 0 (find 58 a 0 (length a))
       && ltb (suc (find 58 a 0 (length a))) (length a) && leb (length a) (find 58 a 0 (length a) + 6)
-      && all_in Digit a (suc (find 58 a 0 (length a))) (length a)
+      && all_in Digit a (suc (find 58 a 0 (length a))) (length a) && leb (find 58 a 0 (length a)) 253

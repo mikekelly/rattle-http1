@@ -472,13 +472,52 @@ pub fn scan_list(k: Element, info: ListInfo, v: &[u8]) -> ListInfo
     }
 }
 
-/// RFC 9110 §5.6.7: the shape of an IMF-fixdate, `Sun, 06 Nov 1994 08:49:37 GMT`.
+/// RFC 9110 §5.6.7: the day-names and months of an IMF-fixdate, case-sensitive.
+const MON: [u8; 3] = [77, 111, 110];
+const TUE: [u8; 3] = [84, 117, 101];
+const WED: [u8; 3] = [87, 101, 100];
+const THU: [u8; 3] = [84, 104, 117];
+const FRI: [u8; 3] = [70, 114, 105];
+const SAT: [u8; 3] = [83, 97, 116];
+const SUN: [u8; 3] = [83, 117, 110];
+const JAN: [u8; 3] = [74, 97, 110];
+const FEB: [u8; 3] = [70, 101, 98];
+const MAR: [u8; 3] = [77, 97, 114];
+const APR: [u8; 3] = [65, 112, 114];
+const MAY: [u8; 3] = [77, 97, 121];
+const JUN: [u8; 3] = [74, 117, 110];
+const JUL: [u8; 3] = [74, 117, 108];
+const AUG: [u8; 3] = [65, 117, 103];
+const SEP: [u8; 3] = [83, 101, 112];
+const OCT: [u8; 3] = [79, 99, 116];
+const NOV: [u8; 3] = [78, 111, 118];
+const DEC: [u8; 3] = [68, 101, 99];
+
+/// The day-name at `[0, 3)`.
+fn day_name(d: &[u8]) -> bool
+    ensures { result ≡ bytes.day_name d.now }
+{
+    same_at(d, 0, &MON) || same_at(d, 0, &TUE) || same_at(d, 0, &WED) || same_at(d, 0, &THU)
+        || same_at(d, 0, &FRI) || same_at(d, 0, &SAT) || same_at(d, 0, &SUN)
+}
+
+/// The month at `[8, 11)`.
+fn month_name(d: &[u8]) -> bool
+    ensures { result ≡ bytes.month_name d.now }
+{
+    same_at(d, 8, &JAN) || same_at(d, 8, &FEB) || same_at(d, 8, &MAR) || same_at(d, 8, &APR)
+        || same_at(d, 8, &MAY) || same_at(d, 8, &JUN) || same_at(d, 8, &JUL) || same_at(d, 8, &AUG)
+        || same_at(d, 8, &SEP) || same_at(d, 8, &OCT) || same_at(d, 8, &NOV) || same_at(d, 8, &DEC)
+}
+
+/// RFC 9110 §5.6.7: the shape of an IMF-fixdate, `Sun, 06 Nov 1994 08:49:37 GMT`, with its
+/// day-name and month among the enumerated names (calendar validity and the clock are F's).
 pub fn imf_shape(d: &[u8]) -> bool
     ensures { result ≡ bytes.imf_shape d.now }
 {
-    d.len() == 29 && is_alpha(byte_at(d, 0)) && is_alpha(byte_at(d, 1)) && is_alpha(byte_at(d, 2))
+    d.len() == 29 && day_name(d)
         && byte_at(d, 3) == 44 && byte_at(d, 4) == 32 && is_digit(byte_at(d, 5)) && is_digit(byte_at(d, 6))
-        && byte_at(d, 7) == 32 && is_alpha(byte_at(d, 8)) && is_alpha(byte_at(d, 9)) && is_alpha(byte_at(d, 10))
+        && byte_at(d, 7) == 32 && month_name(d)
         && byte_at(d, 11) == 32 && is_digit(byte_at(d, 12)) && is_digit(byte_at(d, 13)) && is_digit(byte_at(d, 14))
         && is_digit(byte_at(d, 15)) && byte_at(d, 16) == 32 && is_digit(byte_at(d, 17)) && is_digit(byte_at(d, 18))
         && byte_at(d, 19) == 58 && is_digit(byte_at(d, 20)) && is_digit(byte_at(d, 21)) && byte_at(d, 22) == 58
@@ -486,14 +525,15 @@ pub fn imf_shape(d: &[u8]) -> bool
         && byte_at(d, 27) == 77 && byte_at(d, 28) == 84
 }
 
-/// The configured authority `host ":" port`: lower-case host bytes, ":", 1 to 5 digits.
+/// The configured authority `host ":" port`: 1 to 253 lower-case host bytes, ":", 1 to 5
+/// digits (at most 259 bytes).
 pub fn auth_shape(a: &[u8]) -> bool
     ensures { result ≡ bytes.auth_shape a.now }
 {
     let n = a.len();
     let c = find(58, a, 0, n);
     0 < c && all_in(Class::HostChar, a, 0, c) && c < n && c + 1 < n && n <= c + 6
-        && all_in(Class::Digit, a, c + 1, n)
+        && all_in(Class::Digit, a, c + 1, n) && c <= 253
 }
 
 /// A fault in a field line (`msg.Fault`): invalid (400, Malformed) or over a limit (431,
@@ -692,10 +732,19 @@ fn body_length(s: &Summary) -> usize
     if s.lengths == 0 { 0 } else { decimal(&s.length_value) }
 }
 
-/// Content-Length with Transfer-Encoding; a repeated or non-1*DIGIT Content-Length; an invalid
-/// Transfer-Encoding.
+/// The client's form: Content-Length with Transfer-Encoding; a repeated or non-1*DIGIT
+/// Content-Length; a Transfer-Encoding list with an element that is not a token.
 fn framing_invalid(s: &Summary) -> bool
     ensures { result ≡ msg.framing_invalid s.now }
+{
+    (0 < s.lengths && 0 < s.codings) || 1 < s.lengths || (s.lengths == 1 && !length_syntax(&s.length_value))
+        || (0 < s.codings && !s.te.ok)
+}
+
+/// The server's form: as `framing_invalid`, and a Transfer-Encoding whose last coding is not
+/// chunked, or with chunked more than once.
+fn request_framing_invalid(s: &Summary) -> bool
+    ensures { result ≡ msg.request_framing_invalid s.now }
 {
     (0 < s.lengths && 0 < s.codings) || 1 < s.lengths || (s.lengths == 1 && !length_syntax(&s.length_value))
         || (0 < s.codings && !te_ok(s.te))
@@ -853,7 +902,7 @@ fn request_checks(auth: &[u8], buf: &[u8], s1: usize, s2: usize, fs: Vec<Field>,
     if !(s.hosts == 1) || !same(&s.host, auth) {
         return ReqHead::Refused(Code::BadRequest);
     }
-    if framing_invalid(&s) {
+    if request_framing_invalid(&s) {
         return ReqHead::Refused(Code::BadRequest);
     }
     if !(s.conn_ok && s.expect_ok && s.upgrade_ok) {

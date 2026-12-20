@@ -286,11 +286,12 @@ pub fn response_same(r: &Response, q: &Response) -> bool
         && same(&r.body, &q.body)
 }
 
-/// What the send predicates need from the field lines (`enc.Outward`): how many lines are
-/// `Connection: close`, Date lines and the value of the last, Allow lines, Content-Length lines
+/// What the send predicates need from the field lines (`enc.Outward`): how many lines are named
+/// Connection and how many of them are `Connection: close`, Date lines and the value of the last, Allow lines, Content-Length lines
 /// and the value of the last, and lines that this profile never sends.
 #[derive(Drop)]
 pub struct Outward {
+    pub connections: usize,
     pub closes: usize,
     pub dates: usize,
     pub date: Vec<u8>,
@@ -303,13 +304,13 @@ pub struct Outward {
 impl Model for Outward {
     ghost Value = { enc.Outward };
     ghost Outward = {
-        λ closes dates date allows lengths length_value forbidden.
-            specs.outward_of closes dates date allows lengths length_value forbidden
+        λ connections closes dates date allows lengths length_value forbidden.
+            specs.outward_of connections closes dates date allows lengths length_value forbidden
     };
 }
 
 /// Field names, lower case: connection, date, allow, content-length, transfer-encoding,
-/// upgrade, expect, trailer.
+/// upgrade, expect, trailer, te.
 const CONNECTION: [u8; 10] = [99, 111, 110, 110, 101, 99, 116, 105, 111, 110];
 const DATE: [u8; 4] = [100, 97, 116, 101];
 const ALLOW: [u8; 5] = [97, 108, 108, 111, 119];
@@ -318,20 +319,22 @@ const TRANSFER_ENCODING: [u8; 17] = [116, 114, 97, 110, 115, 102, 101, 114, 45, 
 const UPGRADE: [u8; 7] = [117, 112, 103, 114, 97, 100, 101];
 const EXPECT: [u8; 6] = [101, 120, 112, 101, 99, 116];
 const TRAILER: [u8; 7] = [116, 114, 97, 105, 108, 101, 114];
+const TE: [u8; 2] = [116, 101];
 
 /// One more field line noted.
 fn outward_note(mut o: Outward, f: &Field) -> Outward
     requires {
-        (o.closes < 2 ^ 64 - 1) × (o.dates < 2 ^ 64 - 1) × (o.allows < 2 ^ 64 - 1) × (o.lengths < 2 ^ 64 - 1)
+        (o.connections < 2 ^ 64 - 1) × (o.closes < 2 ^ 64 - 1) × (o.dates < 2 ^ 64 - 1) × (o.allows < 2 ^ 64 - 1) × (o.lengths < 2 ^ 64 - 1)
           × (o.forbidden < 2 ^ 64 - 1)
     }
     ensures { result ≡ enc.outward_note o f.now }
     ensures bound {
-        (result.closes ≤ o.closes + 1) × (result.dates ≤ o.dates + 1) × (result.allows ≤ o.allows + 1)
+        (result.connections ≤ o.connections + 1) × (result.closes ≤ o.closes + 1) × (result.dates ≤ o.dates + 1) × (result.allows ≤ o.allows + 1)
           × (result.lengths ≤ o.lengths + 1) × (result.forbidden ≤ o.forbidden + 1)
     }
 {
     if named(&f.name, &CONNECTION) {
+        o.connections += 1;
         if named(&f.value, &CLOSE) {
             o.closes += 1;
         }
@@ -352,7 +355,7 @@ fn outward_note(mut o: Outward, f: &Field) -> Outward
         return o;
     }
     if named(&f.name, &TRANSFER_ENCODING) || named(&f.name, &UPGRADE) || named(&f.name, &EXPECT)
-        || named(&f.name, &TRAILER)
+        || named(&f.name, &TRAILER) || named(&f.name, &TE)
     {
         o.forbidden += 1;
     }
@@ -364,6 +367,7 @@ pub fn outward(fs: &[Field]) -> Outward
     ensures { result ≡ enc.outward fs.now }
 {
     let mut o = Outward {
+        connections: 0,
         closes: 0,
         dates: 0,
         date: Vec::new(),
@@ -402,7 +406,7 @@ fn request_ok_on(auth: &[u8], r: &Request, b: &[u8]) -> bool
         ReqOutcome::Truncated => false,
     };
     let o = outward(&r.fields);
-    back && 0 < o.closes
+    back && 0 < o.closes && o.connections == o.closes && o.forbidden == 0
 }
 
 /// `enc.response_send_ok`, with `b` for the response's bytes.
@@ -415,17 +419,19 @@ fn response_ok_on(m: Method, r: &Response, b: &[u8]) -> bool
         RespOutcome::Failed(f) => false,
     };
     let o = outward(&r.fields);
-    let tail = if r.status == 204 || r.status == 205 {
+    let tail = if r.status == 204 {
         r.body.len() == 0
     } else {
-        o.lengths == 1 && decimal(&o.length_value) == r.body.len()
+        (r.status != 205 || r.body.len() == 0) && o.lengths == 1 && r.body.len() <= 65536
+            && decimal(&o.length_value) == r.body.len()
     };
     back && r.status != 304 && o.dates == 1 && imf_shape(&o.date) && 0 < o.closes
         && (r.status != 405 || 0 < o.allows) && o.forbidden == 0 && tail
 }
 
 /// **What our client sends** (PROFILE "The client"): the server twin with authority `auth`
-/// reads the bytes back as exactly `r`, taking all of them, and `r` has `Connection: close`.
+/// reads the bytes back as exactly `r`, taking all of them; `r` has `Connection: close` and every
+/// Connection line is exactly `close`; no Transfer-Encoding, Upgrade, Expect, Trailer or TE.
 pub fn request_send_ok(auth: &[u8], r: &Request) -> bool
     ensures { result ≡ enc.request_send_ok auth.now r.now }
 {
@@ -436,8 +442,9 @@ pub fn request_send_ok(auth: &[u8], r: &Request) -> bool
 /// **What our server sends** in answer to a request with method `m` (PROFILE "Responses",
 /// "Origin responses"): the client twin reads the bytes back as `head_view m r`; never 304; one
 /// Date of IMF-fixdate shape; `Connection: close`; Allow on 405; no Transfer-Encoding, Upgrade,
-/// Expect or Trailer; for 204 and 205 no content, otherwise one Content-Length equal to the
-/// body's length.
+/// Expect, Trailer or TE; for 204 no content (and, by the read-back, no Content-Length);
+/// otherwise one Content-Length equal to the body's length, at most 65,536 bytes (for HEAD, the
+/// GET representation's); for 205 that body is empty.
 pub fn response_send_ok(m: Method, r: &Response) -> bool
     ensures { result ≡ enc.response_send_ok m r.now }
 {

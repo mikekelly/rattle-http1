@@ -149,10 +149,10 @@ pub encode-request-roundtrip : (auth : List ℕ) (r : Request) (cap : ℕ) (s : 
     encode_request auth r cap ≡ Ok s → parse_request auth s ≡ ReqComplete r (length s)
 encode-request-roundtrip auth r cap s h =
     let e = encoded (ltb cap (length (serialize_request r))) (request_send_ok auth r) _ _ (serialize_request r) s h in
-    let ok = and-true (completes_as (parse_request auth (serialize_request r)) r (length (serialize_request r)))
-               (ltb 0 (outward r.fields).closes) e.0 in
+    let first : completes_as (parse_request auth (serialize_request r)) r (length (serialize_request r)) ≡ true =
+        and-l (and-l (and-l e.0)) in
     let back : parse_request auth (serialize_request r) ≡ ReqComplete r (length (serialize_request r)) =
-        completes-eq (parse_request auth (serialize_request r)) r (length (serialize_request r)) ok.0 in
+        completes-eq (parse_request auth (serialize_request r)) r (length (serialize_request r)) first in
     ap (λ x. parse_request auth x) (sym e.1) ∙ back ∙ ap (λ x. ReqComplete r (length x)) e.1
 
 -- **I3, server:** `parse_response m (serialize_response m resp) ≡ Complete(resp, |bytes|)`, for

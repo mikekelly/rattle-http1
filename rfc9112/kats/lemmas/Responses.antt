@@ -18,6 +18,7 @@ from Rattle.rfc9112.specs.Engine use
     SFailed, SInput, SRead, SRespond, SResponding, SWritten, Write, client_new, client_step,
     CSubmit, CInput, CEof, CRead, CDone, CFailed, feed_client, feed_server, server, server_new,
     server_step, step, server_open, client_open, Misuse, client, CWritten
+from native.List use replicate
 from std.Path use refl, ◌≡◌
 
 -- A body of Content-Length bytes; the bytes after it are not consumed.
@@ -110,9 +111,9 @@ pub kat-200-short-eof : parse_response_eof GET [ 72, 84, 84, 80, 47, 49, 46, 49,
     ≡ RespFailed Truncated
 kat-200-short-eof = refl
 
--- E3.
+-- E3, revised (conformance review S4): a valid list not ending in chunked is close-delimited (RFC 9112 §6.3 rule 4), refused as Unsupported (D-H3).
 pub kat-chunked-gzip : parse_response GET [ 72, 84, 84, 80, 47, 49, 46, 49, 32, 50, 48, 48, 32, 79, 75, 13, 10, 84, 114, 97, 110, 115, 102, 101, 114, 45, 69, 110, 99, 111, 100, 105, 110, 103, 58, 32, 99, 104, 117, 110, 107, 101, 100, 44, 32, 103, 122, 105, 112, 13, 10, 13, 10 ]
-    ≡ RespFailed Malformed
+    ≡ RespFailed Unsupported
 kat-chunked-gzip = refl
 
 -- E7.
@@ -141,3 +142,26 @@ kat-connection-bad = refl
 pub kat-204-te : parse_response GET [ 72, 84, 84, 80, 47, 49, 46, 49, 32, 50, 48, 52, 32, 78, 111, 32, 67, 111, 110, 116, 101, 110, 116, 13, 10, 84, 114, 97, 110, 115, 102, 101, 114, 45, 69, 110, 99, 111, 100, 105, 110, 103, 58, 32, 99, 104, 117, 110, 107, 101, 100, 13, 10, 13, 10 ]
     ≡ RespFailed Malformed
 kat-204-te = refl
+
+-- S4: close-delimited by a non-chunked coding.
+pub kat-te-gzip : parse_response GET [ 72, 84, 84, 80, 47, 49, 46, 49, 32, 50, 48, 48, 32, 79, 75, 13, 10, 84, 114, 97, 110, 115, 102, 101, 114, 45, 69, 110, 99, 111, 100, 105, 110, 103, 58, 32, 103, 122, 105, 112, 13, 10, 13, 10 ]
+    ≡ RespFailed Unsupported
+kat-te-gzip = refl
+
+pub kat-te-chunked-twice : parse_response GET [ 72, 84, 84, 80, 47, 49, 46, 49, 32, 50, 48, 48, 32, 79, 75, 13, 10, 84, 114, 97, 110, 115, 102, 101, 114, 45, 69, 110, 99, 111, 100, 105, 110, 103, 58, 32, 99, 104, 117, 110, 107, 101, 100, 13, 10, 84, 114, 97, 110, 115, 102, 101, 114, 45, 69, 110, 99, 111, 100, 105, 110, 103, 58, 32, 99, 104, 117, 110, 107, 101, 100, 13, 10, 13, 10 ]
+    ≡ RespFailed Unsupported
+kat-te-chunked-twice = refl
+
+-- S4: an element that is not a token.
+pub kat-te-invalid : parse_response GET [ 72, 84, 84, 80, 47, 49, 46, 49, 32, 50, 48, 48, 32, 79, 75, 13, 10, 84, 114, 97, 110, 115, 102, 101, 114, 45, 69, 110, 99, 111, 100, 105, 110, 103, 58, 32, 64, 13, 10, 13, 10 ]
+    ≡ RespFailed Malformed
+kat-te-invalid = refl
+
+-- S4: Content-Length with Transfer-Encoding.
+pub kat-te-gzip-cl : parse_response GET [ 72, 84, 84, 80, 47, 49, 46, 49, 32, 50, 48, 48, 32, 79, 75, 13, 10, 67, 111, 110, 116, 101, 110, 116, 45, 76, 101, 110, 103, 116, 104, 58, 32, 48, 13, 10, 84, 114, 97, 110, 115, 102, 101, 114, 45, 69, 110, 99, 111, 100, 105, 110, 103, 58, 32, 103, 122, 105, 112, 13, 10, 13, 10 ]
+    ≡ RespFailed Malformed
+kat-te-gzip-cl = refl
+
+pub kat-te-gzip-head : parse_response HEAD [ 72, 84, 84, 80, 47, 49, 46, 49, 32, 50, 48, 48, 32, 79, 75, 13, 10, 84, 114, 97, 110, 115, 102, 101, 114, 45, 69, 110, 99, 111, 100, 105, 110, 103, 58, 32, 103, 122, 105, 112, 13, 10, 13, 10 ]
+    ≡ RespFailed Unsupported
+kat-te-gzip-head = refl

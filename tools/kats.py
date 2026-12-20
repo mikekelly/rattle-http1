@@ -50,6 +50,7 @@ from Rattle.rfc9112.specs.Engine use
     SFailed, SInput, SRead, SRespond, SResponding, SWritten, Write, client_new, client_step,
     CSubmit, CInput, CEof, CRead, CDone, CFailed, feed_client, feed_server, server, server_new,
     server_step, step, server_open, client_open, Misuse, client, CWritten
+from native.List use replicate
 from std.Path use refl, ◌≡◌
 """
 
@@ -193,7 +194,8 @@ def response_kats():
     # W6's mutation campaign (docs/PROOFS.md, "Findings").
     k("200-short", "GET", ok[:-1], "RespIncomplete", comment="E1: one body byte short.")
     k("200-short-eof", "GET", ok[:-1], "RespFailed Truncated", eof=True)
-    k("chunked-gzip", "GET", b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, gzip\r\n\r\n", "RespFailed Malformed", comment="E3.")
+    k("chunked-gzip", "GET", b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, gzip\r\n\r\n", "RespFailed Unsupported",
+      comment="E3, revised (conformance review S4): a valid list not ending in chunked is close-delimited (RFC 9112 §6.3 rule 4), refused as Unsupported (D-H3).")
     r = b"a" * 499
     sm = b"HTTP/1.1 200 " + r + b"\r\nContent-Length: 0\r\n\r\n"
     k("status-line-max", "GET", sm, f"RespComplete {resp(200, r, [(b'Content-Length', b'0')], b'')} {len(sm)}", comment="E7.")
@@ -202,6 +204,14 @@ def response_kats():
     k("status-line-over-http10", "GET", b"HTTP/1.0 200 " + r + b"a\r\nContent-Length: 0\r\n\r\n", "RespFailed TooLarge")
     k("connection-bad", "GET", b"HTTP/1.1 200 OK\r\nConnection: close, @\r\nContent-Length: 0\r\n\r\n", "RespFailed Malformed", comment="E9.")
     k("204-te", "GET", b"HTTP/1.1 204 No Content\r\nTransfer-Encoding: chunked\r\n\r\n", "RespFailed Malformed")
+    # Conformance review S4: a response's transfer coding is refused as Unsupported when the list
+    # is valid, whatever its last coding; Malformed only when the list is invalid, with
+    # Content-Length, or on a 204.
+    k("te-gzip", "GET", b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\n", "RespFailed Unsupported", comment="S4: close-delimited by a non-chunked coding.")
+    k("te-chunked-twice", "GET", b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n", "RespFailed Unsupported")
+    k("te-invalid", "GET", b"HTTP/1.1 200 OK\r\nTransfer-Encoding: @\r\n\r\n", "RespFailed Malformed", comment="S4: an element that is not a token.")
+    k("te-gzip-cl", "GET", b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nTransfer-Encoding: gzip\r\n\r\n", "RespFailed Malformed", comment="S4: Content-Length with Transfer-Encoding.")
+    k("te-gzip-head", "HEAD", b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\n", "RespFailed Unsupported")
     return out
 
 
@@ -240,6 +250,62 @@ def sending_kats():
     out.append(f"pub kat-encode-304-cl : encode_response GET {r304cl} OUTPUT_MAX\n    ≡ Err NotSendable\nkat-encode-304-cl = refl\n")
     rtr = resp(200, b"OK", hf + [(b"Trailer", b"X")], b"ok")
     out.append(f"pub kat-encode-trailer : encode_response GET {rtr} OUTPUT_MAX\n    ≡ Err NotSendable\nkat-encode-trailer = refl\n")
+
+    def ek(name, method, r, expect, comment=""):
+        if comment:
+            out.append(f"-- {comment}")
+        unf = "unfolding replicate\n" if "replicate" in r else ""
+        out.append(f"pub kat-{name} : encode_response {method} {r} OUTPUT_MAX\n    ≡ {expect}\n{unf}kat-{name} = refl\n")
+
+    def rk(name, r, expect, comment=""):
+        if comment:
+            out.append(f"-- {comment}")
+        out.append(f"pub kat-{name} : encode_request {L(AUTH)} {r} OUTPUT_MAX\n    ≡ {expect}\nkat-{name} = refl\n")
+
+    def big(status, reason, cl, n):
+        # A response whose body is n bytes of `a`, written with `replicate` (n is up to 65,537).
+        return f"(response {status} {L(reason)} {FS([(b'Date', DATE), (b'Content-Length', cl), (b'Connection', b'close')])} (replicate {n} 97))"
+
+    def head_bytes(status, reason, fields):
+        return (b"HTTP/1.1 " + str(status).encode() + b" " + reason + b"\r\n"
+                + b"".join(n + b": " + v + b"\r\n" for n, v in fields) + b"\r\n")
+
+    # Conformance review B1: for HEAD the GET representation's length is bounded by BODY_MAX, so
+    # that the Content-Length check is exact although the client never reads that body.
+    bf = [(b"Date", DATE), (b"Content-Length", b"65536"), (b"Connection", b"close")]
+    ek("head-body-max", "HEAD", big(200, b"OK", b"65536", 65536), f"Ok {L(head_bytes(200, b'OK', bf))}",
+       comment="B1: HEAD, a 65,536-byte GET representation and its Content-Length: sendable, the head only.")
+    ek("head-body-over", "HEAD", big(200, b"OK", b"65537", 65537), "Err NotSendable",
+       comment="B1: a 65,537-byte representation is above BODY_MAX, whatever the Content-Length says.")
+    ek("head-body-over-cl", "HEAD", big(200, b"OK", b"90000", 65537), "Err NotSendable",
+       comment="B1: the reviewer's case, Content-Length 90000 (the capped decimal would equal 65,537).")
+    ek("get-body-over", "GET", big(200, b"OK", b"65537", 65537), "Err NotSendable")
+    f205 = lambda cl: [(b"Date", DATE), (b"Content-Length", cl), (b"Connection", b"close")]
+    ek("205-head-cl1", "HEAD", resp(205, b"Reset Content", f205(b"1"), b""), "Err NotSendable",
+       comment="B1: 205 has no content (RFC 9110 §15.3.6), so its one Content-Length is 0.")
+    ek("205-cl1", "GET", resp(205, b"Reset Content", f205(b"1"), b"a"), "Err NotSendable")
+    ek("205-no-cl", "GET", resp(205, b"Reset Content", [(b"Date", DATE), (b"Connection", b"close")], b""), "Err NotSendable")
+    ek("205", "GET", resp(205, b"Reset Content", f205(b"0"), b""), f"Ok {L(head_bytes(205, b'Reset Content', f205(b'0')))}")
+    ek("205-head", "HEAD", resp(205, b"Reset Content", f205(b"0"), b""), f"Ok {L(head_bytes(205, b'Reset Content', f205(b'0')))}")
+    f204 = [(b"Date", DATE), (b"Connection", b"close")]
+    ek("204", "GET", resp(204, b"No Content", f204, b""), f"Ok {L(head_bytes(204, b'No Content', f204))}",
+       comment="Positive witnesses: 204 (no content, no Content-Length) and 405 with Allow.")
+    ek("204-cl0", "GET", resp(204, b"No Content", f204 + [(b"Content-Length", b"0")], b""), "Err NotSendable")
+    f405 = [(b"Date", DATE), (b"Allow", b"GET, HEAD"), (b"Content-Length", b"0"), (b"Connection", b"close")]
+    ek("405", "GET", resp(405, b"Method Not Allowed", f405, b""), f"Ok {L(head_bytes(405, b'Method Not Allowed', f405))}")
+    ek("te-response", "GET", resp(200, b"OK", hf + [(b"TE", b"trailers")], b"ok"), "Err NotSendable")
+    # Conformance review S2: our client sends no Trailer, TE, Transfer-Encoding, Upgrade or Expect,
+    # and no Connection option but close.
+    def hreq(extra):
+        return req("GET", b"/health", [(b"Host", AUTH), (b"Connection", b"close")] + extra, b"")
+    rk("req-trailer", hreq([(b"Trailer", b"X")]), "Err NotSendable", comment="S2: Trailer, TE and other Connection options are not sent.")
+    rk("req-te-trailers", hreq([(b"TE", b"trailers")]), "Err NotSendable")
+    rk("req-te-chunked", hreq([(b"TE", b"chunked")]), "Err NotSendable")
+    rk("req-connection-host", hreq([(b"Connection", b"Host")]), "Err NotSendable")
+    rk("req-connection-close-te", req("GET", b"/health", [(b"Host", AUTH), (b"Connection", b"close, TE")], b""), "Err NotSendable")
+    ch = req("GET", b"/health", [(b"Host", AUTH), (b"connection", b"CLOSE"), (b"Connection", b"close")], b"")
+    chb = b"GET /health HTTP/1.1\r\nHost: example.test:8443\r\nconnection: CLOSE\r\nConnection: close\r\n\r\n"
+    rk("req-connection-close-twice", ch, f"Ok {L(chb)}", comment="Every Connection line `close`, in any case: sendable.")
     return out
 
 
@@ -280,6 +346,19 @@ def engine_kats():
     out.append(f"pub kat-open-upper : server_open {L(b'Example.test:8443')} {L(DATE)} ≡ None\nkat-open-upper = refl\n")
     out.append(f"pub kat-open-noport : client_open {L(b'example.test')} ≡ None\nkat-open-noport = refl\n")
     out.append(f"pub kat-open-date : server_open {L(AUTH)} {L(b'yesterday')} ≡ None\nkat-open-date = refl\n")
+    # Conformance review S1: the day-name and month are RFC 9110 §5.6.7's names, case-sensitive.
+    out.append("-- S1: names outside RFC 9110 §5.6.7's day-name and month, or in another case, are refused.")
+    for name, d in [("names", b"Foo, 20 Xxx 2026 16:00:00 GMT"), ("day-case", b"sun, 20 Dec 2026 16:00:00 GMT"),
+                    ("month-case", b"Sun, 20 DEC 2026 16:00:00 GMT"), ("day", b"Sum, 20 Dec 2026 16:00:00 GMT"),
+                    ("month", b"Sun, 20 Dex 2026 16:00:00 GMT")]:
+        out.append(f"pub kat-open-date-{name} : server_open {L(AUTH)} {L(d)} ≡ None\nkat-open-date-{name} = refl\n")
+    for name, d in [("wed-sep", b"Wed, 01 Sep 2027 23:59:59 GMT"), ("mon-jan", b"Mon, 04 Jan 2027 00:00:00 GMT")]:
+        out.append(f"pub kat-open-date-{name} : server_open {L(AUTH)} {L(d)} ≡ Some (server_new {L(AUTH)} {L(d)})\nkat-open-date-{name} = refl\n")
+    # Conformance review S5: the host is at most 253 bytes (a canonical DnsName's maximum).
+    h253, h254 = b"a" * 253 + b":1", b"a" * 254 + b":1"
+    out.append("-- S5: a 253-byte host is admitted, a 254-byte one refused.")
+    out.append(f"pub kat-open-host-max : client_open {L(h253)} ≡ Some (client_new {L(h253)})\nkat-open-host-max = refl\n")
+    out.append(f"pub kat-open-host-over : client_open {L(h254)} ≡ None\nkat-open-host-over = refl\n")
     return out
 
 

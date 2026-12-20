@@ -10,7 +10,7 @@ from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use
     Bool, Err, List, None, Ok, Option, Result, Some, [], cond, eqb, false, leb, length, ltb, not,
     true, ℕ, ◌&&◌, ◌||◌, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌, ◌++◌, ◌∷◌
-from Rattle.rfc9112.specs.Bytes use CRLF, HTTP11, decimal, imf_shape, named, same
+from Rattle.rfc9112.specs.Bytes use BODY_MAX, CRLF, HTTP11, decimal, imf_shape, named, same
 from Rattle.rfc9112.specs.Message use
     BadRequest, CONNECTION, CONTENT_LENGTH, Code, ContentTooLarge, EXPECT, Field, FieldsTooLarge,
     GET, HEAD, Method, NotImplemented, POST, ReqComplete, ReqIncomplete, ReqOutcome, ReqTruncated,
@@ -91,10 +91,11 @@ response_as (RespComplete q k) r n = response_same q r && eqb k n
 response_as RespIncomplete _ _ = false
 response_as (RespFailed _) _ _ = false
 
--- What the send predicates need from the fields: lines named Connection with the value
--- `close` (any case), Date lines and the value of the last, Allow lines, Content-Length lines
--- and the value of the last, and lines that this profile never sends.
+-- What the send predicates need from the fields: lines named Connection, and those of them
+-- with the value `close` (any case), Date lines and the value of the last, Allow lines,
+-- Content-Length lines and the value of the last, and lines that this profile never sends.
 pub record Outward : Type 0 where
+  pub connections : ℕ
   pub closes : ℕ
   pub dates : ℕ
   pub date : List ℕ
@@ -104,9 +105,9 @@ pub record Outward : Type 0 where
   pub forbidden : ℕ
 
 abbrev pub no_outward : Outward
-no_outward = record { closes = 0; dates = 0; date = []; allows = 0; lengths = 0; length_value = []; forbidden = 0 }
+no_outward = record { connections = 0; closes = 0; dates = 0; date = []; allows = 0; lengths = 0; length_value = []; forbidden = 0 }
 
--- "close", "date", "allow", "trailer".
+-- "close", "date", "allow", "trailer", "te".
 abbrev pub CLOSE : List ℕ
 CLOSE = [ 99, 108, 111, 115, 101 ]
 
@@ -119,13 +120,18 @@ ALLOW = [ 97, 108, 108, 111, 119 ]
 abbrev pub TRAILER : List ℕ
 TRAILER = [ 116, 114, 97, 105, 108, 101, 114 ]
 
+abbrev pub TE : List ℕ
+TE = [ 116, 101 ]
+
 abbrev pub outward_note : Outward → Field → Outward
 outward_note o f =
-    cond (named f.name CONNECTION) (record o { closes = cond (named f.value CLOSE) (o.closes + 1) o.closes })
+    cond (named f.name CONNECTION)
+      (record o { connections = o.connections + 1; closes = cond (named f.value CLOSE) (o.closes + 1) o.closes })
       (cond (named f.name DATE) (record o { dates = o.dates + 1; date = f.value })
         (cond (named f.name ALLOW) (record o { allows = o.allows + 1 })
           (cond (named f.name CONTENT_LENGTH) (record o { lengths = o.lengths + 1; length_value = f.value })
-            (cond (named f.name TRANSFER_ENCODING || named f.name UPGRADE || named f.name EXPECT || named f.name TRAILER)
+            (cond (named f.name TRANSFER_ENCODING || named f.name UPGRADE || named f.name EXPECT || named f.name TRAILER
+                     || named f.name TE)
               (record o { forbidden = o.forbidden + 1 })
               o))))
 
@@ -138,20 +144,28 @@ outward fs = outward_from no_outward fs
 
 -- **What our client sends** (PROFILE "The client sends Connection: close"): exactly what the
 -- server twin, configured with the same authority, reads back as the same request, with a
--- `Connection: close` line. Reading it back forces the method, the origin-form target, Host =
--- auth, the field syntax, a Content-Length equal to the body's length or no body, no
--- Transfer-Encoding, Expect or Upgrade, and every limit.
+-- `Connection: close` line and no other Connection option (every Connection line is exactly
+-- `close`: RFC 9110 §7.6.1 forbids nominating end-to-end fields), and no Transfer-Encoding,
+-- Upgrade, Expect, Trailer or TE (RFC 9110 §10.1.4: TE must be nominated by Connection, and
+-- this profile sends neither TE nor a trailer section). Reading it back forces the method, the
+-- origin-form target, Host = auth, the field syntax, a Content-Length equal to the body's
+-- length or no body, and every limit.
 abbrev pub request_send_ok : List ℕ → Request → Bool
 request_send_ok auth r =
     completes_as (parse_request auth (serialize_request r)) r (length (serialize_request r))
       && ltb 0 (outward r.fields).closes
+      && eqb (outward r.fields).connections (outward r.fields).closes
+      && eqb (outward r.fields).forbidden 0
 
 -- **What our server sends** in answer to a request with method m (PROFILE "Responses", "Origin
 -- responses"): the client twin reads it back as `head_view m r`; never 304 (nor 1xx, which
 -- parsing refuses); exactly one Date of IMF-fixdate shape (RFC 9110 §6.6.1); `Connection:
--- close`; Allow on 405 (RFC 9110 §15.5.6); no Transfer-Encoding, Upgrade, Expect or Trailer;
--- for 204 and 205 no content (RFC 9110 §15.3.5, §15.3.6); otherwise exactly one Content-Length,
--- equal to the body's length (for HEAD, the GET representation's, RFC 9110 §8.6).
+-- close`; Allow on 405 (RFC 9110 §15.5.6); no Transfer-Encoding, Upgrade, Expect, Trailer or
+-- TE; for 204 no content and no Content-Length (RFC 9110 §15.3.5, §8.6: the client refuses
+-- one); otherwise exactly one Content-Length, equal to the body's length, which is at most
+-- BODY_MAX (for HEAD, the GET representation's, RFC 9110 §8.6, which the client never reads:
+-- the bound makes the capped `decimal` exact); for 205 that body is empty, so the
+-- Content-Length is 0 (RFC 9110 §15.3.6).
 abbrev pub response_send_ok : Method → Response → Bool
 response_send_ok m r =
     response_as (parse_response m (serialize_response m r)) (head_view m r) (length (serialize_response m r))
@@ -160,8 +174,10 @@ response_send_ok m r =
       && ltb 0 (outward r.fields).closes
       && (not (eqb r.status 405) || ltb 0 (outward r.fields).allows)
       && eqb (outward r.fields).forbidden 0
-      && cond (eqb r.status 204 || eqb r.status 205) (eqb (length r.body) 0)
-           (eqb (outward r.fields).lengths 1 && eqb (decimal (outward r.fields).length_value) (length r.body))
+      && cond (eqb r.status 204) (eqb (length r.body) 0)
+           ((not (eqb r.status 205) || eqb (length r.body) 0)
+             && eqb (outward r.fields).lengths 1 && leb (length r.body) BODY_MAX
+             && eqb (decimal (outward r.fields).length_value) (length r.body))
 
 -- Why an encoding is refused: the message is not one that this side may send, or it does not
 -- fit the capacity left. Nothing is written in either case.

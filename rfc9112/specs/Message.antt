@@ -230,10 +230,22 @@ te_ok i = i.ok && eqb i.chunked 1 && i.last
 abbrev pub body_length : Summary → ℕ
 body_length s = cond (eqb s.lengths 0) 0 (decimal s.length_value)
 
--- Rows 9–10 and 11's validity, shared by both directions: Content-Length with
--- Transfer-Encoding; a repeated or non-1*DIGIT Content-Length; an invalid Transfer-Encoding.
+-- Rows 9–10 and 11's syntax, shared by both directions (the client's form): Content-Length
+-- with Transfer-Encoding; a repeated or non-1*DIGIT Content-Length; a Transfer-Encoding list
+-- with an element that is not a token (RFC 9112 §6.1, E-3). A response whose list is valid but
+-- does not end in chunked is close-delimited (RFC 9112 §6.3 rule 4), refused as Unsupported
+-- (D-H3) like any transfer coding, not Malformed.
 abbrev pub framing_invalid : Summary → Bool
 framing_invalid s =
+    (ltb 0 s.lengths && ltb 0 s.codings)
+      || ltb 1 s.lengths || (eqb s.lengths 1 && not (length_syntax s.length_value))
+      || (ltb 0 s.codings && not s.te.ok)
+
+-- The server's form, rows 9–11: as `framing_invalid`, and a Transfer-Encoding whose last coding
+-- is not chunked, or with chunked more than once (RFC 9112 §6.3 rule 4: a request so framed
+-- MUST be answered with 400; §7.1: chunked at most once).
+abbrev pub request_framing_invalid : Summary → Bool
+request_framing_invalid s =
     (ltb 0 s.lengths && ltb 0 s.codings)
       || ltb 1 s.lengths || (eqb s.lengths 1 && not (length_syntax s.length_value))
       || (ltb 0 s.codings && not (te_ok s.te))
@@ -347,7 +359,7 @@ abbrev pub request_checks : List ℕ → List ℕ → ℕ → ℕ → List Field
 request_checks auth buf s1 s2 fs s =
     cond (is_bad (target_form buf s1 (suc s1) s2)) (HeadRefused BadRequest)
       (cond (not (eqb s.hosts 1) || not (same s.host auth)) (HeadRefused BadRequest)
-        (cond (framing_invalid s) (HeadRefused BadRequest)
+        (cond (request_framing_invalid s) (HeadRefused BadRequest)
           (cond (not (s.conn_ok && s.expect_ok && s.upgrade_ok)) (HeadRefused BadRequest)
             (request_profile buf s1 s2 fs s (method_of buf s1)))))
 
@@ -426,8 +438,9 @@ pub data RespHead : Type 0 where
 
 -- The client's framing (RFC 9112 §6.3, knowing the request's method m), rows 7–11: invalid
 -- framing fields, an invalid Connection list, and 204 with Content-Length or Transfer-Encoding
--- (RFC 9110 §8.6, RFC 9112 §6.1: a server MUST NOT send them) are Malformed; a valid
--- Transfer-Encoding is Unsupported (no chunked); a HEAD response, 204 and 304 end after the
+-- (RFC 9110 §8.6, RFC 9112 §6.1: a server MUST NOT send them) are Malformed; a syntactically
+-- valid Transfer-Encoding, whatever its codings, is Unsupported (chunked, or close-delimited by
+-- rule 4: D-H3); a HEAD response, 204 and 304 end after the
 -- head whatever their fields say (rule 1); with no Content-Length the body would be
 -- close-delimited (rule 8), Unsupported (D-H3); above BODY_MAX, TooLarge.
 abbrev pub response_checks : Method → ℕ → List ℕ → List Field → Summary → RespHead
