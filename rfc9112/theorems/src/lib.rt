@@ -1,0 +1,4 @@
+//! Theorems about the HTTP/1.1 twin (`rfc9112`): T-STAB, T-SUFFIX and the I3 partition theorem
+//! (T-AGREE, T-PART, T-NODISPATCH) for the step twin, proved once in AnTT. No code.
+
+#![targets("x86_64-linux")]

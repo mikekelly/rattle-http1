@@ -1,0 +1,292 @@
+-- T-STAB (PLAN §5): a decided outcome stays the same whatever bytes follow, and a completion
+-- takes no more bytes than are there. The scans read only below their bound (`search_n`), the
+-- head is read from `take e buf`, and the body is a `slice` below the completion's length.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, leb, length, ltb, min, take, drop, true, ℕ,
+    ◌&&◌, ◌||◌, ◌+◌, ◌-◌, ◌++◌, ◌∷◌, ◌<◌, ◌≤◌, ◌≡◌, ◌≢◌, ◌⊎◌, inl, inr
+from native.List use
+    get_or, get_or-append, take-append_of_le, drop-append_of_le, length-append, length-drop
+from native.Bool use leb-eq-true_iff, leb-eq-false_iff
+from std.Bool use false≢true, true≢false
+from std.Path use ap, ap₂, refl, sym, ◌∙◌
+from Rattle.rfc9112.specs.Bytes use HEAD_MAX, byte_at, ends_head, head_end, search, search_n, slice
+from Rattle.rfc9112.specs.Message use
+    HeadFailed, HeadOk, HeadRefused, Method, ReqComplete, ReqHead, ReqIncomplete, ReqOutcome,
+    ReqTruncated, Refused, Request, RespComplete, RespFailed, RespHead, RespHeadOk, RespIncomplete,
+    RespOutcome, Response, FieldsTooLarge, TooLarge, request, response, decide_request, decide_response, finish_request, finish_response, head_prefix,
+    parse_request, parse_response, request_head, response_head
+from Rattle.rfc9112theorems.specs.Lemmas.Defs use decided, resp_decided
+
+-- ---- Splitting on a test, keeping the equation.
+
+pub bool-cases : (b : Bool) → (b ≡ true) ⊎ (b ≡ false)
+bool-cases true = inl refl
+bool-cases false = inr refl
+
+pub cond-cases : {A : Type 0} (b : Bool) (x y z : A) → cond b x y ≡ z → ((b ≡ true) × (x ≡ z)) ⊎ ((b ≡ false) × (y ≡ z))
+cond-cases true x y z h = inl (refl, h)
+cond-cases false x y z h = inr (refl, h)
+
+abbrev pub is_some : Option ℕ → Bool
+is_some None = false
+is_some (Some _) = true
+
+abbrev pub some_or : Option ℕ → ℕ
+some_or None = 0
+some_or (Some e) = e
+
+pub none-some : {e : ℕ} → None ≡ Some e → ⊥
+none-some h = false≢true (ap is_some h)
+
+pub some-inj : {a e : ℕ} → Some a ≡ Some e → a ≡ e
+some-inj h = ap some_or h
+
+abbrev pub is_complete : ReqOutcome → Bool
+is_complete ReqIncomplete = false
+is_complete (ReqComplete _ _) = true
+is_complete (Refused _ _) = false
+is_complete ReqTruncated = false
+
+abbrev pub complete_len : ReqOutcome → ℕ
+complete_len ReqIncomplete = 0
+complete_len (ReqComplete _ n) = n
+complete_len (Refused _ _) = 0
+complete_len ReqTruncated = 0
+
+abbrev pub complete_req : Request → ReqOutcome → Request
+complete_req d ReqIncomplete = d
+complete_req d (ReqComplete r _) = r
+complete_req d (Refused _ _) = d
+complete_req d ReqTruncated = d
+
+abbrev pub resp_is_complete : RespOutcome → Bool
+resp_is_complete RespIncomplete = false
+resp_is_complete (RespComplete _ _) = true
+resp_is_complete (RespFailed _) = false
+
+abbrev pub resp_complete_len : RespOutcome → ℕ
+resp_complete_len RespIncomplete = 0
+resp_complete_len (RespComplete _ n) = n
+resp_complete_len (RespFailed _) = 0
+
+abbrev pub resp_complete_resp : Response → RespOutcome → Response
+resp_complete_resp d RespIncomplete = d
+resp_complete_resp d (RespComplete r _) = r
+resp_complete_resp d (RespFailed _) = d
+
+-- ---- Bytes below the length of p are those of p ++ s.
+
+pub byte_at-append : (p s : List ℕ) (i : ℕ) → i < length p → byte_at (p ++ s) i ≡ byte_at p i
+byte_at-append p s i h = get_or-append p s 0 i h
+
+pub ends_head-append : (p s : List ℕ) (e : ℕ) → e ≤ length p → ends_head (p ++ s) e ≡ ends_head p e
+ends_head-append p s e h =
+    let cases : (4 ≤ e) ⊎ (e < 4) = omega in
+    elim cases [
+      inl le ↦ rw (byte_at-append p s (e - 4) omega, byte_at-append p s (e - 3) omega,
+                   byte_at-append p s (e - 2) omega, byte_at-append p s (e - 1) omega) refl
+    | inr lt ↦ rw ((leb-eq-false_iff 4 e).1 lt) refl ]
+
+pub slice-append : (p s : List ℕ) (a b : ℕ) → a ≤ b → b ≤ length p → slice (p ++ s) a b ≡ slice p a b
+slice-append p s a b ab bp =
+    let ld = length-drop a p in
+    ap (λ q. take (b - a) q) (drop-append_of_le a p s omega)
+      ∙ take-append_of_le (b - a) (drop a p) s omega
+
+-- ---- The head-end search.
+
+-- Candidates a, …, a + n − 1, all within p: the same answer on p ++ s.
+pub search_n-append : (p s : List ℕ) (a n : ℕ) → a + n ≤ suc (length p) → search_n (p ++ s) a n ≡ search_n p a n
+search_n-append p s a zero h = refl
+search_n-append p s a (suc n) h =
+    rw (ends_head-append p s a omega, search_n-append p s (suc a) n omega) refl
+
+pub search_n-bounds : (buf : List ℕ) (a n e : ℕ) → search_n buf a n ≡ Some e → (a ≤ e) × (e < a + n)
+search_n-bounds buf a zero e h = absurd (none-some h)
+search_n-bounds buf a (suc n) e h =
+    elim (cond-cases (ends_head buf a) (Some a) (search_n buf (suc a) n) (Some e) h) [
+      inl t ↦ let q : a ≡ e = some-inj t.1 in (omega, omega)
+    | inr f ↦
+        let ih = search_n-bounds buf (suc a) n e f.1 in
+        let ih0 = ih.0 in
+        let ih1 = ih.1 in
+        (omega, omega) ]
+
+pub search_n-hit : (buf : List ℕ) (a n e : ℕ) → search_n buf a n ≡ Some e → ends_head buf e ≡ true
+search_n-hit buf a zero e h = absurd (none-some h)
+search_n-hit buf a (suc n) e h =
+    elim (cond-cases (ends_head buf a) (Some a) (search_n buf (suc a) n) (Some e) h) [
+      inl t ↦ ap (λ k. ends_head buf k) (sym (some-inj t.1)) ∙ t.0
+    | inr f ↦ search_n-hit buf (suc a) n e f.1 ]
+
+-- More candidates: the least end found stays the least.
+pub search_n-mono : (buf : List ℕ) (a n m e : ℕ) → search_n buf a n ≡ Some e → n ≤ m → search_n buf a m ≡ Some e
+search_n-mono buf a zero m e h le = absurd (none-some h)
+search_n-mono buf a (suc n) zero e h le = absurd omega
+search_n-mono buf a (suc n) (suc m) e h le =
+    elim (cond-cases (ends_head buf a) (Some a) (search_n buf (suc a) n) (Some e) h) [
+      inl t ↦ rw t.0 t.1
+    | inr f ↦ rw f.0 (search_n-mono buf (suc a) n m e f.1 omega) ]
+
+-- Fewer candidates, still including the end found: the same end.
+pub search_n-trunc : (buf : List ℕ) (a m n e : ℕ) → search_n buf a m ≡ Some e → e < a + n → search_n buf a n ≡ Some e
+search_n-trunc buf a zero n e h lt = absurd (none-some h)
+search_n-trunc buf a (suc m) zero e h lt =
+    let b = search_n-bounds buf a (suc m) e h in
+    let b0 = b.0 in
+    absurd omega
+search_n-trunc buf a (suc m) (suc n) e h lt =
+    elim (cond-cases (ends_head buf a) (Some a) (search_n buf (suc a) m) (Some e) h) [
+      inl t ↦ rw t.0 t.1
+    | inr f ↦ rw f.0 (search_n-trunc buf (suc a) m n e f.1 omega) ]
+
+pub head_end-bounds : (p : List ℕ) (e : ℕ) → head_end p ≡ Some e → (4 ≤ e) × (e ≤ length p) × (e ≤ HEAD_MAX)
+head_end-bounds p e h =
+    let b = search_n-bounds p 4 (suc (min (length p) HEAD_MAX) - 4) e h in
+    let b0 = b.0 in
+    let b1 = b.1 in
+    (omega, omega, omega)
+
+pub head_end-hit : (p : List ℕ) (e : ℕ) → head_end p ≡ Some e → ends_head p e ≡ true
+head_end-hit p e h = search_n-hit p 4 (suc (min (length p) HEAD_MAX) - 4) e h
+
+pub head_end-append-some : (p s : List ℕ) (e : ℕ) → head_end p ≡ Some e → head_end (p ++ s) ≡ Some e
+head_end-append-some p s e h =
+    let b = search_n-bounds p 4 (suc (min (length p) HEAD_MAX) - 4) e h in
+    let b0 = b.0 in
+    let b1 = b.1 in
+    let la = length-append p s in
+    search_n-mono (p ++ s) 4 (suc (min (length p) HEAD_MAX) - 4) (suc (min (length (p ++ s)) HEAD_MAX) - 4) e
+      (search_n-append p s 4 (suc (min (length p) HEAD_MAX) - 4) omega ∙ h) omega
+
+pub head_end-append-none : (p s : List ℕ) → head_end p ≡ None → HEAD_MAX ≤ length p → head_end (p ++ s) ≡ None
+head_end-append-none p s h le =
+    let la = length-append p s in
+    let same : suc (min (length (p ++ s)) HEAD_MAX) - 4 ≡ suc (min (length p) HEAD_MAX) - 4 = omega in
+    ap (λ k. search_n (p ++ s) 4 k) same ∙ search_n-append p s 4 (suc (min (length p) HEAD_MAX) - 4) omega ∙ h
+
+-- A head end within p is found in p.
+pub head_end-prefix : (p s : List ℕ) (e : ℕ) → head_end (p ++ s) ≡ Some e → e ≤ length p → head_end p ≡ Some e
+head_end-prefix p s e h ep =
+    let b = search_n-bounds (p ++ s) 4 (suc (min (length (p ++ s)) HEAD_MAX) - 4) e h in
+    let b0 = b.0 in
+    let b1 = b.1 in
+    let la = length-append p s in
+    sym (search_n-append p s 4 (suc (min (length p) HEAD_MAX) - 4) omega)
+      ∙ search_n-trunc (p ++ s) 4 (suc (min (length (p ++ s)) HEAD_MAX) - 4) (suc (min (length p) HEAD_MAX) - 4) e h omega
+
+-- ---- T-STAB, requests.
+
+pub stab-finish : (p s : List ℕ) (e : ℕ) (hd : ReqHead) → e ≤ length p → decided (finish_request p e hd) ≡ true
+    → finish_request (p ++ s) e hd ≡ finish_request p e hd
+stab-finish p s e (HeadRefused c) ep d = ap (λ q. Refused c (head_prefix q)) (take-append_of_le e p s ep)
+stab-finish p s e (HeadOk m t fs cl) ep d =
+    elim (bool-cases (leb (e + cl) (length p))) [
+      inl hy ↦
+        let le : e + cl ≤ length p = (leb-eq-true_iff (e + cl) (length p)).0 hy in
+        let la = length-append p s in
+        rw (hy, (leb-eq-true_iff (e + cl) (length (p ++ s))).1 omega, slice-append p s e (e + cl) omega le) refl
+    | inr hn ↦ absurd (false≢true (rw hn at d)) ]
+
+stab-decide : (auth p s : List ℕ) (o : Option ℕ) → head_end p ≡ o → decided (decide_request auth p o) ≡ true
+    → decide_request auth (p ++ s) (head_end (p ++ s)) ≡ decide_request auth p o
+stab-decide auth p s None h d =
+    elim (bool-cases (leb HEAD_MAX (length p))) [
+      inl hy ↦
+        let le : HEAD_MAX ≤ length p = (leb-eq-true_iff HEAD_MAX (length p)).0 hy in
+        let la = length-append p s in
+        ap (decide_request auth (p ++ s)) (head_end-append-none p s h le)
+          ∙ rw (hy, (leb-eq-true_iff HEAD_MAX (length (p ++ s))).1 omega, take-append_of_le HEAD_MAX p s le) refl
+    | inr hn ↦ absurd (false≢true (rw hn at d)) ]
+stab-decide auth p s (Some e) h d =
+    let ep : e ≤ length p = (head_end-bounds p e h).1 in
+    ap (decide_request auth (p ++ s)) (head_end-append-some p s e h)
+      ∙ ap (λ q. finish_request (p ++ s) e (request_head auth q e)) (take-append_of_le e p s ep)
+      ∙ stab-finish p s e (request_head auth (take e p) e) ep d
+
+-- **T-STAB (requests).** Once the bytes so far decide the request, more bytes change nothing.
+pub request-stable : (auth p s : List ℕ) → decided (parse_request auth p) ≡ true
+    → parse_request auth (p ++ s) ≡ parse_request auth p
+request-stable auth p s d = stab-decide auth p s (head_end p) refl d
+
+finish-complete-le : (p : List ℕ) (e : ℕ) (hd : ReqHead) (r : Request) (n : ℕ)
+    → finish_request p e hd ≡ ReqComplete r n → n ≤ length p
+finish-complete-le p e (HeadRefused c) r n h = absurd (false≢true (ap is_complete h))
+finish-complete-le p e (HeadOk m t fs cl) r n h =
+    elim (cond-cases (leb (e + cl) (length p)) (ReqComplete (request m t fs (slice p e (e + cl))) (e + cl)) ReqIncomplete (ReqComplete r n) h) [
+      inl t ↦
+        let le : e + cl ≤ length p = (leb-eq-true_iff (e + cl) (length p)).0 t.0 in
+        let q : e + cl ≡ n = ap complete_len t.1 in
+        omega
+    | inr f ↦ absurd (false≢true (ap is_complete f.1)) ]
+
+decide-complete-le : (auth p : List ℕ) (o : Option ℕ) (r : Request) (n : ℕ)
+    → decide_request auth p o ≡ ReqComplete r n → n ≤ length p
+decide-complete-le auth p None r n h =
+    elim (cond-cases (leb HEAD_MAX (length p)) (Refused FieldsTooLarge (head_prefix (take HEAD_MAX p))) ReqIncomplete (ReqComplete r n) h) [
+      inl t ↦ absurd (false≢true (ap is_complete t.1))
+    | inr f ↦ absurd (false≢true (ap is_complete f.1)) ]
+decide-complete-le auth p (Some e) r n h = finish-complete-le p e (request_head auth (take e p) e) r n h
+
+-- **T-STAB (requests), the length.** A completion takes no more than the bytes that are there.
+pub request-complete-le : (auth p : List ℕ) (r : Request) (n : ℕ) → parse_request auth p ≡ ReqComplete r n → n ≤ length p
+request-complete-le auth p r n h = decide-complete-le auth p (head_end p) r n h
+
+-- ---- T-STAB, responses.
+
+stab-finish-resp : (p s : List ℕ) (e : ℕ) (hd : RespHead) → resp_decided (finish_response p e hd) ≡ true
+    → finish_response (p ++ s) e hd ≡ finish_response p e hd
+stab-finish-resp p s e (HeadFailed f) d = refl
+stab-finish-resp p s e (RespHeadOk st reason fs cl) d =
+    elim (bool-cases (leb (e + cl) (length p))) [
+      inl hy ↦
+        let le : e + cl ≤ length p = (leb-eq-true_iff (e + cl) (length p)).0 hy in
+        let la = length-append p s in
+        rw (hy, (leb-eq-true_iff (e + cl) (length (p ++ s))).1 omega, slice-append p s e (e + cl) omega le) refl
+    | inr hn ↦ absurd (false≢true (rw hn at d)) ]
+
+stab-decide-resp : (m : Method) (p s : List ℕ) (o : Option ℕ) → head_end p ≡ o → resp_decided (decide_response m p o) ≡ true
+    → decide_response m (p ++ s) (head_end (p ++ s)) ≡ decide_response m p o
+stab-decide-resp m p s None h d =
+    elim (bool-cases (leb HEAD_MAX (length p))) [
+      inl hy ↦
+        let le : HEAD_MAX ≤ length p = (leb-eq-true_iff HEAD_MAX (length p)).0 hy in
+        let la = length-append p s in
+        ap (decide_response m (p ++ s)) (head_end-append-none p s h le)
+          ∙ rw (hy, (leb-eq-true_iff HEAD_MAX (length (p ++ s))).1 omega) refl
+    | inr hn ↦ absurd (false≢true (rw hn at d)) ]
+stab-decide-resp m p s (Some e) h d =
+    let ep : e ≤ length p = (head_end-bounds p e h).1 in
+    ap (decide_response m (p ++ s)) (head_end-append-some p s e h)
+      ∙ ap (λ q. finish_response (p ++ s) e (response_head m q e)) (take-append_of_le e p s ep)
+      ∙ stab-finish-resp p s e (response_head m (take e p) e) d
+
+-- **T-STAB (responses).** For every method of the outstanding request.
+pub response-stable : (m : Method) (p s : List ℕ) → resp_decided (parse_response m p) ≡ true
+    → parse_response m (p ++ s) ≡ parse_response m p
+response-stable m p s d = stab-decide-resp m p s (head_end p) refl d
+
+finish-resp-complete-le : (p : List ℕ) (e : ℕ) (hd : RespHead) (r : Response) (n : ℕ)
+    → finish_response p e hd ≡ RespComplete r n → n ≤ length p
+finish-resp-complete-le p e (HeadFailed f) r n h = absurd (false≢true (ap resp_is_complete h))
+finish-resp-complete-le p e (RespHeadOk st reason fs cl) r n h =
+    elim (cond-cases (leb (e + cl) (length p)) (RespComplete (response st reason fs (slice p e (e + cl))) (e + cl)) RespIncomplete (RespComplete r n) h) [
+      inl t ↦
+        let le : e + cl ≤ length p = (leb-eq-true_iff (e + cl) (length p)).0 t.0 in
+        let q : e + cl ≡ n = ap resp_complete_len t.1 in
+        omega
+    | inr f ↦ absurd (false≢true (ap resp_is_complete f.1)) ]
+
+decide-resp-complete-le : (m : Method) (p : List ℕ) (o : Option ℕ) (r : Response) (n : ℕ)
+    → decide_response m p o ≡ RespComplete r n → n ≤ length p
+decide-resp-complete-le m p None r n h =
+    elim (cond-cases (leb HEAD_MAX (length p)) (RespFailed TooLarge) RespIncomplete (RespComplete r n) h) [
+      inl t ↦ absurd (false≢true (ap resp_is_complete t.1))
+    | inr f ↦ absurd (false≢true (ap resp_is_complete f.1)) ]
+decide-resp-complete-le m p (Some e) r n h = finish-resp-complete-le p e (response_head m (take e p) e) r n h
+
+-- **T-STAB (responses), the length.**
+pub response-complete-le : (m : Method) (p : List ℕ) (r : Response) (n : ℕ) → parse_response m p ≡ RespComplete r n → n ≤ length p
+response-complete-le m p r n h = decide-resp-complete-le m p (head_end p) r n h

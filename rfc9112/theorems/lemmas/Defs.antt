@@ -1,0 +1,35 @@
+-- The names that the theorems are stated in: whether an outcome is decided, and the actions of a
+-- run without its NeedInput requests.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use Bool, List, [], false, true, ℕ, ◌++◌, ◌∷◌
+from Rattle.rfc9112.specs.Message use
+    ReqComplete, ReqIncomplete, ReqOutcome, ReqTruncated, Refused, RespComplete, RespFailed,
+    RespIncomplete, RespOutcome
+from Rattle.rfc9112.specs.Engine use Action, Close, Deliver, Dispatch, Fail, NeedInput, Write
+
+-- A request outcome is decided unless it still waits for bytes.
+abbrev pub decided : ReqOutcome → Bool
+decided ReqIncomplete = false
+decided (ReqComplete _ _) = true
+decided (Refused _ _) = true
+decided ReqTruncated = true
+
+abbrev pub resp_decided : RespOutcome → Bool
+resp_decided RespIncomplete = false
+resp_decided (RespComplete _ _) = true
+resp_decided (RespFailed _) = true
+
+-- One action, unless it is a request for more input.
+abbrev pub act_of : Action → List Action
+act_of NeedInput = []
+act_of (Write n) = [ Write n ]
+act_of (Dispatch r) = [ Dispatch r ]
+act_of (Deliver r) = [ Deliver r ]
+act_of Close = [ Close ]
+act_of (Fail f) = [ Fail f ]
+
+-- The actions of a run with every NeedInput dropped.
+abbrev pub acts_of : List Action → List Action
+acts_of [] = []
+acts_of (a ∷ r) = act_of a ++ acts_of r
