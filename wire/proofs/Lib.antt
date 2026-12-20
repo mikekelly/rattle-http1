@@ -20,19 +20,21 @@ pub mod Steps
 from Rattle.http1_wire.crate.proofs.Steps use
     all_in-step, all_in-done, find-step, find-done, find_crlf-step, find_crlf-done, skip-step, skip-done,
     rskip-step, rskip-done, search-step, search-done, uri-step, slice-step, slice-done-b, slice-done-len, same-lengths, list-continue, add_element-count,
-    fields-step, fields-stop, fields-full, prepend-nil, prepend-line, prepend-err, prepend-done, request_head-is, request_line-is
+    fields-step, fields-stop, fields-full, prepend-nil, prepend-line, prepend-err, prepend-done, request_head-is, request_line-is, slice-zero
 
 from Rattle.http1_wire.crate.needs use
     fields-returns-else-l-e-goal, request_head-returns-then-not-version_11-goal, request_head-returns-goal
 from Rattle.http1_wire.crate.proofs.Steps use request_head-fields
 from Rattle.rfc9112.specs.Message use version_then, version_11, HeadRefused, request_head
 use Rattle.rfc9112.specs.Message as msg
+use Rattle.rfc9112.specs.Bytes as bytes
+from Rattle.http1_wire.crate.needs use parse_request-returns-goal, parse_response-returns-goal
 
 pub ruleset default_tactic = (auto, with_elements, elements, append-nil, append_assoc,
     all_in-step, all_in-done, find-step, find-done, find_crlf-step, find_crlf-done, skip-step, skip-done,
     rskip-step, rskip-done, search-step, search-done, uri-step, slice-step, slice-done-b, slice-done-len, same-lengths, list-continue, add_element-count,
     fields-step, fields-stop, fields-full, prepend-nil, prepend-line, prepend-err, prepend-done, request_head-is, request_line-is,
-    drop_next, drop-length, drop_of_length-le)
+    drop_next, drop-length, drop_of_length-le, slice-zero)
 
 
 pub fields-returns-else-l-e {𝓁} : fields-returns-else-l-e-goal {𝓁}
@@ -78,4 +80,131 @@ request_head-returns known =
             ∙ sym (ap (λ v. version_then A B s1 s2 v (Ok fs)) ve)
             ∙ sym (ap (version_then A B s1 s2 (version_11 B (s2 + 1))) (sym known.fields.ensures.value ∙ way.in-Ok.is))
             ∙ sym base
+    ]
+
+-- parse_request: the head is read from `slice buf 0 e`, which is the twin's `take e buf`.
+pub parse_request-returns {𝓁} : parse_request-returns-goal {𝓁}
+parse_request-returns known =
+    let A = known.args.auth.now in
+    let B = known.args.buf.now in
+    elim known.match-head_end.branch [
+      | inl way ↦
+          let hb : bytes.head_end B ≡ None = sym known.head_end.ensures.value ∙ way.in-None.is in
+          let R = msg.Refused msg.FieldsTooLarge (msg.head_prefix (take 8192 B)) in
+          let pN : msg.parse_request A B ≡ cond (leb 8192 (length B)) R msg.ReqIncomplete = ap (msg.decide_request A B) hb in
+          elim way.if-len.branch [
+            | inl w ↦
+                let le : 8192 ≤ length B = omega (w.if-len.is, way.len.ensures.value) in
+                let lb : leb 8192 (length B) ≡ true = grind (le) in
+                let hp : w.head_prefix.result ≡ msg.head_prefix (take 8192 B) =
+                    w.head_prefix.ensures.value ∙ ap msg.head_prefix (w.deref.ensures.value ∙ w.slice-first.ensures.value ∙ slice-zero B 8192) in
+                way.value-is ∙ w.value-is ∙ ap (msg.Refused msg.FieldsTooLarge) hp
+                  ∙ sym (pN ∙ ap (λ x. cond x R msg.ReqIncomplete) lb)
+            | inr w ↦
+                let lt : length B < 8192 = omega (w.if-len.is, way.len.ensures.value) in
+                let lb : leb 8192 (length B) ≡ false = grind (lt) in
+                way.value-is ∙ w.value-is ∙ sym (pN ∙ ap (λ x. cond x R msg.ReqIncomplete) lb)
+          ]
+      | inr way ↦
+          let e = way.in-Some.field-0 in
+          let hb : bytes.head_end B ≡ Some e = sym known.head_end.ensures.value ∙ way.in-Some.is in
+          let d : way.deref-in-Some.result.now ≡ take e B =
+              way.deref-in-Some.ensures.value ∙ way.slice-head.ensures.value ∙ slice-zero B e in
+          let rh : way.request_head.result ≡ msg.request_head A (take e B) e =
+              way.request_head.ensures.value ∙ ap (λ b. msg.request_head A b e) d in
+          let pS : msg.parse_request A B ≡ msg.finish_request B e way.request_head.result =
+              ap (msg.decide_request A B) hb ∙ ap (msg.finish_request B e) (sym rh) in
+          elim way.match-request_head.branch [
+            | inl w ↦
+                let c = w.in-Refused.field-0 in
+                let hp : w.head_prefix-in-Refused.result ≡ msg.head_prefix (take e B) =
+                    w.head_prefix-in-Refused.ensures.value
+                      ∙ ap msg.head_prefix (w.deref-in-Refused.ensures.value ∙ way.slice-head.ensures.value ∙ slice-zero B e) in
+                way.value-is ∙ w.value-is ∙ ap (msg.Refused c) hp ∙ sym (pS ∙ ap (msg.finish_request B e) w.in-Refused.is)
+            | inr w ↦
+                let m = w.in-Ok.field-0 in
+                let t = w.in-Ok.field-1 in
+                let fs = w.in-Ok.field-2 in
+                let cl = w.in-Ok.field-3 in
+                let C = msg.ReqComplete (msg.request m t fs (bytes.slice B e (e + cl))) (e + cl) in
+                let pO : msg.parse_request A B ≡ cond (leb (e + cl) (length B)) C msg.ReqIncomplete =
+                    pS ∙ ap (msg.finish_request B e) w.in-Ok.is in
+                elim w.after-if-cl-len.branch [
+                  | inl w3 ↦
+                      let le : e + cl ≤ length B =
+                          omega (w3.if-cl-len.is, w3.if-e-len.is, w.len-in-Ok.ensures.value, w3.len-then-cl-len.ensures.value) in
+                      let lb : leb (e + cl) (length B) ≡ true = grind (le) in
+                      way.value-is ∙ w.value-is ∙ w3.value-is
+                        ∙ ap (λ b. msg.ReqComplete (msg.request m t fs b) (e + cl)) w3.slice-body.ensures.value
+                        ∙ sym (pO ∙ ap (λ x. cond x C msg.ReqIncomplete) lb)
+                  | inr w3 ↦
+                      let gt : length B < e + cl =
+                          elim w3.not-then-cl-len.branch [
+                            | inl w4 ↦ omega (w4.if-cl-len.is, w.len-in-Ok.ensures.value)
+                            | inr w4 ↦ omega (w4.if-cl-len.is, w4.if-e-len.is, w.len-in-Ok.ensures.value, w4.len-then-cl-len.ensures.value)
+                          ] in
+                      let lb : leb (e + cl) (length B) ≡ false = grind (gt) in
+                      way.value-is ∙ w.value-is ∙ w3.value-is ∙ sym (pO ∙ ap (λ x. cond x C msg.ReqIncomplete) lb)
+                ]
+          ]
+    ]
+
+-- parse_response: the head is read from `slice buf 0 e`, which is the twin's `take e buf`.
+pub parse_response-returns {𝓁} : parse_response-returns-goal {𝓁}
+parse_response-returns known =
+    let M = known.args.m in
+    let B = known.args.buf.now in
+    elim known.match-head_end.branch [
+      | inl way ↦
+          let hb : bytes.head_end B ≡ None = sym known.head_end.ensures.value ∙ way.in-None.is in
+          let F = msg.RespFailed msg.TooLarge in
+          let pN : msg.parse_response M B ≡ cond (leb 8192 (length B)) F msg.RespIncomplete = ap (msg.decide_response M B) hb in
+          elim way.if-len.branch [
+            | inl w ↦
+                let le : 8192 ≤ length B = omega (w.if-len.is, way.len.ensures.value) in
+                let lb : leb 8192 (length B) ≡ true = grind (le) in
+                way.value-is ∙ w.value-is ∙ sym (pN ∙ ap (λ x. cond x F msg.RespIncomplete) lb)
+            | inr w ↦
+                let lt : length B < 8192 = omega (w.if-len.is, way.len.ensures.value) in
+                let lb : leb 8192 (length B) ≡ false = grind (lt) in
+                way.value-is ∙ w.value-is ∙ sym (pN ∙ ap (λ x. cond x F msg.RespIncomplete) lb)
+          ]
+      | inr way ↦
+          let e = way.in-Some.field-0 in
+          let hb : bytes.head_end B ≡ Some e = sym known.head_end.ensures.value ∙ way.in-Some.is in
+          let d : way.deref.result.now ≡ take e B =
+              way.deref.ensures.value ∙ way.slice-head.ensures.value ∙ slice-zero B e in
+          let rh : way.response_head.result ≡ msg.response_head M (take e B) e =
+              way.response_head.ensures.value ∙ ap (λ b. msg.response_head M b e) d in
+          let pS : msg.parse_response M B ≡ msg.finish_response B e way.response_head.result =
+              ap (msg.decide_response M B) hb ∙ ap (msg.finish_response B e) (sym rh) in
+          elim way.match-response_head.branch [
+            | inl w ↦
+                way.value-is ∙ w.value-is ∙ sym (pS ∙ ap (msg.finish_response B e) w.in-Failed.is)
+            | inr w ↦
+                let st = w.in-Ok.field-0 in
+                let r = w.in-Ok.field-1 in
+                let fs = w.in-Ok.field-2 in
+                let cl = w.in-Ok.field-3 in
+                let C = msg.RespComplete (msg.response st r fs (bytes.slice B e (e + cl))) (e + cl) in
+                let pO : msg.parse_response M B ≡ cond (leb (e + cl) (length B)) C msg.RespIncomplete =
+                    pS ∙ ap (msg.finish_response B e) w.in-Ok.is in
+                elim w.after-if-cl-len.branch [
+                  | inl w3 ↦
+                      let le : e + cl ≤ length B =
+                          omega (w3.if-cl-len.is, w3.if-e-len.is, w.len-in-Ok.ensures.value, w3.len-then-cl-len.ensures.value) in
+                      let lb : leb (e + cl) (length B) ≡ true = grind (le) in
+                      way.value-is ∙ w.value-is ∙ w3.value-is
+                        ∙ ap (λ b. msg.RespComplete (msg.response st r fs b) (e + cl)) w3.slice-body.ensures.value
+                        ∙ sym (pO ∙ ap (λ x. cond x C msg.RespIncomplete) lb)
+                  | inr w3 ↦
+                      let gt : length B < e + cl =
+                          elim w3.not-then-cl-len.branch [
+                            | inl w4 ↦ omega (w4.if-cl-len.is, w.len-in-Ok.ensures.value)
+                            | inr w4 ↦ omega (w4.if-cl-len.is, w4.if-e-len.is, w.len-in-Ok.ensures.value, w4.len-then-cl-len.ensures.value)
+                          ] in
+                      let lb : leb (e + cl) (length B) ≡ false = grind (gt) in
+                      way.value-is ∙ w.value-is ∙ w3.value-is ∙ sym (pO ∙ ap (λ x. cond x C msg.RespIncomplete) lb)
+                ]
+          ]
     ]

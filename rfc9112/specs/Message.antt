@@ -9,7 +9,7 @@
 from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use
     Bool, Err, List, None, Ok, Option, Result, Some, [], cond, eqb, false, leb, length, ltb, not,
-    true, ℕ, ◌&&◌, ◌||◌, ◌+◌, ◌-◌, ◌*◌, ◌++◌, ◌∷◌
+    take, true, ℕ, ◌&&◌, ◌||◌, ◌+◌, ◌-◌, ◌*◌, ◌++◌, ◌∷◌
 from Rattle.rfc9112.specs.Bytes use
     AbsChar, AuthChar, BODY_MAX, CAP, Digit, FIELD_COUNT_MAX, FIELD_LINE_MAX, FieldChar, HEAD_MAX,
     ListInfo, Ows, PathChar, Protocol, REQUEST_LINE_MAX, STATUS_LINE_MAX, SchemeChar, TARGET_MAX,
@@ -380,15 +380,17 @@ request_head auth buf e =
 -- The request, once its head [0, e) is read: refused, or complete when the body's bytes are
 -- there (RFC 9112 §6.3 rules 6–7: Content-Length, or none for an empty body).
 abbrev pub finish_request : List ℕ → ℕ → ReqHead → ReqOutcome
-finish_request buf _ (HeadRefused c) = Refused c (head_prefix buf)
+finish_request buf e (HeadRefused c) = Refused c (head_prefix (take e buf))
 finish_request buf e (HeadOk m t fs cl) =
     cond (leb (e + cl) (length buf)) (ReqComplete (request m t fs (slice buf e (e + cl))) (e + cl)) ReqIncomplete
 
 -- Row 1: no head end within HEAD_MAX is 431 once HEAD_MAX bytes are there, else incomplete.
+-- The head is read from exactly its own bytes, `take e buf` (and `head_prefix` from the first
+-- HEAD_MAX), so that no byte after the head can change how the head is read.
 abbrev pub decide_request : List ℕ → List ℕ → Option ℕ → ReqOutcome
 decide_request _ buf None =
-    cond (leb HEAD_MAX (length buf)) (Refused FieldsTooLarge (head_prefix buf)) ReqIncomplete
-decide_request auth buf (Some e) = finish_request buf e (request_head auth buf e)
+    cond (leb HEAD_MAX (length buf)) (Refused FieldsTooLarge (head_prefix (take HEAD_MAX buf))) ReqIncomplete
+decide_request auth buf (Some e) = finish_request buf e (request_head auth (take e buf) e)
 
 -- **The request twin.** What a server with configured authority `auth` reads from `buf`, the
 -- bytes received so far. `ReqComplete r n`: the request takes the first n bytes; the rest is
@@ -465,7 +467,7 @@ finish_response buf e (RespHeadOk st reason fs cl) =
 
 abbrev pub decide_response : Method → List ℕ → Option ℕ → RespOutcome
 decide_response _ buf None = cond (leb HEAD_MAX (length buf)) (RespFailed TooLarge) RespIncomplete
-decide_response m buf (Some e) = finish_response buf e (response_head m buf e)
+decide_response m buf (Some e) = finish_response buf e (response_head m (take e buf) e)
 
 -- **The response twin.** What a client whose outstanding request has method m reads from the
 -- bytes received so far.

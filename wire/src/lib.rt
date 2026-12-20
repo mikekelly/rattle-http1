@@ -910,30 +910,34 @@ pub fn request_head(auth: &[u8], buf: &[u8], e: usize) -> ReqHead
 }
 
 /// **The request twin.** What a server with configured authority `auth` reads from `buf`, the
-/// bytes received so far: incomplete, refused (with whether the bytes begin "HEAD "), or a
-/// complete request and how many bytes it takes.
+/// bytes received so far: incomplete, refused (with whether the head begins "HEAD "), or a
+/// complete request and how many bytes it takes. The head is read from exactly its own bytes.
 pub fn parse_request(auth: &[u8], buf: &[u8]) -> ReqOutcome
     ensures { result ≡ msg.parse_request auth.now buf.now }
 {
     match head_end(buf) {
         None => {
             if 8192 <= buf.len() {
-                ReqOutcome::Refused(Code::FieldsTooLarge, head_prefix(buf))
+                let first = slice(buf, 0, 8192);
+                ReqOutcome::Refused(Code::FieldsTooLarge, head_prefix(&first))
             } else {
                 ReqOutcome::Incomplete
             }
         }
-        Some(e) => match request_head(auth, buf, e) {
-            ReqHead::Refused(c) => ReqOutcome::Refused(c, head_prefix(buf)),
-            ReqHead::Ok(m, t, fs, cl) => {
-                if cl <= buf.len() && e <= buf.len() - cl {
-                    let body = slice(buf, e, e + cl);
-                    ReqOutcome::Complete(Request { method: m, target: t, fields: fs, body: body }, e + cl)
-                } else {
-                    ReqOutcome::Incomplete
+        Some(e) => {
+            let head = slice(buf, 0, e);
+            match request_head(auth, &head, e) {
+                ReqHead::Refused(c) => ReqOutcome::Refused(c, head_prefix(&head)),
+                ReqHead::Ok(m, t, fs, cl) => {
+                    if cl <= buf.len() && e <= buf.len() - cl {
+                        let body = slice(buf, e, e + cl);
+                        ReqOutcome::Complete(Request { method: m, target: t, fields: fs, body: body }, e + cl)
+                    } else {
+                        ReqOutcome::Incomplete
+                    }
                 }
             }
-        },
+        }
     }
 }
 
@@ -1061,17 +1065,20 @@ pub fn parse_response(m: Method, buf: &[u8]) -> RespOutcome
                 RespOutcome::Incomplete
             }
         }
-        Some(e) => match response_head(m, buf, e) {
-            RespHead::Failed(f) => RespOutcome::Failed(f),
-            RespHead::Ok(st, reason, fs, cl) => {
-                if cl <= buf.len() && e <= buf.len() - cl {
-                    let body = slice(buf, e, e + cl);
-                    RespOutcome::Complete(Response { status: st, reason: reason, fields: fs, body: body }, e + cl)
-                } else {
-                    RespOutcome::Incomplete
+        Some(e) => {
+            let head = slice(buf, 0, e);
+            match response_head(m, &head, e) {
+                RespHead::Failed(f) => RespOutcome::Failed(f),
+                RespHead::Ok(st, reason, fs, cl) => {
+                    if cl <= buf.len() && e <= buf.len() - cl {
+                        let body = slice(buf, e, e + cl);
+                        RespOutcome::Complete(Response { status: st, reason: reason, fields: fs, body: body }, e + cl)
+                    } else {
+                        RespOutcome::Incomplete
+                    }
                 }
             }
-        },
+        }
     }
 }
 

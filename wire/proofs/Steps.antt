@@ -16,7 +16,7 @@ from Rattle.rfc9112.specs.Message use Fault, Field, Oversize, fields_n, field_li
 from Rattle.http1_wire.specs use prepend
 from Rattle.rfc9112.specs.Bytes use
     Class, all_in_n, byte_at, crlf_at, ends_head, find_n, find_crlf_n, in_class, rskip_n, search_n, skip_n, uri_n,
-    is_hex, same, Element, ListInfo, add_element, list_n, skip, rskip, find, Ows, list_info, find_crlf
+    is_hex, same, Element, ListInfo, add_element, list_n, skip, rskip, find, Ows, list_info, find_crlf, slice
 
 pub all_in-step : (k : Class) (buf : List ℕ) (i b : ℕ) → i < b →
     all_in_n k buf i (b - i) ≡ (in_class k (byte_at buf i) && all_in_n k buf (i + 1) (b - (i + 1)))
@@ -223,3 +223,7 @@ request_head-fields auth buf e l0 s1 s2 el es1 es2 ok u l =
     let t1 : ltb 2048 (s2 - (s1 + 1)) ≡ false = grind in
     let t2 : ltb 2100 l0 ≡ false = grind in
     request_head-is auth buf e l0 s1 s2 el es1 es2 ∙ request_line-is auth buf e l0 s1 s2 ∙ rw (ok, t1, t2) refl
+
+-- The first e bytes, as `slice` writes them.
+pub slice-zero : (buf : List ℕ) (e : ℕ) → slice buf 0 e ≡ take e buf
+slice-zero buf e = ap (λ k. take k buf) (omega)
