@@ -106,7 +106,7 @@ Open        the trace and submit theorems from server_open / client_open
 
 | Claim | Status | Where |
 |---|---|---|
-| The twin states PROFILE's HTTP/1.1 subset as RFC 9110/9112 define it, with each choice and deviation cited | **Reviewed** (the lead, `docs/SPEC-REVIEW.md`; Astra 6.3 reviewed the plan's disposition tables, E-R1, and the twin at `f9e240f`, E-R2, whose findings are dispositioned in `docs/REVIEWS.md`) | `rfc9112/specs/`, `docs/SPEC-REVIEW.md` |
+| The twin states PROFILE's HTTP/1.1 subset as RFC 9110/9112 define it, with each choice and deviation cited | **Reviewed**: by the lead (`docs/SPEC-REVIEW.md`); by Astra 6.3, the plan revision 1 (E-R1), the twin and revised tables at `f9e240f` (E-R2) and the dispositions at `3c13fa5` (E-R2 re-review: "conformant with changes"), all in `docs/REVIEWS.md` | `rfc9112/specs/`, `docs/SPEC-REVIEW.md` |
 | The twin's outcomes on 166 messages and states written by hand from PLAN §3 and the RFCs | **Proved** (each a `refl` equation checked in the driver's verdict) | `rfc9112/kats/` |
 | `parse_request`, `parse_response` and their EOF forms equal the twin, for every input | **Proved** | `wire/src/lib.rt` |
 | Every scan, `head_end`, `request_head`, `response_head`, `field_line`, `fields`, `summarize`, `imf_shape`, `auth_shape` equal the twin | **Proved** | `wire/src/lib.rt` |
@@ -115,13 +115,12 @@ Open        the trace and submit theorems from server_open / client_open
 | Every event of both engines equals the twin's step (PLAN §5's tables) | **Proved** | `engine/src/lib.rt` |
 | A decided outcome never changes with more bytes; a completion takes no more bytes than are there | **Proved** | `Stability.antt` |
 | **Suffix preservation**: a complete message is exactly head then body; consumption is its length; what follows is untouched | **Proved** | `Suffix.antt`, `server-agree` (`left`) |
-| **The I3 partition theorem**, both roles, EOF compared separately | **Proved** for the twin's `feed`. For the executable, each event is proved equal to the twin's step; the executable's run is `feed` under one adapter invariant (below), which is a paper step | `Partition.antt`, `Agree*.antt` |
+| **The I3 partition theorem**, both roles, EOF compared separately | **Proved** for the twin's `feed` (the EOF step after any partition equals the one after a single Input; what that EOF step does is the twin's `eof` rule, tested against `parse_*_eof` on the executable at every position). For the executable, each event is proved equal to the twin's step; the executable's run is `feed` under one adapter invariant (below), which is a paper step | `Partition.antt`, `Agree*.antt`, `tests/framing.py` |
 | **Errors never dispatch**: no event other than an Input that completes a request dispatches; refusals queue exactly E's error response; failed engines absorb; nothing after a `Fail`; at most one dispatch in any trace, of the request that the consumed bytes parse to | **Proved** | `NoDispatch.antt`, `Events.antt`, `AfterFail.antt` |
 | E's part of THEOREM.md I-2: the client queues exactly `serialize_request r` of its one request and delivers only the response that `parse_response r.method` reads from the bytes it consumed, exactly once, with acknowledgements before or interleaved | **Proved** (TLS AppData exactness and the health request's construction are D2's and F's) | `Association.antt`, `Mixed.antt` |
 | Bounded retained state (T-BOUND) for every reachable state | **Proved** | `Bound.antt` |
 | The 400 / 501 split | **Reviewed**: exact as PROFILE says, coarser where **D-H5** declares. That neither status accepts or dispatches is **proved** (above) | PLAN §3, PROFILE D-H5 |
 | Connection-specific fields kept apart (RFC 9110 §7.6.1): Connection, the fields its options name, and the fixed set; the parsed message keeps every field in order | **Proved** (`http1_fields` equals the twin) | `fields/src/lib.rt` |
-| Cost: each byte appended once, the head parsed once, each body byte copied once | **Not claimed** (below) | — |
 | Which messages are sendable, characterised syntactically | **Open** (PLAN M7; first goal: a predicate on the encoded size and fields implying `request_send_ok`, new `rfc9112/theorems/lemmas/Sendable.antt`). Witnesses by known answer: the I-2 health request, 200, HEAD, 204, 205, 405, every E error response | `kats/lemmas/Sending.antt` |
 | Each limit on both sides of its boundary, including the production output limit (73,728) | **Tested only** on the executable (`tests/limits.py`); known answers at the parsing limits | `tests/limits.py` |
 | Every split, EOF at every position, concatenated messages, a truncated body at real EOF | **Tested only** on the executable (and proved for the twin by the partition and suffix theorems) | `tests/framing.py` |
@@ -152,16 +151,21 @@ covered. F's adapter is where this invariant becomes a checked contract.
   and tested (166 known answers written independently of the twin's text, 356 fixtures, the
   differential tests), not proved.
 - **Dates.** E checks only the IMF-fixdate shape (names, digits, separators); calendar validity,
-  ranges and the clock's accuracy are F's (A-CLK).
+  ranges and the clock's accuracy are F's (A-CLK). `error_message` and `error_response` called
+  directly copy their date unchecked: their wire shape and size hold for a date that
+  `Server::open` accepted.
+- **Cost and complexity.** No cost model is mechanised (each byte appended once, the head parsed
+  once and each body byte copied once is by reading the code); timing, memory use and side
+  channels; `written` copies the remaining queue on each call.
 - **Raw serializers.** `serialize_*` check nothing; only `encode_*` and the engines guarantee a
   sendable message.
 - **A general trace theorem beyond the ones above.** Arbitrary server traces get at-most-once and
-  soundness (`server-trace-dispatch`); completeness holds for Input feeds. Client traces in which
-  `submit` is not the first event are not covered (they fail or close).
+  soundness (`server-trace-dispatch`); completeness holds for Input feeds. Client traces are
+  covered from a successful submit (`client-i2-interleaved`, `client-trace-deliver`); events
+  before the submit (some are ignored: an empty Input, `Written 0`) are covered only as
+  `docs/HANDOFF.md` states.
 - **Socket delivery and the adapter.** I3's adapter, TLS and sockets are F's and D's
   (THEOREM.md A-TRANS); the paper step above.
-- **Cost and complexity**, timing, memory use and side channels; `written` copies the remaining
-  queue on each call.
 - **The driver's own text handling**, which has no contract.
 
 ## Building and testing

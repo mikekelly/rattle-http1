@@ -178,8 +178,9 @@ F passes the GET representation, so its Content-Length is right by construction)
 
 - `request_send_ok auth r`: the bytes parse back, `parse_request auth s ≡ ReqComplete r |s|`
   (which forces method, target, Host = auth, field syntax, Content-Length = |body| or an empty
-  body, no Transfer-Encoding/Expect/Upgrade, every limit), a `Connection` line whose value is
-  `close` and no other Connection line, and no `TE` or `Trailer` (E-R2 S2; responses likewise).
+  body, no Transfer-Encoding/Expect/Upgrade, every limit), at least one `Connection` line, every
+  Connection line exactly `close` in any case (repeats allowed), and no `TE` or `Trailer` (E-R2
+  S2; responses likewise).
 - `response_send_ok m r`: `parse_response m s ≡ RespComplete (head_view m r) |s|`; status not
   304 and below 600 (and not 1xx, which parsing refuses); exactly one `Date` line of IMF-fixdate
   shape; a `Connection: close` line; `Allow` present on 405; no `Transfer-Encoding`, `Upgrade`,
