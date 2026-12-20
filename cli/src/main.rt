@@ -1,0 +1,1484 @@
+//! A test driver for E (`http1_types`, `http1_wire`, `http1_encode`, `http1_engine`), as a proved
+//! program. It links the libraries into a whole program, whose executable Rattle's verdict
+//! proves to refine its MIR, and calls every public function of the wire, encode and engine
+//! crates on some request. Its own parsing and printing have no functional contract; the tests
+//! (`tests/*.py`) check them against expectations written independently and against the
+//! one-event answers.
+//!
+//! The `text` module and the serving loop are taken from rattle-tls's `cli/src/main.rt` (MIT,
+//! Copyright (c) 2026 Mike Kelly), itself from rattle-sha2's and rattle-x25519mlkem768's.
+//!
+//! Each line of input is one request, and gets one line of output. Words are split by single
+//! spaces. Bytes are hex (an even number of digits, either case), or `-` for no bytes, and are
+//! printed in lowercase hex, `-` for none. N is a decimal below 10^9. Printed numbers are
+//! decimal.
+//!
+//! Values:
+//! - METHOD is `GET`, `HEAD` or `POST`; CODE is `400`, `413`, `414`, `431`, `501` or `500`; a
+//!   failure KIND is `malformed`, `too_large`, `unsupported` or `truncated`; H is `0` or `1`.
+//! - FIELDS is `-` (none) or comma-separated `NAME:VALUE`, each side bytes.
+//! - A request is printed `METHOD TARGET FIELDS BODY`, a response `STATUS REASON FIELDS BODY`
+//!   (separated by spaces in the answers of `req`, `resp` and `prim`, by `.` inside an action).
+//!
+//! Parsing:
+//! - `req AUTH BUF`, `req-eof AUTH BUF`: `parse_request`, `parse_request_eof`; `incomplete`,
+//!   `complete N METHOD TARGET FIELDS BODY`, `refused CODE H` or `truncated`;
+//! - `resp METHOD BUF`, `resp-eof METHOD BUF`: `parse_response`, `parse_response_eof` for that
+//!   outstanding method; `incomplete`, `complete N STATUS REASON FIELDS BODY` or `failed KIND`.
+//!
+//! Encoding (a request is `METHOD TARGET FIELDS BODY`, a response `STATUS REASON FIELDS BODY`,
+//! STATUS a decimal below 65536):
+//! - `ser-req REQUEST`, `ser-resp METHOD RESPONSE`: `serialize_request`, `serialize_response`;
+//! - `send-req AUTH REQUEST`, `send-resp METHOD RESPONSE`: the send predicates, `true`/`false`;
+//! - `enc-req AUTH REQUEST CAP`, `enc-resp METHOD RESPONSE CAP`: `encode_request`,
+//!   `encode_response`; `ok BYTES`, `err not_sendable` or `err no_capacity`;
+//! - `error CODE H DATE`: `error_response`; `error-msg CODE DATE`: `error_message`, printed as a
+//!   response;
+//! - `same-req REQUEST REQUEST`, `same-resp RESPONSE RESPONSE`: `request_same`,
+//!   `response_same`; `outward FIELDS`: `outward`, its seven parts split by spaces (closes,
+//!   dates, date, allows, lengths, length value, forbidden).
+//!
+//! Engines (I3). Each runs one engine through EVENTS in order and answers one word per event:
+//! - `server AUTH DATE EVENTS…`, `client AUTH EVENTS…` (`unopened` if `open` refuses). An event
+//!   is `in=BYTES` (I3's adapter: the bytes presented and not consumed so far, then BYTES; the
+//!   unconsumed rest is kept), `raw=BYTES` (BYTES alone, the kept rest untouched), `eof`,
+//!   `w=N` (write completed), `respond=STATUS/REASON/FIELDS/BODY` (server),
+//!   `submit=METHOD/TARGET/FIELDS/BODY` (client), `out` (answers the output queue's bytes) or
+//!   `left` (answers the kept rest). A step's word is its consumed count, then `;` and each
+//!   action: `need`, `write.N`, `close`, `fail.REASON`, `dispatch.METHOD.TARGET.FIELDS.BODY`,
+//!   `deliver.STATUS.REASON.FIELDS.BODY`; REASON is `refusal-CODE`, `broken-KIND`, `misuse` or
+//!   `unencodable`. `;overconsumed` follows a step that consumed more than it was presented.
+//!
+//! Partitions, run inside the driver so that large messages need no more than one line. ROLE
+//! is `server AUTH DATE`, or `client AUTH METHOD`: a client is opened and given the request
+//! `METHOD / HTTP/1.1`, `Host: AUTH`, `Connection: close` first. Each run starts from a fresh
+//! engine, presents the chunks of MSG through I3's adapter and answers one summary word,
+//! `KINDS:CONSUMED:LEFT:SUM`: KINDS the actions other than NeedInput (`W` and N, `D`, `R`, `C`,
+//! `F` and a reason: a CODE, `m`, `l`, `u` or `t` for a failure kind, `x` misuse, `e`
+//! unencodable; `!` after an overconsumed step), CONSUMED the total consumed, LEFT the length of
+//! the kept rest, SUM a checksum of the last request dispatched or response delivered (0 if
+//! none): `h ← (h mod 2^32)·31 + x` from 0, over the method's index (GET 0, HEAD 1, POST 2) or
+//! the status, then each byte of the target (reason), 256, each field's name and value bytes,
+//! each followed by 256, then 257, then the body's bytes and 256.
+//! - `splits ROLE MSG`: every two-way split, at 0 to |MSG|, in order;
+//! - `splits3 ROLE STRIDE MSG`: every three-way split at i ≤ j, i and j multiples of STRIDE or
+//!   |MSG|, in order of i then j;
+//! - `cuts ROLE MSG C1,C2,…`: one run, cut at the given positions (`-` for none; each at most
+//!   |MSG| and not below the one before);
+//! - `prefixes ROLE MSG`: for each prefix length 0 to |MSG|, one Input of the prefix then Eof,
+//!   answered as the summary, `|` and the outcome of `parse_request_eof` (or
+//!   `parse_response_eof`) of the prefix: `i`, `t`, `rCODE`+H, `cN/SUM` or `fKIND`'s letter.
+//!
+//! Scans (`prim NAME ARGS`), each a function of `http1_wire`: `byte_at BUF I`, `in_class CLASS
+//! C`, `all_in CLASS BUF A B`, `find C BUF A B`, `find_crlf BUF A B`, `ends_head BUF E`,
+//! `head_end BUF` (N or `none`), `skip CLASS BUF A B`, `rskip CLASS BUF A B`, `uri_ok CLASS BUF A
+//! B`, `lower_is BUF A B LIT`, `named NAME LIT`, `same_at BUF A LIT`, `is_lit BUF A B LIT`, `same
+//! X Y`, `length_syntax V`, `decimal V`, `slice BUF A B`, `scan_list ELEMENT V1,V2,…` (from
+//! `empty_list`, folding `scan_list` over the values; answers `OK COUNT CHUNKED LAST`),
+//! `imf_shape D`, `auth_shape A`, `field_line BUF P Q` (`NAME:VALUE`, `invalid` or `oversize`),
+//! `fields BUF L0 E` (FIELDS, or a fault), `summarize FIELDS` (its eleven parts),
+//! `head_prefix BUF`, `request_head AUTH BUF E` (`refused CODE` or `ok METHOD TARGET FIELDS CL`),
+//! `response_head METHOD BUF E` (`failed KIND` or `ok STATUS REASON FIELDS CL`). CLASS is one of
+//! `tchar`, `fieldchar`, `pathchar`, `abschar`, `authchar`, `schemechar`, `ows`, `digit`,
+//! `hostchar`; ELEMENT `token` or `protocol`; C a decimal below 256.
+//!
+//! Empty lines are skipped. At a malformed line it stops, with exit status 2. The input is UTF-8
+//! text: a line that is not valid UTF-8 is an input error, like any other, and gives status 1,
+//! as does an output error.
+
+#![targets("x86_64-linux")]
+#![total]
+
+/// Reading and writing the protocol's text. None of it makes a system call.
+mod text {
+    /// The value of a hex digit.
+    pub fn hex_value(c: u8) -> Option<u8>
+        ensures { elim result [ Some v ↦ v < 16 | None ↦ ⊤ ] }
+    {
+        if c >= b'0' && c <= b'9' {
+            Some(c - b'0')
+        } else if c >= b'a' && c <= b'f' {
+            Some(c - b'a' + 10)
+        } else if c >= b'A' && c <= b'F' {
+            Some(c - b'A' + 10)
+        } else {
+            None
+        }
+    }
+
+    /// Bytes from hex digits, or `-` for no bytes.
+    pub fn field(text: &[u8]) -> Option<Vec<u8>> {
+        if same(text, b"-") {
+            return Some(Vec::new());
+        }
+        unhex(text)
+    }
+
+    /// Bytes from hex digits, two to a byte.
+    pub fn unhex(text: &[u8]) -> Option<Vec<u8>> {
+        let mut out = Vec::new();
+        if text.len() % 2 != 0 {
+            return None;
+        }
+        let mut i: usize = 0;
+        while i < text.len() {
+            let high = match hex_value(text[i]) {
+                Some(v) => v,
+                None => return None,
+            };
+            let low = match hex_value(text[i + 1]) {
+                Some(v) => v,
+                None => return None,
+            };
+            out.push(high * 16 + low);
+            i += 2;
+        }
+        Some(out)
+    }
+
+    fn digit(n: u8) -> u8
+        requires { n < 16 }
+    {
+        if n < 10 {
+            b'0' + n
+        } else {
+            b'a' + (n - 10)
+        }
+    }
+
+    /// Appends the bytes in hex.
+    pub fn push_hex(out: &mut Vec<u8>, bytes: &[u8]) {
+        for &b in bytes {
+            out.push(digit(b / 16));
+            out.push(digit(b % 16));
+        }
+    }
+
+    /// Appends the bytes in hex, or `-` for none.
+    pub fn push_field(out: &mut Vec<u8>, bytes: &[u8]) {
+        if bytes.is_empty() {
+            out.push(b'-');
+        } else {
+            push_hex(out, bytes);
+        }
+    }
+
+    /// Appends a number in decimal.
+    pub fn push_number(out: &mut Vec<u8>, n: u64) {
+        let mut digits: Vec<u8> = Vec::new();
+        digits.push(b'0' + (n % 10) as u8);
+        let mut rest = n / 10;
+        while rest > 0 {
+            digits.push(b'0' + (rest % 10) as u8);
+            rest = rest / 10;
+        }
+        let mut k = digits.len();
+        while k > 0 {
+            k -= 1;
+            out.push(digits[k]);
+        }
+    }
+
+    /// Appends a wide number in decimal, modulo 2^64.
+    pub fn push_wide(out: &mut Vec<u8>, n: u128) {
+        push_number(out, (n % 18446744073709551616) as u64);
+    }
+
+    /// Appends `true` or `false`.
+    pub fn push_bool(out: &mut Vec<u8>, b: bool) {
+        if b {
+            out.extend_from_slice(b"true");
+        } else {
+            out.extend_from_slice(b"false");
+        }
+    }
+
+    /// The pieces of `text` between each `sep`: one more than there are separators.
+    pub fn split(text: &[u8], sep: u8) -> Vec<Vec<u8>> {
+        let mut parts = Vec::new();
+        let mut part = Vec::new();
+        for &c in text {
+            if c == sep {
+                parts.push(part);
+                part = Vec::new();
+            } else {
+                part.push(c);
+            }
+        }
+        parts.push(part);
+        parts
+    }
+
+    /// A decimal number below 10^9.
+    pub fn number(text: &[u8]) -> Option<usize> {
+        if text.is_empty() {
+            return None;
+        }
+        let mut n: usize = 0;
+        for &c in text {
+            if c < b'0' || c > b'9' || n >= 100_000_000 {
+                return None;
+            }
+            n = n * 10 + (c - b'0') as usize;
+        }
+        Some(n)
+    }
+
+    pub fn same(a: &[u8], b: &[u8]) -> bool {
+        a == b
+    }
+
+    pub fn copied(bytes: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(bytes);
+        out
+    }
+}
+
+/// Reading and printing the HTTP/1.1 types, and the checksum of the summaries.
+mod form {
+    use super::text;
+    use http1_types::{Class, Code, Failure, Field, Method, Request, Response};
+    use http1_wire::Element;
+
+    pub fn method(t: &[u8]) -> Option<Method> {
+        if text::same(t, b"GET") {
+            Some(Method::Get)
+        } else if text::same(t, b"HEAD") {
+            Some(Method::Head)
+        } else if text::same(t, b"POST") {
+            Some(Method::Post)
+        } else {
+            None
+        }
+    }
+
+    pub fn push_method(out: &mut Vec<u8>, m: Method) {
+        match m {
+            Method::Get => out.extend_from_slice(b"GET"),
+            Method::Head => out.extend_from_slice(b"HEAD"),
+            Method::Post => out.extend_from_slice(b"POST"),
+        }
+    }
+
+    pub fn method_index(m: Method) -> u32 {
+        match m {
+            Method::Get => 0,
+            Method::Head => 1,
+            Method::Post => 2,
+        }
+    }
+
+    pub fn code(t: &[u8]) -> Option<Code> {
+        if text::same(t, b"400") {
+            Some(Code::BadRequest)
+        } else if text::same(t, b"413") {
+            Some(Code::ContentTooLarge)
+        } else if text::same(t, b"414") {
+            Some(Code::UriTooLong)
+        } else if text::same(t, b"431") {
+            Some(Code::FieldsTooLarge)
+        } else if text::same(t, b"501") {
+            Some(Code::NotImplemented)
+        } else if text::same(t, b"500") {
+            Some(Code::ServerError)
+        } else {
+            None
+        }
+    }
+
+    pub fn push_code(out: &mut Vec<u8>, c: Code) {
+        match c {
+            Code::BadRequest => out.extend_from_slice(b"400"),
+            Code::ContentTooLarge => out.extend_from_slice(b"413"),
+            Code::UriTooLong => out.extend_from_slice(b"414"),
+            Code::FieldsTooLarge => out.extend_from_slice(b"431"),
+            Code::NotImplemented => out.extend_from_slice(b"501"),
+            Code::ServerError => out.extend_from_slice(b"500"),
+        }
+    }
+
+    pub fn push_failure(out: &mut Vec<u8>, f: Failure) {
+        match f {
+            Failure::Malformed => out.extend_from_slice(b"malformed"),
+            Failure::TooLarge => out.extend_from_slice(b"too_large"),
+            Failure::Unsupported => out.extend_from_slice(b"unsupported"),
+            Failure::Truncated => out.extend_from_slice(b"truncated"),
+        }
+    }
+
+    pub fn push_failure_letter(out: &mut Vec<u8>, f: Failure) {
+        match f {
+            Failure::Malformed => out.push(b'm'),
+            Failure::TooLarge => out.push(b'l'),
+            Failure::Unsupported => out.push(b'u'),
+            Failure::Truncated => out.push(b't'),
+        }
+    }
+
+    pub fn class(t: &[u8]) -> Option<Class> {
+        if text::same(t, b"tchar") {
+            Some(Class::Tchar)
+        } else if text::same(t, b"fieldchar") {
+            Some(Class::FieldChar)
+        } else if text::same(t, b"pathchar") {
+            Some(Class::PathChar)
+        } else if text::same(t, b"abschar") {
+            Some(Class::AbsChar)
+        } else if text::same(t, b"authchar") {
+            Some(Class::AuthChar)
+        } else if text::same(t, b"schemechar") {
+            Some(Class::SchemeChar)
+        } else if text::same(t, b"ows") {
+            Some(Class::Ows)
+        } else if text::same(t, b"digit") {
+            Some(Class::Digit)
+        } else if text::same(t, b"hostchar") {
+            Some(Class::HostChar)
+        } else {
+            None
+        }
+    }
+
+    pub fn element(t: &[u8]) -> Option<Element> {
+        if text::same(t, b"token") {
+            Some(Element::Token)
+        } else if text::same(t, b"protocol") {
+            Some(Element::Protocol)
+        } else {
+            None
+        }
+    }
+
+    pub fn flag(t: &[u8]) -> Option<bool> {
+        if text::same(t, b"1") {
+            Some(true)
+        } else if text::same(t, b"0") {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
+    /// A status code: a decimal below 65536.
+    pub fn status(t: &[u8]) -> Option<u16> {
+        let n = text::number(t)?;
+        if n < 65536 {
+            Some(n as u16)
+        } else {
+            None
+        }
+    }
+
+    pub fn fields(t: &[u8]) -> Option<Vec<Field>> {
+        let mut fs = Vec::new();
+        if text::same(t, b"-") {
+            return Some(fs);
+        }
+        let items = text::split(t, b',');
+        for item in items.as_slice() {
+            let parts = text::split(item.as_slice(), b':');
+            if parts.len() != 2 {
+                return None;
+            }
+            let name = text::field(parts[0].as_slice())?;
+            let value = text::field(parts[1].as_slice())?;
+            fs.push(Field { name: name, value: value });
+        }
+        Some(fs)
+    }
+
+    pub fn push_fields(out: &mut Vec<u8>, fs: &[Field]) {
+        if fs.is_empty() {
+            out.push(b'-');
+        }
+        let mut first = true;
+        for f in fs {
+            if !first {
+                out.push(b',');
+            }
+            first = false;
+            text::push_field(out, f.name.as_slice());
+            out.push(b':');
+            text::push_field(out, f.value.as_slice());
+        }
+    }
+
+    pub fn request(m: &[u8], t: &[u8], f: &[u8], b: &[u8]) -> Option<Request> {
+        let method = method(m)?;
+        let target = text::field(t)?;
+        let fields = fields(f)?;
+        let body = text::field(b)?;
+        Some(Request { method: method, target: target, fields: fields, body: body })
+    }
+
+    pub fn response(s: &[u8], r: &[u8], f: &[u8], b: &[u8]) -> Option<Response> {
+        let status = status(s)?;
+        let reason = text::field(r)?;
+        let fields = fields(f)?;
+        let body = text::field(b)?;
+        Some(Response { status: status, reason: reason, fields: fields, body: body })
+    }
+
+    /// A request from `METHOD/TARGET/FIELDS/BODY`.
+    pub fn request_word(w: &[u8]) -> Option<Request> {
+        let p = text::split(w, b'/');
+        if p.len() != 4 {
+            return None;
+        }
+        request(p[0].as_slice(), p[1].as_slice(), p[2].as_slice(), p[3].as_slice())
+    }
+
+    /// A response from `STATUS/REASON/FIELDS/BODY`.
+    pub fn response_word(w: &[u8]) -> Option<Response> {
+        let p = text::split(w, b'/');
+        if p.len() != 4 {
+            return None;
+        }
+        response(p[0].as_slice(), p[1].as_slice(), p[2].as_slice(), p[3].as_slice())
+    }
+
+    pub fn push_request(out: &mut Vec<u8>, r: &Request, sep: u8) {
+        push_method(out, r.method);
+        out.push(sep);
+        text::push_field(out, r.target.as_slice());
+        out.push(sep);
+        push_fields(out, r.fields.as_slice());
+        out.push(sep);
+        text::push_field(out, r.body.as_slice());
+    }
+
+    pub fn push_response(out: &mut Vec<u8>, r: &Response, sep: u8) {
+        text::push_number(out, r.status as u64);
+        out.push(sep);
+        text::push_field(out, r.reason.as_slice());
+        out.push(sep);
+        push_fields(out, r.fields.as_slice());
+        out.push(sep);
+        text::push_field(out, r.body.as_slice());
+    }
+
+    /// One step of the summaries' checksum.
+    pub fn mix(h: u64, x: u32) -> u64 {
+        (h % 4294967296) * 31 + (x as u64)
+    }
+
+    fn mix_bytes(h: u64, xs: &[u8]) -> u64 {
+        let mut s = h;
+        for &b in xs {
+            s = mix(s, b as u32);
+        }
+        mix(s, 256)
+    }
+
+    fn mix_fields(h: u64, fs: &[Field]) -> u64 {
+        let mut s = h;
+        for f in fs {
+            s = mix_bytes(s, f.name.as_slice());
+            s = mix_bytes(s, f.value.as_slice());
+        }
+        mix(s, 257)
+    }
+
+    pub fn sum_request(r: &Request) -> u64 {
+        let mut h = mix(0, method_index(r.method));
+        h = mix_bytes(h, r.target.as_slice());
+        h = mix_fields(h, r.fields.as_slice());
+        mix_bytes(h, r.body.as_slice())
+    }
+
+    pub fn sum_response(r: &Response) -> u64 {
+        let mut h = mix(0, r.status as u32);
+        h = mix_bytes(h, r.reason.as_slice());
+        h = mix_fields(h, r.fields.as_slice());
+        mix_bytes(h, r.body.as_slice())
+    }
+}
+
+/// Parsing: `req`, `req-eof`, `resp`, `resp-eof`, and their one-word summaries.
+mod parsing {
+    use super::{form, text};
+    use http1_types::{ReqOutcome, RespOutcome};
+
+    pub fn push_req(out: &mut Vec<u8>, o: &ReqOutcome) {
+        match o {
+            ReqOutcome::Incomplete => out.extend_from_slice(b"incomplete"),
+            ReqOutcome::Complete(r, n) => {
+                out.extend_from_slice(b"complete ");
+                text::push_number(out, *n as u64);
+                out.push(b' ');
+                form::push_request(out, r, b' ');
+            }
+            ReqOutcome::Refused(c, h) => {
+                out.extend_from_slice(b"refused ");
+                form::push_code(out, *c);
+                if *h {
+                    out.extend_from_slice(b" 1");
+                } else {
+                    out.extend_from_slice(b" 0");
+                }
+            }
+            ReqOutcome::Truncated => out.extend_from_slice(b"truncated"),
+        }
+    }
+
+    pub fn push_resp(out: &mut Vec<u8>, o: &RespOutcome) {
+        match o {
+            RespOutcome::Incomplete => out.extend_from_slice(b"incomplete"),
+            RespOutcome::Complete(r, n) => {
+                out.extend_from_slice(b"complete ");
+                text::push_number(out, *n as u64);
+                out.push(b' ');
+                form::push_response(out, r, b' ');
+            }
+            RespOutcome::Failed(f) => {
+                out.extend_from_slice(b"failed ");
+                form::push_failure(out, *f);
+            }
+        }
+    }
+
+    pub fn brief_req(out: &mut Vec<u8>, o: &ReqOutcome) {
+        match o {
+            ReqOutcome::Incomplete => out.push(b'i'),
+            ReqOutcome::Complete(r, n) => {
+                out.push(b'c');
+                text::push_number(out, *n as u64);
+                out.push(b'/');
+                text::push_number(out, form::sum_request(r));
+            }
+            ReqOutcome::Refused(c, h) => {
+                out.push(b'r');
+                form::push_code(out, *c);
+                if *h {
+                    out.push(b'1');
+                } else {
+                    out.push(b'0');
+                }
+            }
+            ReqOutcome::Truncated => out.push(b't'),
+        }
+    }
+
+    pub fn brief_resp(out: &mut Vec<u8>, o: &RespOutcome) {
+        match o {
+            RespOutcome::Incomplete => out.push(b'i'),
+            RespOutcome::Complete(r, n) => {
+                out.push(b'c');
+                text::push_number(out, *n as u64);
+                out.push(b'/');
+                text::push_number(out, form::sum_response(r));
+            }
+            RespOutcome::Failed(f) => {
+                out.push(b'f');
+                form::push_failure_letter(out, *f);
+            }
+        }
+    }
+}
+
+/// The I3 engines: event runs and partitions.
+mod engines {
+    use super::{form, parsing, text};
+    use http1_engine::{Action, Client, Reason, Server, Step};
+    use http1_types::{Field, Method, Request};
+
+    /// I3's adapter: what was presented and not consumed, then the next chunk.
+    fn present(pending: &[u8], chunk: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(pending);
+        out.extend_from_slice(chunk);
+        out
+    }
+
+    /// The bytes after the consumed ones, or None if more were consumed than presented.
+    fn rest(presented: &[u8], consumed: usize) -> Option<Vec<u8>> {
+        if consumed <= presented.len() {
+            let (_, tail) = presented.split_at(consumed);
+            Some(text::copied(tail))
+        } else {
+            None
+        }
+    }
+
+    fn push_reason(out: &mut Vec<u8>, r: &Reason) {
+        match r {
+            Reason::Refusal(c) => {
+                out.extend_from_slice(b"refusal-");
+                form::push_code(out, *c);
+            }
+            Reason::Broken(f) => {
+                out.extend_from_slice(b"broken-");
+                form::push_failure(out, *f);
+            }
+            Reason::Misuse => out.extend_from_slice(b"misuse"),
+            Reason::Unencodable => out.extend_from_slice(b"unencodable"),
+        }
+    }
+
+    fn push_step(out: &mut Vec<u8>, st: &Step) {
+        text::push_number(out, st.consumed as u64);
+        for a in st.actions.as_slice() {
+            out.push(b';');
+            match a {
+                Action::NeedInput => out.extend_from_slice(b"need"),
+                Action::Write(n) => {
+                    out.extend_from_slice(b"write.");
+                    text::push_number(out, *n as u64);
+                }
+                Action::Dispatch(r) => {
+                    out.extend_from_slice(b"dispatch.");
+                    form::push_request(out, r, b'.');
+                }
+                Action::Deliver(r) => {
+                    out.extend_from_slice(b"deliver.");
+                    form::push_response(out, r, b'.');
+                }
+                Action::Close => out.extend_from_slice(b"close"),
+                Action::Fail(reason) => {
+                    out.extend_from_slice(b"fail.");
+                    push_reason(out, reason);
+                }
+            }
+        }
+    }
+
+    /// The summary's letters for the step's actions other than NeedInput; the checksum of a
+    /// dispatched request or delivered response replaces `sum`.
+    fn note(kinds: &mut Vec<u8>, sum: &mut u64, st: &Step) {
+        for a in st.actions.as_slice() {
+            match a {
+                Action::NeedInput => {}
+                Action::Write(n) => {
+                    kinds.push(b'W');
+                    text::push_number(kinds, *n as u64);
+                }
+                Action::Dispatch(r) => {
+                    kinds.push(b'D');
+                    *sum = form::sum_request(r);
+                }
+                Action::Deliver(r) => {
+                    kinds.push(b'R');
+                    *sum = form::sum_response(r);
+                }
+                Action::Close => kinds.push(b'C'),
+                Action::Fail(reason) => {
+                    kinds.push(b'F');
+                    match reason {
+                        Reason::Refusal(c) => form::push_code(kinds, *c),
+                        Reason::Broken(f) => form::push_failure_letter(kinds, *f),
+                        Reason::Misuse => kinds.push(b'x'),
+                        Reason::Unencodable => kinds.push(b'e'),
+                    }
+                }
+            }
+        }
+    }
+
+    /// Runs the server through the events; None at a malformed event.
+    pub fn server(auth: &[u8], date: &[u8], events: &[Vec<u8>]) -> Option<Vec<u8>> {
+        let mut out = Vec::new();
+        let mut s = match Server::open(auth, date) {
+            Some(s) => s,
+            None => {
+                out.extend_from_slice(b"unopened");
+                return Some(out);
+            }
+        };
+        let mut pending: Vec<u8> = Vec::new();
+        let mut first = true;
+        for ev in events {
+            if !first {
+                out.push(b' ');
+            }
+            first = false;
+            let e = ev.as_slice();
+            if text::same(e, b"eof") {
+                let st = s.eof();
+                push_step(&mut out, &st);
+            } else if text::same(e, b"out") {
+                text::push_field(&mut out, s.output());
+            } else if text::same(e, b"left") {
+                text::push_field(&mut out, pending.as_slice());
+            } else {
+                let parts = text::split(e, b'=');
+                if parts.len() != 2 {
+                    return None;
+                }
+                let kind = parts[0].as_slice();
+                let arg = parts[1].as_slice();
+                if text::same(kind, b"in") {
+                    let chunk = text::field(arg)?;
+                    let presented = present(pending.as_slice(), chunk.as_slice());
+                    let st = s.input(presented.as_slice());
+                    push_step(&mut out, &st);
+                    pending = match rest(presented.as_slice(), st.consumed) {
+                        Some(r) => r,
+                        None => {
+                            out.extend_from_slice(b";overconsumed");
+                            Vec::new()
+                        }
+                    };
+                } else if text::same(kind, b"raw") {
+                    let chunk = text::field(arg)?;
+                    let st = s.input(chunk.as_slice());
+                    push_step(&mut out, &st);
+                } else if text::same(kind, b"w") {
+                    let k = text::number(arg)?;
+                    let st = s.written(k);
+                    push_step(&mut out, &st);
+                } else if text::same(kind, b"respond") {
+                    let r = form::response_word(arg)?;
+                    let st = s.respond(&r);
+                    push_step(&mut out, &st);
+                } else {
+                    return None;
+                }
+            }
+        }
+        Some(out)
+    }
+
+    /// Runs the client through the events; None at a malformed event.
+    pub fn client(auth: &[u8], events: &[Vec<u8>]) -> Option<Vec<u8>> {
+        let mut out = Vec::new();
+        let mut c = match Client::open(auth) {
+            Some(c) => c,
+            None => {
+                out.extend_from_slice(b"unopened");
+                return Some(out);
+            }
+        };
+        let mut pending: Vec<u8> = Vec::new();
+        let mut first = true;
+        for ev in events {
+            if !first {
+                out.push(b' ');
+            }
+            first = false;
+            let e = ev.as_slice();
+            if text::same(e, b"eof") {
+                let st = c.eof();
+                push_step(&mut out, &st);
+            } else if text::same(e, b"out") {
+                text::push_field(&mut out, c.output());
+            } else if text::same(e, b"left") {
+                text::push_field(&mut out, pending.as_slice());
+            } else {
+                let parts = text::split(e, b'=');
+                if parts.len() != 2 {
+                    return None;
+                }
+                let kind = parts[0].as_slice();
+                let arg = parts[1].as_slice();
+                if text::same(kind, b"in") {
+                    let chunk = text::field(arg)?;
+                    let presented = present(pending.as_slice(), chunk.as_slice());
+                    let st = c.input(presented.as_slice());
+                    push_step(&mut out, &st);
+                    pending = match rest(presented.as_slice(), st.consumed) {
+                        Some(r) => r,
+                        None => {
+                            out.extend_from_slice(b";overconsumed");
+                            Vec::new()
+                        }
+                    };
+                } else if text::same(kind, b"raw") {
+                    let chunk = text::field(arg)?;
+                    let st = c.input(chunk.as_slice());
+                    push_step(&mut out, &st);
+                } else if text::same(kind, b"w") {
+                    let k = text::number(arg)?;
+                    let st = c.written(k);
+                    push_step(&mut out, &st);
+                } else if text::same(kind, b"submit") {
+                    let r = form::request_word(arg)?;
+                    let st = c.submit(&r);
+                    push_step(&mut out, &st);
+                } else {
+                    return None;
+                }
+            }
+        }
+        Some(out)
+    }
+
+    /// The engine of a partition run.
+    #[derive(Drop)]
+    pub enum Peer {
+        S(Server),
+        C(Client),
+    }
+
+    /// What a partition run is: a server's AUTH and DATE, or a client's AUTH and METHOD.
+    #[derive(Drop)]
+    pub struct Role {
+        pub server: bool,
+        pub auth: Vec<u8>,
+        pub date: Vec<u8>,
+        pub method: Method,
+    }
+
+    /// The role from `server AUTH DATE` or `client AUTH METHOD`.
+    pub fn role(r: &[u8], a: &[u8], b: &[u8]) -> Option<Role> {
+        let auth = text::field(a)?;
+        if text::same(r, b"server") {
+            let date = text::field(b)?;
+            Some(Role { server: true, auth: auth, date: date, method: Method::Get })
+        } else if text::same(r, b"client") {
+            let method = form::method(b)?;
+            Some(Role { server: false, auth: auth, date: Vec::new(), method: method })
+        } else {
+            None
+        }
+    }
+
+    const HOST: [u8; 4] = [72, 111, 115, 116];
+    const CONNECTION: [u8; 10] = [67, 111, 110, 110, 101, 99, 116, 105, 111, 110];
+    const CLOSE: [u8; 5] = [99, 108, 111, 115, 101];
+
+    /// A fresh engine for the role (the client given its request), or None if `open` refuses.
+    fn open(role: &Role) -> Option<Peer> {
+        if role.server {
+            match Server::open(role.auth.as_slice(), role.date.as_slice()) {
+                Some(s) => Some(Peer::S(s)),
+                None => None,
+            }
+        } else {
+            match Client::open(role.auth.as_slice()) {
+                Some(c0) => {
+                    let mut c = c0;
+                    let mut fields = Vec::new();
+                    fields.push(Field { name: text::copied(&HOST), value: text::copied(role.auth.as_slice()) });
+                    fields.push(Field { name: text::copied(&CONNECTION), value: text::copied(&CLOSE) });
+                    let mut target = Vec::new();
+                    target.push(b'/');
+                    let r = Request { method: role.method, target: target, fields: fields, body: Vec::new() };
+                    let _ = c.submit(&r);
+                    Some(Peer::C(c))
+                }
+                None => None,
+            }
+        }
+    }
+
+    fn input(p: &mut Peer, buf: &[u8]) -> Step {
+        match p {
+            Peer::S(s) => s.input(buf),
+            Peer::C(c) => c.input(buf),
+        }
+    }
+
+    fn eof(p: &mut Peer) -> Step {
+        match p {
+            Peer::S(s) => s.eof(),
+            Peer::C(c) => c.eof(),
+        }
+    }
+
+    /// Presents one chunk through I3's adapter and notes the step.
+    fn feed(p: &mut Peer, pending: &mut Vec<u8>, kinds: &mut Vec<u8>, consumed: &mut u128, sum: &mut u64, chunk: &[u8]) {
+        let presented = present(pending.as_slice(), chunk);
+        let st = input(p, presented.as_slice());
+        *consumed = *consumed % 18446744073709551616 + st.consumed as u128;
+        note(kinds, sum, &st);
+        *pending = match rest(presented.as_slice(), st.consumed) {
+            Some(r) => r,
+            None => {
+                kinds.push(b'!');
+                Vec::new()
+            }
+        };
+    }
+
+    /// One run: the chunks of `msg` cut at `cuts`, through I3's adapter, then Eof if `at_eof`;
+    /// appends its summary word.
+    fn run(out: &mut Vec<u8>, role: &Role, msg: &[u8], cuts: &[usize], at_eof: bool) {
+        let mut p = match open(role) {
+            Some(p) => p,
+            None => {
+                out.extend_from_slice(b"unopened");
+                return;
+            }
+        };
+        let mut pending: Vec<u8> = Vec::new();
+        let mut kinds: Vec<u8> = Vec::new();
+        let mut consumed: u128 = 0;
+        let mut sum: u64 = 0;
+        let mut from: usize = 0;
+        for &c in cuts {
+            let chunk = http1_wire::slice(msg, from, c);
+            from = c;
+            feed(&mut p, &mut pending, &mut kinds, &mut consumed, &mut sum, chunk.as_slice());
+        }
+        let last = http1_wire::slice(msg, from, msg.len());
+        feed(&mut p, &mut pending, &mut kinds, &mut consumed, &mut sum, last.as_slice());
+        if at_eof {
+            let st = eof(&mut p);
+            consumed = consumed % 18446744073709551616 + st.consumed as u128;
+            note(&mut kinds, &mut sum, &st);
+        }
+        out.extend_from_slice(kinds.as_slice());
+        out.push(b':');
+        text::push_wide(out, consumed);
+        out.push(b':');
+        text::push_number(out, pending.len() as u64);
+        out.push(b':');
+        text::push_number(out, sum);
+    }
+
+    /// The positions 0 to |msg| that are multiples of `stride`, and |msg|.
+    fn positions(n: usize, stride: usize) -> Vec<usize> {
+        let mut pos = Vec::new();
+        if stride == 0 {
+            return pos;
+        }
+        let m = if n < 1_000_000_000 { n + 1 } else { n };
+        for i in 0usize..m {
+            if i % stride == 0 || i == n {
+                pos.push(i);
+            }
+        }
+        pos
+    }
+
+    /// `splits`: every two-way split.
+    pub fn splits(role: &Role, msg: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let pos = positions(msg.len(), 1);
+        let mut first = true;
+        for &i in pos.as_slice() {
+            if !first {
+                out.push(b' ');
+            }
+            first = false;
+            let mut cuts = Vec::new();
+            cuts.push(i);
+            run(&mut out, role, msg, cuts.as_slice(), false);
+        }
+        out
+    }
+
+    /// `splits3`: every three-way split at positions of the stride.
+    pub fn splits3(role: &Role, stride: usize, msg: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let pos = positions(msg.len(), stride);
+        let mut first = true;
+        for &i in pos.as_slice() {
+            for &j in pos.as_slice() {
+                if i <= j {
+                    if !first {
+                        out.push(b' ');
+                    }
+                    first = false;
+                    let mut cuts = Vec::new();
+                    cuts.push(i);
+                    cuts.push(j);
+                    run(&mut out, role, msg, cuts.as_slice(), false);
+                }
+            }
+        }
+        out
+    }
+
+    /// `cuts`: one run at the given cuts; None unless they are in order and within the message.
+    pub fn cuts(role: &Role, msg: &[u8], list: &[u8]) -> Option<Vec<u8>> {
+        let mut cuts = Vec::new();
+        if !text::same(list, b"-") {
+            let mut last: usize = 0;
+            let ws = text::split(list, b',');
+            for w in ws.as_slice() {
+                let c = text::number(w.as_slice())?;
+                if c < last || c > msg.len() {
+                    return None;
+                }
+                last = c;
+                cuts.push(c);
+            }
+        }
+        let mut out = Vec::new();
+        run(&mut out, role, msg, cuts.as_slice(), false);
+        Some(out)
+    }
+
+    /// `prefixes`: each prefix then Eof, and the parse at EOF of that prefix.
+    pub fn prefixes(role: &Role, msg: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let pos = positions(msg.len(), 1);
+        let mut first = true;
+        let none: Vec<usize> = Vec::new();
+        for &i in pos.as_slice() {
+            if !first {
+                out.push(b' ');
+            }
+            first = false;
+            let prefix = http1_wire::slice(msg, 0, i);
+            run(&mut out, role, prefix.as_slice(), none.as_slice(), true);
+            out.push(b'|');
+            if role.server {
+                let o = http1_wire::parse_request_eof(role.auth.as_slice(), prefix.as_slice());
+                parsing::brief_req(&mut out, &o);
+            } else {
+                let o = http1_wire::parse_response_eof(role.method, prefix.as_slice());
+                parsing::brief_resp(&mut out, &o);
+            }
+        }
+        out
+    }
+}
+
+/// The scans and other functions of `http1_wire`, one by one.
+mod prim {
+    use super::{form, text};
+    use http1_types::{ReqHead, RespHead};
+    use http1_wire::Fault;
+
+    fn push_fault(out: &mut Vec<u8>, f: Fault) {
+        match f {
+            Fault::Invalid => out.extend_from_slice(b"invalid"),
+            Fault::Oversize => out.extend_from_slice(b"oversize"),
+        }
+    }
+
+    /// The answer to `prim NAME ARGS`, or None if it is malformed.
+    pub fn command(w: &[Vec<u8>]) -> Option<Vec<u8>> {
+        let n = w.len();
+        let mut out = Vec::new();
+        if n < 2 {
+            return None;
+        }
+        let name = w[1].as_slice();
+        if n == 4 && text::same(name, b"byte_at") {
+            let buf = text::field(w[2].as_slice())?;
+            let i = text::number(w[3].as_slice())?;
+            text::push_number(&mut out, http1_wire::byte_at(buf.as_slice(), i) as u64);
+        } else if n == 4 && text::same(name, b"in_class") {
+            let k = form::class(w[2].as_slice())?;
+            let c = text::number(w[3].as_slice())?;
+            if c > 255 {
+                return None;
+            }
+            text::push_bool(&mut out, http1_wire::in_class(k, c as u8));
+        } else if n == 6 && text::same(name, b"all_in") {
+            let k = form::class(w[2].as_slice())?;
+            let buf = text::field(w[3].as_slice())?;
+            let a = text::number(w[4].as_slice())?;
+            let b = text::number(w[5].as_slice())?;
+            text::push_bool(&mut out, http1_wire::all_in(k, buf.as_slice(), a, b));
+        } else if n == 6 && text::same(name, b"find") {
+            let c = text::number(w[2].as_slice())?;
+            if c > 255 {
+                return None;
+            }
+            let buf = text::field(w[3].as_slice())?;
+            let a = text::number(w[4].as_slice())?;
+            let b = text::number(w[5].as_slice())?;
+            text::push_number(&mut out, http1_wire::find(c as u8, buf.as_slice(), a, b) as u64);
+        } else if n == 5 && text::same(name, b"find_crlf") {
+            let buf = text::field(w[2].as_slice())?;
+            let a = text::number(w[3].as_slice())?;
+            let b = text::number(w[4].as_slice())?;
+            text::push_number(&mut out, http1_wire::find_crlf(buf.as_slice(), a, b) as u64);
+        } else if n == 4 && text::same(name, b"ends_head") {
+            let buf = text::field(w[2].as_slice())?;
+            let e = text::number(w[3].as_slice())?;
+            text::push_bool(&mut out, http1_wire::ends_head(buf.as_slice(), e));
+        } else if n == 3 && text::same(name, b"head_end") {
+            let buf = text::field(w[2].as_slice())?;
+            match http1_wire::head_end(buf.as_slice()) {
+                Some(e) => text::push_number(&mut out, e as u64),
+                None => out.extend_from_slice(b"none"),
+            }
+        } else if n == 6 && (text::same(name, b"skip") || text::same(name, b"rskip") || text::same(name, b"uri_ok")) {
+            let k = form::class(w[2].as_slice())?;
+            let buf = text::field(w[3].as_slice())?;
+            let a = text::number(w[4].as_slice())?;
+            let b = text::number(w[5].as_slice())?;
+            if text::same(name, b"skip") {
+                text::push_number(&mut out, http1_wire::skip(k, buf.as_slice(), a, b) as u64);
+            } else if text::same(name, b"rskip") {
+                text::push_number(&mut out, http1_wire::rskip(k, buf.as_slice(), a, b) as u64);
+            } else {
+                text::push_bool(&mut out, http1_wire::uri_ok(k, buf.as_slice(), a, b));
+            }
+        } else if n == 6 && text::same(name, b"lower_is") {
+            let buf = text::field(w[2].as_slice())?;
+            let a = text::number(w[3].as_slice())?;
+            let b = text::number(w[4].as_slice())?;
+            let lit = text::field(w[5].as_slice())?;
+            text::push_bool(&mut out, http1_wire::lower_is(buf.as_slice(), a, b, lit.as_slice()));
+        } else if n == 4 && text::same(name, b"named") {
+            let x = text::field(w[2].as_slice())?;
+            let lit = text::field(w[3].as_slice())?;
+            text::push_bool(&mut out, http1_wire::named(x.as_slice(), lit.as_slice()));
+        } else if n == 5 && text::same(name, b"same_at") {
+            let buf = text::field(w[2].as_slice())?;
+            let a = text::number(w[3].as_slice())?;
+            let lit = text::field(w[4].as_slice())?;
+            text::push_bool(&mut out, http1_wire::same_at(buf.as_slice(), a, lit.as_slice()));
+        } else if n == 6 && text::same(name, b"is_lit") {
+            let buf = text::field(w[2].as_slice())?;
+            let a = text::number(w[3].as_slice())?;
+            let b = text::number(w[4].as_slice())?;
+            let lit = text::field(w[5].as_slice())?;
+            text::push_bool(&mut out, http1_wire::is_lit(buf.as_slice(), a, b, lit.as_slice()));
+        } else if n == 4 && text::same(name, b"same") {
+            let x = text::field(w[2].as_slice())?;
+            let y = text::field(w[3].as_slice())?;
+            text::push_bool(&mut out, http1_wire::same(x.as_slice(), y.as_slice()));
+        } else if n == 3 && text::same(name, b"length_syntax") {
+            let v = text::field(w[2].as_slice())?;
+            text::push_bool(&mut out, http1_wire::length_syntax(v.as_slice()));
+        } else if n == 3 && text::same(name, b"decimal") {
+            let v = text::field(w[2].as_slice())?;
+            text::push_number(&mut out, http1_wire::decimal(v.as_slice()) as u64);
+        } else if n == 5 && text::same(name, b"slice") {
+            let buf = text::field(w[2].as_slice())?;
+            let a = text::number(w[3].as_slice())?;
+            let b = text::number(w[4].as_slice())?;
+            text::push_field(&mut out, http1_wire::slice(buf.as_slice(), a, b).as_slice());
+        } else if n == 4 && text::same(name, b"scan_list") {
+            let k = form::element(w[2].as_slice())?;
+            let mut info = http1_wire::empty_list();
+            let vs = text::split(w[3].as_slice(), b',');
+            for v in vs.as_slice() {
+                let bytes = text::field(v.as_slice())?;
+                if info.count > 1_000_000_000_000 || info.chunked > 1_000_000_000_000 {
+                    return None;
+                }
+                info = http1_wire::scan_list(k, info, bytes.as_slice());
+            }
+            text::push_bool(&mut out, info.ok);
+            out.push(b' ');
+            text::push_wide(&mut out, info.count);
+            out.push(b' ');
+            text::push_wide(&mut out, info.chunked);
+            out.push(b' ');
+            text::push_bool(&mut out, info.last);
+        } else if n == 3 && text::same(name, b"imf_shape") {
+            let d = text::field(w[2].as_slice())?;
+            text::push_bool(&mut out, http1_wire::imf_shape(d.as_slice()));
+        } else if n == 3 && text::same(name, b"auth_shape") {
+            let a = text::field(w[2].as_slice())?;
+            text::push_bool(&mut out, http1_wire::auth_shape(a.as_slice()));
+        } else if n == 5 && text::same(name, b"field_line") {
+            let buf = text::field(w[2].as_slice())?;
+            let p = text::number(w[3].as_slice())?;
+            let q = text::number(w[4].as_slice())?;
+            match http1_wire::field_line(buf.as_slice(), p, q) {
+                Ok(f) => {
+                    text::push_field(&mut out, f.name.as_slice());
+                    out.push(b':');
+                    text::push_field(&mut out, f.value.as_slice());
+                }
+                Err(e) => push_fault(&mut out, e),
+            }
+        } else if n == 5 && text::same(name, b"fields") {
+            let buf = text::field(w[2].as_slice())?;
+            let l0 = text::number(w[3].as_slice())?;
+            let e = text::number(w[4].as_slice())?;
+            match http1_wire::fields(buf.as_slice(), l0, e) {
+                Ok(fs) => form::push_fields(&mut out, fs.as_slice()),
+                Err(f) => push_fault(&mut out, f),
+            }
+        } else if n == 3 && text::same(name, b"summarize") {
+            let fs = form::fields(w[2].as_slice())?;
+            let s = http1_wire::summarize(fs.as_slice());
+            text::push_number(&mut out, s.hosts as u64);
+            out.push(b' ');
+            text::push_field(&mut out, s.host.as_slice());
+            out.push(b' ');
+            text::push_number(&mut out, s.lengths as u64);
+            out.push(b' ');
+            text::push_field(&mut out, s.length_value.as_slice());
+            out.push(b' ');
+            text::push_number(&mut out, s.codings as u64);
+            out.push(b' ');
+            text::push_bool(&mut out, s.te.ok);
+            out.push(b'/');
+            text::push_wide(&mut out, s.te.count);
+            out.push(b'/');
+            text::push_wide(&mut out, s.te.chunked);
+            out.push(b'/');
+            text::push_bool(&mut out, s.te.last);
+            out.push(b' ');
+            text::push_number(&mut out, s.expects as u64);
+            out.push(b' ');
+            text::push_bool(&mut out, s.expect_ok);
+            out.push(b' ');
+            text::push_number(&mut out, s.upgrades as u64);
+            out.push(b' ');
+            text::push_bool(&mut out, s.upgrade_ok);
+            out.push(b' ');
+            text::push_bool(&mut out, s.conn_ok);
+        } else if n == 3 && text::same(name, b"head_prefix") {
+            let buf = text::field(w[2].as_slice())?;
+            text::push_bool(&mut out, http1_wire::head_prefix(buf.as_slice()));
+        } else if n == 5 && text::same(name, b"request_head") {
+            let auth = text::field(w[2].as_slice())?;
+            let buf = text::field(w[3].as_slice())?;
+            let e = text::number(w[4].as_slice())?;
+            match http1_wire::request_head(auth.as_slice(), buf.as_slice(), e) {
+                ReqHead::Refused(c) => {
+                    out.extend_from_slice(b"refused ");
+                    form::push_code(&mut out, c);
+                }
+                ReqHead::Ok(m, t, fs, cl) => {
+                    out.extend_from_slice(b"ok ");
+                    form::push_method(&mut out, m);
+                    out.push(b' ');
+                    text::push_field(&mut out, t.as_slice());
+                    out.push(b' ');
+                    form::push_fields(&mut out, fs.as_slice());
+                    out.push(b' ');
+                    text::push_number(&mut out, cl as u64);
+                }
+            }
+        } else if n == 5 && text::same(name, b"response_head") {
+            let m = form::method(w[2].as_slice())?;
+            let buf = text::field(w[3].as_slice())?;
+            let e = text::number(w[4].as_slice())?;
+            match http1_wire::response_head(m, buf.as_slice(), e) {
+                RespHead::Failed(f) => {
+                    out.extend_from_slice(b"failed ");
+                    form::push_failure(&mut out, f);
+                }
+                RespHead::Ok(s, r, fs, cl) => {
+                    out.extend_from_slice(b"ok ");
+                    text::push_number(&mut out, s as u64);
+                    out.push(b' ');
+                    text::push_field(&mut out, r.as_slice());
+                    out.push(b' ');
+                    form::push_fields(&mut out, fs.as_slice());
+                    out.push(b' ');
+                    text::push_number(&mut out, cl as u64);
+                }
+            }
+        } else {
+            return None;
+        }
+        Some(out)
+    }
+}
+
+/// The encoders of `http1_encode`.
+mod encoding {
+    use super::{form, text};
+    use http1_encode::EncodeError;
+    use http1_types::{Request, Response};
+
+    fn push_encoded(out: &mut Vec<u8>, r: Result<Vec<u8>, EncodeError>) {
+        match r {
+            Ok(bytes) => {
+                out.extend_from_slice(b"ok ");
+                text::push_field(out, bytes.as_slice());
+            }
+            Err(EncodeError::NotSendable) => out.extend_from_slice(b"err not_sendable"),
+            Err(EncodeError::NoCapacity) => out.extend_from_slice(b"err no_capacity"),
+        }
+    }
+
+    fn req(w: &[Vec<u8>], at: usize) -> Option<Request> {
+        if w.len() < 4 || at > w.len() - 4 {
+            return None;
+        }
+        form::request(w[at].as_slice(), w[at + 1].as_slice(), w[at + 2].as_slice(), w[at + 3].as_slice())
+    }
+
+    fn resp(w: &[Vec<u8>], at: usize) -> Option<Response> {
+        if w.len() < 4 || at > w.len() - 4 {
+            return None;
+        }
+        form::response(w[at].as_slice(), w[at + 1].as_slice(), w[at + 2].as_slice(), w[at + 3].as_slice())
+    }
+
+    /// The answer to an encoding request, or None if it is malformed or not one.
+    pub fn command(w: &[Vec<u8>]) -> Option<Vec<u8>> {
+        let n = w.len();
+        let mut out = Vec::new();
+        if n < 1 {
+            return None;
+        }
+        let name = w[0].as_slice();
+        if n == 5 && text::same(name, b"ser-req") {
+            let r = req(w, 1)?;
+            text::push_field(&mut out, http1_encode::serialize_request(&r).as_slice());
+        } else if n == 6 && text::same(name, b"ser-resp") {
+            let m = form::method(w[1].as_slice())?;
+            let r = resp(w, 2)?;
+            text::push_field(&mut out, http1_encode::serialize_response(m, &r).as_slice());
+        } else if n == 6 && text::same(name, b"send-req") {
+            let auth = text::field(w[1].as_slice())?;
+            let r = req(w, 2)?;
+            text::push_bool(&mut out, http1_encode::request_send_ok(auth.as_slice(), &r));
+        } else if n == 6 && text::same(name, b"send-resp") {
+            let m = form::method(w[1].as_slice())?;
+            let r = resp(w, 2)?;
+            text::push_bool(&mut out, http1_encode::response_send_ok(m, &r));
+        } else if n == 7 && text::same(name, b"enc-req") {
+            let auth = text::field(w[1].as_slice())?;
+            let r = req(w, 2)?;
+            let cap = text::number(w[6].as_slice())?;
+            push_encoded(&mut out, http1_encode::encode_request(auth.as_slice(), &r, cap));
+        } else if n == 7 && text::same(name, b"enc-resp") {
+            let m = form::method(w[1].as_slice())?;
+            let r = resp(w, 2)?;
+            let cap = text::number(w[6].as_slice())?;
+            push_encoded(&mut out, http1_encode::encode_response(m, &r, cap));
+        } else if n == 4 && text::same(name, b"error") {
+            let c = form::code(w[1].as_slice())?;
+            let h = form::flag(w[2].as_slice())?;
+            let date = text::field(w[3].as_slice())?;
+            text::push_field(&mut out, http1_encode::error_response(c, h, date.as_slice()).as_slice());
+        } else if n == 3 && text::same(name, b"error-msg") {
+            let c = form::code(w[1].as_slice())?;
+            let date = text::field(w[2].as_slice())?;
+            form::push_response(&mut out, &http1_encode::error_message(c, date.as_slice()), b' ');
+        } else if n == 9 && text::same(name, b"same-req") {
+            let r = req(w, 1)?;
+            let q = req(w, 5)?;
+            text::push_bool(&mut out, http1_encode::request_same(&r, &q));
+        } else if n == 9 && text::same(name, b"same-resp") {
+            let r = resp(w, 1)?;
+            let q = resp(w, 5)?;
+            text::push_bool(&mut out, http1_encode::response_same(&r, &q));
+        } else if n == 2 && text::same(name, b"outward") {
+            let fs = form::fields(w[1].as_slice())?;
+            let o = http1_encode::outward(fs.as_slice());
+            text::push_number(&mut out, o.closes as u64);
+            out.push(b' ');
+            text::push_number(&mut out, o.dates as u64);
+            out.push(b' ');
+            text::push_field(&mut out, o.date.as_slice());
+            out.push(b' ');
+            text::push_number(&mut out, o.allows as u64);
+            out.push(b' ');
+            text::push_number(&mut out, o.lengths as u64);
+            out.push(b' ');
+            text::push_field(&mut out, o.length_value.as_slice());
+            out.push(b' ');
+            text::push_number(&mut out, o.forbidden as u64);
+        } else {
+            return None;
+        }
+        Some(out)
+    }
+}
+
+/// The answer to one request, or None if it is malformed.
+fn command(w: &[Vec<u8>]) -> Option<Vec<u8>> {
+    if w.is_empty() {
+        return None;
+    }
+    let name = w[0].as_slice();
+    let n = w.len();
+    let mut out = Vec::new();
+    if n == 3 && (text::same(name, b"req") || text::same(name, b"req-eof")) {
+        let auth = text::field(w[1].as_slice())?;
+        let buf = text::field(w[2].as_slice())?;
+        let o = if text::same(name, b"req") {
+            http1_wire::parse_request(auth.as_slice(), buf.as_slice())
+        } else {
+            http1_wire::parse_request_eof(auth.as_slice(), buf.as_slice())
+        };
+        parsing::push_req(&mut out, &o);
+    } else if n == 3 && (text::same(name, b"resp") || text::same(name, b"resp-eof")) {
+        let m = form::method(w[1].as_slice())?;
+        let buf = text::field(w[2].as_slice())?;
+        let o = if text::same(name, b"resp") {
+            http1_wire::parse_response(m, buf.as_slice())
+        } else {
+            http1_wire::parse_response_eof(m, buf.as_slice())
+        };
+        parsing::push_resp(&mut out, &o);
+    } else if n >= 3 && text::same(name, b"server") {
+        let auth = text::field(w[1].as_slice())?;
+        let date = text::field(w[2].as_slice())?;
+        let (_, events) = w.split_at(3);
+        out = engines::server(auth.as_slice(), date.as_slice(), events)?;
+    } else if n >= 2 && text::same(name, b"client") {
+        let auth = text::field(w[1].as_slice())?;
+        let (_, events) = w.split_at(2);
+        out = engines::client(auth.as_slice(), events)?;
+    } else if n == 5 && text::same(name, b"splits") {
+        let role = engines::role(w[1].as_slice(), w[2].as_slice(), w[3].as_slice())?;
+        let msg = text::field(w[4].as_slice())?;
+        out = engines::splits(&role, msg.as_slice());
+    } else if n == 6 && text::same(name, b"splits3") {
+        let role = engines::role(w[1].as_slice(), w[2].as_slice(), w[3].as_slice())?;
+        let stride = text::number(w[4].as_slice())?;
+        if stride == 0 {
+            return None;
+        }
+        let msg = text::field(w[5].as_slice())?;
+        out = engines::splits3(&role, stride, msg.as_slice());
+    } else if n == 6 && text::same(name, b"cuts") {
+        let role = engines::role(w[1].as_slice(), w[2].as_slice(), w[3].as_slice())?;
+        let msg = text::field(w[4].as_slice())?;
+        out = engines::cuts(&role, msg.as_slice(), w[5].as_slice())?;
+    } else if n == 5 && text::same(name, b"prefixes") {
+        let role = engines::role(w[1].as_slice(), w[2].as_slice(), w[3].as_slice())?;
+        let msg = text::field(w[4].as_slice())?;
+        out = engines::prefixes(&role, msg.as_slice());
+    } else if text::same(name, b"prim") {
+        out = prim::command(w)?;
+    } else {
+        out = encoding::command(w)?;
+    }
+    Some(out)
+}
+
+/// The line to print for one line of input, or None if it is malformed.
+fn answer(line: &[u8]) -> Option<Vec<u8>> {
+    let mut text = line;
+    if !text.is_empty() && text[text.len() - 1] == b'\n' {
+        text = text.split_at(text.len() - 1).0;
+    }
+    if text.is_empty() {
+        return Some(Vec::new());
+    }
+    let fields = text::split(text, b' ');
+    let mut out = command(fields.as_slice())?;
+    out.push(b'\n');
+    Some(out)
+}
+
+/// Standard input and output.
+mod serving {
+    use std::io::{self, BufWriter, Write};
+
+    /// Answers each line until the input ends. Ok(false) if a line was malformed.
+    #[unconfined]
+    #[partial]
+    pub fn serve() -> io::Result<bool> {
+        let input = io::stdin();
+        let mut output = BufWriter::new(io::stdout());
+        let mut line = String::new();
+        loop {
+            line.clear();
+            if input.read_line(&mut line)? == 0 {
+                break;
+            }
+            match super::answer(line.as_bytes()) {
+                Some(text) => output.write_all(text.as_slice())?,
+                None => {
+                    output.flush()?;
+                    return Ok(false);
+                }
+            }
+            output.flush()?;
+        }
+        output.flush()?;
+        Ok(true)
+    }
+}
+
+#[unconfined]
+#[partial]
+fn main() -> u8 {
+    match serving::serve() {
+        Ok(true) => 0,
+        Ok(false) => 2,
+        Err(_) => 1,
+    }
+}
