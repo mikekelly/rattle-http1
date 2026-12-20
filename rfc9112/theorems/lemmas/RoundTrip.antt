@@ -1,0 +1,167 @@
+-- I3's round trips (INTERFACES.md I3; PLAN §4): every message that the encoders accept parses
+-- back as exactly itself, taking all of its bytes. The encoders' send predicates compare with
+-- Bool tests (`request_same`, `response_same`); these lemmas show that the tests reflect
+-- equality, so the round trips hold as equations.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, Ok, Result, [], cond, eqb, false, length, ltb, not, true, ℕ, ◌&&◌, ◌∷◌, ◌≡◌, ◌⊎◌,
+    inl, inr
+from native.Bool use eqb-eq-true_iff
+from std.Bool use false≢true
+from std.Path use ap, ap₂, refl, sym, ◌∙◌
+from Rattle.rfc9112.specs.Bytes use same
+from Rattle.rfc9112.specs.Message use
+    Field, GET, HEAD, Method, POST, ReqComplete, ReqIncomplete, ReqOutcome, ReqTruncated, Refused,
+    Request, RespComplete, RespFailed, RespIncomplete, RespOutcome, Response, field, parse_request,
+    parse_response, request, response
+from Rattle.rfc9112.specs.Encode use
+    EncodeError, completes_as, encode_request, encode_response, fields_same, head_view, method_same,
+    outward, request_same, request_send_ok, response_as, response_same, response_send_ok,
+    serialize_request, serialize_response
+from Rattle.rfc9112theorems.specs.Lemmas.Stability use cond-cases
+
+pub and-true : (a b : Bool) → (a && b) ≡ true → (a ≡ true) × (b ≡ true)
+and-true true true h = (refl, refl)
+and-true true false h = absurd (false≢true h)
+and-true false b h = absurd (false≢true h)
+
+-- The left operand of a true conjunction (`&&` associates to the left).
+pub and-l : {a b : Bool} → (a && b) ≡ true → a ≡ true
+and-l {a} {b} h = (and-true a b h).0
+
+pub not-false : (a : Bool) → not a ≡ false → a ≡ true
+not-false true h = refl
+not-false false h = absurd (false≢true (sym h))
+
+pub eqb-true : (x y : ℕ) → eqb x y ≡ true → x ≡ y
+eqb-true x y h = (eqb-eq-true_iff x y).0 h
+
+-- `same` reflects equality of byte strings.
+pub same-eq : (a b : List ℕ) → same a b ≡ true → a ≡ b
+same-eq [] [] h = refl
+same-eq [] (y ∷ ys) h = absurd (false≢true h)
+same-eq (x ∷ xs) [] h = absurd (false≢true h)
+same-eq (x ∷ xs) (y ∷ ys) h =
+    let p = and-true (eqb x y) (same xs ys) h in
+    ap₂ (λ u v. u ∷ v) (eqb-true x y p.0) (same-eq xs ys p.1)
+
+pub field-ext : (f g : Field) → f.name ≡ g.name → f.value ≡ g.value → f ≡ g
+field-ext f g a b = ap₂ field a b
+
+pub fields_same-eq : (a b : List Field) → fields_same a b ≡ true → a ≡ b
+fields_same-eq [] [] h = refl
+fields_same-eq [] (g ∷ gs) h = absurd (false≢true h)
+fields_same-eq (f ∷ fs) [] h = absurd (false≢true h)
+fields_same-eq (f ∷ fs) (g ∷ gs) h =
+    let p = and-true (same f.name g.name && same f.value g.value) (fields_same fs gs) h in
+    let q = and-true (same f.name g.name) (same f.value g.value) p.0 in
+    ap₂ (λ u v. u ∷ v) (field-ext f g (same-eq f.name g.name q.0) (same-eq f.value g.value q.1))
+      (fields_same-eq fs gs p.1)
+
+pub method_same-eq : (a b : Method) → method_same a b ≡ true → a ≡ b
+method_same-eq GET GET h = refl
+method_same-eq HEAD HEAD h = refl
+method_same-eq POST POST h = refl
+method_same-eq GET HEAD h = absurd (false≢true h)
+method_same-eq GET POST h = absurd (false≢true h)
+method_same-eq HEAD GET h = absurd (false≢true h)
+method_same-eq HEAD POST h = absurd (false≢true h)
+method_same-eq POST GET h = absurd (false≢true h)
+method_same-eq POST HEAD h = absurd (false≢true h)
+
+pub request-ext : (r q : Request) → r.method ≡ q.method → r.target ≡ q.target → r.fields ≡ q.fields →
+    r.body ≡ q.body → r ≡ q
+request-ext r q a b c d =
+    ap (λ m. request m r.target r.fields r.body) a
+      ∙ ap (λ t. request q.method t r.fields r.body) b
+      ∙ ap (λ fs. request q.method q.target fs r.body) c
+      ∙ ap (λ x. request q.method q.target q.fields x) d
+
+pub response-ext : (r q : Response) → r.status ≡ q.status → r.reason ≡ q.reason → r.fields ≡ q.fields →
+    r.body ≡ q.body → r ≡ q
+response-ext r q a b c d =
+    ap (λ s. response s r.reason r.fields r.body) a
+      ∙ ap (λ t. response q.status t r.fields r.body) b
+      ∙ ap (λ fs. response q.status q.reason fs r.body) c
+      ∙ ap (λ x. response q.status q.reason q.fields x) d
+
+pub request_same-eq : (r q : Request) → request_same r q ≡ true → r ≡ q
+request_same-eq r q h =
+    let p3 = and-true (method_same r.method q.method && same r.target q.target && fields_same r.fields q.fields) (same r.body q.body) h in
+    let p2 = and-true (method_same r.method q.method && same r.target q.target) (fields_same r.fields q.fields) p3.0 in
+    let p1 = and-true (method_same r.method q.method) (same r.target q.target) p2.0 in
+    request-ext r q (method_same-eq r.method q.method p1.0) (same-eq r.target q.target p1.1)
+      (fields_same-eq r.fields q.fields p2.1) (same-eq r.body q.body p3.1)
+
+pub response_same-eq : (r q : Response) → response_same r q ≡ true → r ≡ q
+response_same-eq r q h =
+    let p3 = and-true (eqb r.status q.status && same r.reason q.reason && fields_same r.fields q.fields) (same r.body q.body) h in
+    let p2 = and-true (eqb r.status q.status && same r.reason q.reason) (fields_same r.fields q.fields) p3.0 in
+    let p1 = and-true (eqb r.status q.status) (same r.reason q.reason) p2.0 in
+    response-ext r q (eqb-true r.status q.status p1.0) (same-eq r.reason q.reason p1.1)
+      (fields_same-eq r.fields q.fields p2.1) (same-eq r.body q.body p3.1)
+
+pub completes-eq : (o : ReqOutcome) (r : Request) (n : ℕ) → completes_as o r n ≡ true → o ≡ ReqComplete r n
+completes-eq (ReqComplete q k) r n h =
+    let p = and-true (request_same q r) (eqb k n) h in
+    ap₂ ReqComplete (request_same-eq q r p.0) (eqb-true k n p.1)
+completes-eq ReqIncomplete r n h = absurd (false≢true h)
+completes-eq (Refused c b) r n h = absurd (false≢true h)
+completes-eq ReqTruncated r n h = absurd (false≢true h)
+
+pub response_as-eq : (o : RespOutcome) (r : Response) (n : ℕ) → response_as o r n ≡ true → o ≡ RespComplete r n
+response_as-eq (RespComplete q k) r n h =
+    let p = and-true (response_same q r) (eqb k n) h in
+    ap₂ RespComplete (response_same-eq q r p.0) (eqb-true k n p.1)
+response_as-eq RespIncomplete r n h = absurd (false≢true h)
+response_as-eq (RespFailed f) r n h = absurd (false≢true h)
+
+abbrev pub is_ok : Result (List ℕ) EncodeError → Bool
+is_ok (Ok _) = true
+is_ok (Err _) = false
+
+abbrev pub ok_or : Result (List ℕ) EncodeError → List ℕ
+ok_or (Ok s) = s
+ok_or (Err _) = []
+
+pub err-not-ok : {e : EncodeError} {s : List ℕ} → ◌≡◌ {A = Result (List ℕ) EncodeError} (Err e) (Ok s) → ⊥
+err-not-ok h = false≢true (ap is_ok h)
+
+pub ok-inj : {a s : List ℕ} → ◌≡◌ {A = Result (List ℕ) EncodeError} (Ok a) (Ok s) → a ≡ s
+ok-inj h = ap ok_or h
+
+-- What an `Ok` of either encoder says: the capacity held, the send predicate held, and the bytes
+-- are the serialization.
+pub encoded : (c1 c2 : Bool) (e1 e2 : EncodeError) (b s : List ℕ) →
+    ◌≡◌ {A = Result (List ℕ) EncodeError} (cond c1 (Err e1) (cond (not c2) (Err e2) (Ok b))) (Ok s) → (c2 ≡ true) × (b ≡ s)
+encoded c1 c2 e1 e2 b s h =
+    elim (cond-cases c1 (Err e1) (cond (not c2) (Err e2) (Ok b)) (Ok s) h) [
+      inl t ↦ absurd (err-not-ok t.1)
+    | inr f ↦
+        elim (cond-cases (not c2) (Err e2) (Ok b) (Ok s) f.1) [
+          inl t ↦ absurd (err-not-ok t.1)
+        | inr g ↦ (not-false c2 g.0, ok-inj g.1) ] ]
+
+-- **I3, client:** `parse_request (serialize_request req) ≡ Complete(req, |bytes|)` for every
+-- request that the encoder accepts.
+pub encode-request-roundtrip : (auth : List ℕ) (r : Request) (cap : ℕ) (s : List ℕ) →
+    encode_request auth r cap ≡ Ok s → parse_request auth s ≡ ReqComplete r (length s)
+encode-request-roundtrip auth r cap s h =
+    let e = encoded (ltb cap (length (serialize_request r))) (request_send_ok auth r) _ _ (serialize_request r) s h in
+    let ok = and-true (completes_as (parse_request auth (serialize_request r)) r (length (serialize_request r)))
+               (ltb 0 (outward r.fields).closes) e.0 in
+    let back : parse_request auth (serialize_request r) ≡ ReqComplete r (length (serialize_request r)) =
+        completes-eq (parse_request auth (serialize_request r)) r (length (serialize_request r)) ok.0 in
+    ap (λ x. parse_request auth x) (sym e.1) ∙ back ∙ ap (λ x. ReqComplete r (length x)) e.1
+
+-- **I3, server:** `parse_response m (serialize_response m resp) ≡ Complete(resp, |bytes|)`, for
+-- a HEAD request the response without its content, for every response that the encoder accepts.
+pub encode-response-roundtrip : (m : Method) (r : Response) (cap : ℕ) (s : List ℕ) →
+    encode_response m r cap ≡ Ok s → parse_response m s ≡ RespComplete (head_view m r) (length s)
+encode-response-roundtrip m r cap s h =
+    let e = encoded (ltb cap (length (serialize_response m r))) (response_send_ok m r) _ _ (serialize_response m r) s h in
+    let first : response_as (parse_response m (serialize_response m r)) (head_view m r) (length (serialize_response m r)) ≡ true =
+        and-l (and-l (and-l (and-l (and-l (and-l (and-l e.0)))))) in
+    let back = response_as-eq (parse_response m (serialize_response m r)) (head_view m r) (length (serialize_response m r)) first in
+    ap (λ x. parse_response m x) (sym e.1) ∙ back ∙ ap (λ x. RespComplete (head_view m r) (length x)) e.1
