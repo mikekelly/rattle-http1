@@ -1,0 +1,179 @@
+-- NeedInput, exactly (PLAN §5 T-AGREE; the conformance review's N3). The partition theorem
+-- compares actions with NeedInput removed (`acts_of`). Here each Input step before the decision
+-- is pinned down exactly: while the bytes read so far and the new ones decide nothing, the step
+-- emits exactly [ NeedInput ]; the step that decides emits exactly the outcome's actions
+-- (`server_acts` / `client_acts`), with no NeedInput. With `server-agree` / `client-agree`
+-- (whose states are `server_after` / `client_after` of the bytes fed so far), this fixes the
+-- number and the place of every NeedInput in a fed run: one per Input before the decision.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, [], cond, drop, eqb, false, leb, length, take, true, ℕ, ◌++◌, ◌∷◌, ◌≡◌, ◌⊎◌, inl, inr
+from native.List use drop-length
+from std.Bool use false≢true
+from std.Path use ap, refl, subst, sym, ◌∙◌
+from Rattle.rfc9112.specs.Bytes use HEAD_MAX, ends_head
+from Rattle.rfc9112.specs.Message use
+    Field, HeadFailed, HeadOk, HeadRefused, Method, ReqHead, ReqIncomplete, RespHead, RespHeadOk,
+    RespIncomplete, parse_request, parse_response, request_head, response_head
+from Rattle.rfc9112.specs.Engine use
+    Action, CBody, CClosed, CDone, CFailed, CIdle, CInput, CPhase, CRead, Client, NeedInput, SBody,
+    SClosed, SDispatched, SFailed, SInput, SPhase, SRead, SResponding, Server, Step, absorb, body_take,
+    client, client_body, client_fail, client_head, client_input, client_read, client_step, refuse, server_body,
+    server_head, server_input, server_read, server_step
+from Rattle.rfc9112theorems.specs.Lemmas.Defs use acts_of
+from Rattle.rfc9112theorems.specs.Lemmas.Bound use cond-elim
+from Rattle.rfc9112theorems.specs.Lemmas.Agree use StepP, server-step-agree, server_acts, server_after, server_consumed
+from Rattle.rfc9112theorems.specs.Lemmas.AgreeClient use CStepP, client-step-agree, client_acts, client_after, client_consumed
+from Rattle.rfc9112theorems.specs.Lemmas.Events use clive, cpre-form, cphase_of, live, pre-live
+
+-- [ NeedInput ] for no other action, else the actions themselves.
+abbrev pub ni_or : List Action → List Action
+ni_or [] = [ NeedInput ]
+ni_or (a ∷ l) = a ∷ l
+
+-- The actions of an Input step before the decision: exactly [ NeedInput ], or actions none of
+-- which is NeedInput (and at least one).
+pub shp : List Action → Type 0
+shp l = (l ≡ [ NeedInput ]) ⊎ ((acts_of l ≡ l) × (ni_or l ≡ l))
+
+pub shp-of : (l : List Action) → (l ≡ [ NeedInput ]) ⊎ ((acts_of l ≡ l) × (ni_or l ≡ l)) → shp l
+unfolding shp
+shp-of l h = h
+
+pub shp-to : (l : List Action) → shp l → (l ≡ [ NeedInput ]) ⊎ ((acts_of l ≡ l) × (ni_or l ≡ l))
+unfolding shp
+shp-to l h = h
+
+pub ss : Server × Step → Type 0
+ss R = shp R.1.actions
+
+pub ss-of : (R : Server × Step) → shp R.1.actions → ss R
+unfolding ss
+ss-of R h = h
+
+pub ss-to : (R : Server × Step) → ss R → shp R.1.actions
+unfolding ss
+ss-to R h = h
+
+pub cs : Client × Step → Type 0
+cs R = shp R.1.actions
+
+pub cs-of : (R : Client × Step) → shp R.1.actions → cs R
+unfolding cs
+cs-of R h = h
+
+pub cs-to : (R : Client × Step) → cs R → shp R.1.actions
+unfolding cs
+cs-to R h = h
+
+-- From the shape and what the agreement says of the actions without NeedInput.
+pub shp-exact : (l o : List Action) → shp l → acts_of l ≡ o → l ≡ ni_or o
+shp-exact l o sh e =
+    elim (shp-to l sh) [
+      inl a ↦ a ∙ sym (ap ni_or (sym e ∙ ap acts_of a))
+    | inr k ↦ sym k.1 ∙ ap ni_or (sym k.0 ∙ e) ]
+
+-- ---- The server.
+
+server_body-ss : (s : Server) (m : Method) (t : List ℕ) (fs : List Field) (cl : ℕ) (b rest : List ℕ) (taken : ℕ)
+    → ss (server_body s m t fs cl b rest taken)
+server_body-ss s m t fs cl b rest taken =
+    cond-elim ss (eqb (length (b ++ take (body_take cl b rest) rest)) cl) _ _
+      (λ _. ss-of _ (shp-of _ (inr (refl, refl))))
+      (λ _. ss-of _ (shp-of _ (inl refl)))
+
+server_head-ss : (s : Server) (h rest : List ℕ) (taken : ℕ) (hd : ReqHead) → ss (server_head s h rest taken hd)
+server_head-ss s h rest taken (HeadRefused c) = ss-of _ (shp-of _ (inr (refl, refl)))
+server_head-ss s h rest taken (HeadOk m t fs cl) = server_body-ss s m t fs cl [] rest taken
+
+server_read-ss : (s : Server) (h buf : List ℕ) → ss (server_read s h buf)
+server_read-ss s h buf =
+    cond-elim ss (ends_head (absorb h buf).0 (length (absorb h buf).0)) _ _
+      (λ _. server_head-ss s (absorb h buf).0 (drop (absorb h buf).1 buf) (absorb h buf).1
+              (request_head s.auth (absorb h buf).0 (length (absorb h buf).0)))
+      (λ _. cond-elim ss (leb HEAD_MAX (length (absorb h buf).0)) _ _
+              (λ _. ss-of _ (shp-of _ (inr (refl, refl))))
+              (λ _. ss-of _ (shp-of _ (inl refl))))
+
+server_input-ss : (s : Server) (p : SPhase) (buf : List ℕ) → live p ≡ true → ss (server_input s p buf)
+server_input-ss s (SRead h) buf l = server_read-ss s h buf
+server_input-ss s (SBody m t fs cl b) buf l = server_body-ss s m t fs cl b buf 0
+server_input-ss s (SDispatched m) buf l = absurd (false≢true l)
+server_input-ss s SResponding buf l = absurd (false≢true l)
+server_input-ss s (SFailed f) buf l = absurd (false≢true l)
+server_input-ss s SClosed buf l = absurd (false≢true l)
+
+-- **N3 (server).** Before the decision (the bytes y read so far complete nothing), an Input of
+-- any bytes buf emits exactly [ NeedInput ] if y ++ buf still decides nothing, and otherwise
+-- exactly the outcome's actions ([ Dispatch r ], or [ Fail (Refusal c), Write n ]).
+pub server-input-actions : (auth date y buf : List ℕ) → parse_request auth y ≡ ReqIncomplete
+    → (server_step (server_after auth date y) (SInput buf)).1.actions ≡ ni_or (server_acts date (parse_request auth (y ++ buf)))
+server-input-actions auth date y buf h =
+    let inp : drop (server_consumed y (parse_request auth y)) y ++ buf ≡ buf =
+        ap (λ o. drop (server_consumed y o) y ++ buf) h ∙ ap (λ w. w ++ buf) (drop-length y) in
+    let st0 = subst (λ i. StepP auth date y (parse_request auth y) buf i (server_step (server_after auth date y) (SInput i))) inp
+               (server-step-agree auth date y buf) in
+    let st = subst (λ o. StepP auth date y o buf buf (server_step (server_after auth date y) (SInput buf))) h st0 in
+    shp-exact (server_step (server_after auth date y) (SInput buf)).1.actions (server_acts date (parse_request auth (y ++ buf)))
+      (ss-to (server_step (server_after auth date y) (SInput buf))
+        (server_input-ss (server_after auth date y) (server_after auth date y).phase buf (pre-live auth date y h)))
+      st.2
+
+pub server-needinput : (auth date y buf : List ℕ) → parse_request auth y ≡ ReqIncomplete
+    → parse_request auth (y ++ buf) ≡ ReqIncomplete
+    → (server_step (server_after auth date y) (SInput buf)).1.actions ≡ [ NeedInput ]
+server-needinput auth date y buf h e = server-input-actions auth date y buf h ∙ ap (λ o. ni_or (server_acts date o)) e
+
+-- ---- The client.
+
+client_body-cs : (c : Client) (m : Method) (st : ℕ) (reason : List ℕ) (fs : List Field) (cl : ℕ) (b rest : List ℕ) (taken : ℕ)
+    → cs (client_body c m st reason fs cl b rest taken)
+client_body-cs c m st reason fs cl b rest taken =
+    cond-elim cs (eqb (length (b ++ take (body_take cl b rest) rest)) cl) _ _
+      (λ _. cs-of _ (shp-of _ (inr (refl, refl))))
+      (λ _. cs-of _ (shp-of _ (inl refl)))
+
+client_head-cs : (c : Client) (m : Method) (rest : List ℕ) (taken : ℕ) (hd : RespHead) → cs (client_head c m rest taken hd)
+client_head-cs c m rest taken (HeadFailed f) = cs-of _ (shp-of _ (inr (refl, refl)))
+client_head-cs c m rest taken (RespHeadOk st reason fs cl) = client_body-cs c m st reason fs cl [] rest taken
+
+client_read-cs : (c : Client) (m : Method) (h buf : List ℕ) → cs (client_read c m h buf)
+client_read-cs c m h buf =
+    cond-elim cs (ends_head (absorb h buf).0 (length (absorb h buf).0)) _ _
+      (λ _. client_head-cs c m (drop (absorb h buf).1 buf) (absorb h buf).1
+              (response_head m (absorb h buf).0 (length (absorb h buf).0)))
+      (λ _. cond-elim cs (leb HEAD_MAX (length (absorb h buf).0)) _ _
+              (λ _. cs-of _ (shp-of _ (inr (refl, refl))))
+              (λ _. cs-of _ (shp-of _ (inl refl))))
+
+client_input-cs : (c : Client) (p : CPhase) (buf : List ℕ) → clive p ≡ true → cs (client_input c p buf)
+client_input-cs c (CRead m h) buf l = client_read-cs c m h buf
+client_input-cs c (CBody m st reason fs cl b) buf l = client_body-cs c m st reason fs cl b buf 0
+client_input-cs c CIdle buf l = absurd (false≢true l)
+client_input-cs c CDone buf l = absurd (false≢true l)
+client_input-cs c (CFailed f) buf l = absurd (false≢true l)
+client_input-cs c CClosed buf l = absurd (false≢true l)
+
+-- **N3 (client).** Before the decision, an Input of any bytes buf emits exactly [ NeedInput ] if
+-- y ++ buf still decides nothing, and otherwise exactly the outcome's actions
+-- ([ Deliver r, Close ], or [ Fail (Broken f), Close ]); for any queue b.
+pub client-input-actions : (auth : List ℕ) (m : Method) (b y buf : List ℕ) → parse_response m y ≡ RespIncomplete
+    → (client_step (client_after auth m b y) (CInput buf)).1.actions ≡ ni_or (client_acts (parse_response m (y ++ buf)))
+client-input-actions auth m b y buf h =
+    let inp : drop (client_consumed y (parse_response m y)) y ++ buf ≡ buf =
+        ap (λ o. drop (client_consumed y o) y ++ buf) h ∙ ap (λ w. w ++ buf) (drop-length y) in
+    let st0 = subst (λ i. CStepP auth m b y (parse_response m y) buf i (client_step (client_after auth m b y) (CInput i))) inp
+               (client-step-agree auth m b y buf) in
+    let st = subst (λ o. CStepP auth m b y o buf buf (client_step (client_after auth m b y) (CInput buf))) h st0 in
+    let f = cpre-form auth m b y h in
+    let sh : shp (client_step (client_after auth m b y) (CInput buf)).1.actions =
+        subst (λ c. shp (client_step c (CInput buf)).1.actions) (sym f.0)
+          (cs-to (client_step (client auth (cphase_of auth m y) b) (CInput buf))
+            (client_input-cs (client auth (cphase_of auth m y) b) (cphase_of auth m y) buf f.1)) in
+    shp-exact (client_step (client_after auth m b y) (CInput buf)).1.actions (client_acts (parse_response m (y ++ buf))) sh st.2
+
+pub client-needinput : (auth : List ℕ) (m : Method) (b y buf : List ℕ) → parse_response m y ≡ RespIncomplete
+    → parse_response m (y ++ buf) ≡ RespIncomplete
+    → (client_step (client_after auth m b y) (CInput buf)).1.actions ≡ [ NeedInput ]
+client-needinput auth m b y buf h e = client-input-actions auth m b y buf h ∙ ap (λ o. ni_or (client_acts o)) e

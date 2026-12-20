@@ -317,7 +317,7 @@ pending-live : (auth date y : List ℕ) (o : Option ℕ) → live (pending_state
 pending-live auth date y None = refl
 pending-live auth date y (Some e) = body-live auth date y e (request_head auth (take e y) e)
 
-pre-live : (auth date y : List ℕ) → parse_request auth y ≡ ReqIncomplete → live (server_after auth date y).phase ≡ true
+pub pre-live : (auth date y : List ℕ) → parse_request auth y ≡ ReqIncomplete → live (server_after auth date y).phase ≡ true
 pre-live auth date y h = ap (λ o. live (server_state auth date y o).phase) h ∙ pending-live auth date y (head_end y)
 
 respond-live : (s : Server) (p : SPhase) (r : Response) → live p ≡ true → server_respond s p r ≡ ignore_s s
@@ -639,7 +639,7 @@ cpend-form auth m b y (Some e) = cbody-form auth m b y e (response_head m (take 
 abbrev pub cphase_of : List ℕ → Method → List ℕ → CPhase
 cphase_of auth m y = (client_after auth m [] y).phase
 
-cpre-form : (auth : List ℕ) (m : Method) (b y : List ℕ) → parse_response m y ≡ RespIncomplete
+pub cpre-form : (auth : List ℕ) (m : Method) (b y : List ℕ) → parse_response m y ≡ RespIncomplete
     → (client_after auth m b y ≡ client auth (cphase_of auth m y) b) × (clive (cphase_of auth m y) ≡ true)
 cpre-form auth m b y h =
     let f = cpend-form auth m b y (head_end y) in
