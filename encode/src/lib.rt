@@ -141,3 +141,91 @@ pub fn serialize_response(m: Method, r: &Response) -> Vec<u8>
     put_body(&mut out, m, &r.body);
     out
 }
+
+/// RFC 9110 §15's reason phrases.
+const R400: [u8; 11] = [66, 97, 100, 32, 82, 101, 113, 117, 101, 115, 116];
+const R413: [u8; 17] = [67, 111, 110, 116, 101, 110, 116, 32, 84, 111, 111, 32, 76, 97, 114, 103, 101];
+const R414: [u8; 12] = [85, 82, 73, 32, 84, 111, 111, 32, 76, 111, 110, 103];
+const R431: [u8; 31] = [
+    82, 101, 113, 117, 101, 115, 116, 32, 72, 101, 97, 100, 101, 114, 32, 70, 105, 101, 108, 100, 115, 32, 84, 111,
+    111, 32, 76, 97, 114, 103, 101,
+];
+const R501: [u8; 15] = [78, 111, 116, 32, 73, 109, 112, 108, 101, 109, 101, 110, 116, 101, 100];
+const R500: [u8; 21] = [73, 110, 116, 101, 114, 110, 97, 108, 32, 83, 101, 114, 118, 101, 114, 32, 69, 114, 114, 111, 114];
+
+/// "Date", "Content-Type", "text/plain", "Content-Length", "Connection", "close".
+const DATE_NAME: [u8; 4] = [68, 97, 116, 101];
+const CONTENT_TYPE_NAME: [u8; 12] = [67, 111, 110, 116, 101, 110, 116, 45, 84, 121, 112, 101];
+const TEXT_PLAIN: [u8; 10] = [116, 101, 120, 116, 47, 112, 108, 97, 105, 110];
+const CONTENT_LENGTH_NAME: [u8; 14] = [67, 111, 110, 116, 101, 110, 116, 45, 76, 101, 110, 103, 116, 104];
+const CONNECTION_NAME: [u8; 10] = [67, 111, 110, 110, 101, 99, 116, 105, 111, 110];
+const CLOSE: [u8; 5] = [99, 108, 111, 115, 101];
+
+fn code_number(c: Code) -> u16
+    ensures { result ≡ msg.code_number c }
+{
+    match c {
+        Code::BadRequest => 400,
+        Code::ContentTooLarge => 413,
+        Code::UriTooLong => 414,
+        Code::FieldsTooLarge => 431,
+        Code::NotImplemented => 501,
+        Code::ServerError => 500,
+    }
+}
+
+fn reason_of(c: Code) -> Vec<u8>
+    ensures { result ≡ enc.reason_of c }
+    ensures bound { length result ≤ 31 }
+{
+    match c {
+        Code::BadRequest => copy(&R400),
+        Code::ContentTooLarge => copy(&R413),
+        Code::UriTooLong => copy(&R414),
+        Code::FieldsTooLarge => copy(&R431),
+        Code::NotImplemented => copy(&R501),
+        Code::ServerError => copy(&R500),
+    }
+}
+
+/// The decimal digits of a number below 100.
+fn two_digits(n: usize) -> Vec<u8>
+    requires { n < 100 }
+    ensures { result ≡ enc.two_digits n }
+{
+    let mut out: Vec<u8> = Vec::new();
+    if n < 10 {
+        out.push((48 + n) as u8);
+    } else {
+        out.push((48 + n / 10) as u8);
+        out.push((48 + n % 10) as u8);
+    }
+    out
+}
+
+/// **E's own response** (PROFILE "Dispositions"): the code's status and reason phrase, Date,
+/// `Content-Type: text/plain`, Content-Length, `Connection: close`, and the phrase and LF as
+/// the body.
+pub fn error_message(c: Code, date: &[u8]) -> Response
+    ensures { result ≡ enc.error_message c date.now }
+{
+    let reason = reason_of(c);
+    let n = reason.len() + 1;
+    let mut fields: Vec<Field> = Vec::new();
+    fields.push(Field { name: copy(&DATE_NAME), value: copy(date) });
+    fields.push(Field { name: copy(&CONTENT_TYPE_NAME), value: copy(&TEXT_PLAIN) });
+    fields.push(Field { name: copy(&CONTENT_LENGTH_NAME), value: two_digits(n) });
+    fields.push(Field { name: copy(&CONNECTION_NAME), value: copy(&CLOSE) });
+    let mut body = copy(&reason);
+    body.push(10);
+    Response { status: code_number(c), reason: reason, fields: fields, body: body }
+}
+
+/// **The bytes of E's own response**: for a HEAD request, the head only.
+pub fn error_response(c: Code, head: bool, date: &[u8]) -> Vec<u8>
+    ensures { result ≡ enc.error_response c head date.now }
+{
+    let m = if head { Method::Head } else { Method::Get };
+    let r = error_message(c, date);
+    serialize_response(m, &r)
+}
