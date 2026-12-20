@@ -1,0 +1,207 @@
+-- I-2's association bridge (rattle-http THEOREM.md I-2; the conformance review's B4): the
+-- client theorems of AgreeClient.antt and NoDispatch.antt start from `client auth (CRead m []) b`
+-- with m and b arbitrary. Here that state is derived from an actual submission: a successful
+-- `CSubmit r` from a new client queues exactly r's serialization under r's method and asks for it
+-- to be written; acknowledgements of at most the queue keep the phase and drop what was sent;
+-- and the composed exchange (submit, acknowledgements, Input chunks) delivers exactly the
+-- response that the stream completes for r's method, once.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, Ok, Result, [], cond, drop, eqb, false, leb, length, ltb, not, true, ℕ,
+    ◌+◌, ◌-◌, ◌++◌, ◌∷◌, ◌≤◌, ◌≡◌, inl, inr
+from native.Bool use leb-eq-true_iff, ltb-eq-false_iff
+from native.List use drop-drop, length-drop
+from std.Bool use false≢true
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌
+from Rattle.rfc9112.specs.Bytes use OUTPUT_MAX
+from Rattle.rfc9112.specs.Message use
+    Method, Request, RespComplete, RespFailed, RespIncomplete, RespOutcome, Response, parse_response
+from Rattle.rfc9112.specs.Encode use
+    EncodeError, NoCapacity, NotSendable, encode_request, request_send_ok, serialize_request
+from Rattle.rfc9112.specs.Engine use
+    Action, CEvent, CFailed, CRead, CSubmit, CWritten, Client, Close, Fail, Misuse, Unencodable, Write,
+    client, client_fail, client_new, client_step, feed_client, queue_request, step
+from Rattle.rfc9112theorems.specs.Lemmas.Defs use concat
+from Rattle.rfc9112theorems.specs.Lemmas.Stability use cond-cases
+from Rattle.rfc9112theorems.specs.Lemmas.Bound use client_run
+from Rattle.rfc9112theorems.specs.Lemmas.NoDispatch use
+    client-delivers, delivered, head_or, outcome_deliver, tail_of
+from Rattle.rfc9112theorems.specs.Lemmas.Events use
+    COnce, client-trace-deliver, client-written-nodeliver, client_delivers, client_trace, deliv_from,
+    delivered-append
+
+-- ---- Encoding.
+
+abbrev pub ok_or : List ℕ → Result (List ℕ) EncodeError → List ℕ
+ok_or d (Ok b) = b
+ok_or d (Err _) = d
+
+abbrev pub is_ok : Result (List ℕ) EncodeError → ℕ
+is_ok (Ok _) = 1
+is_ok (Err _) = 0
+
+pub err-ok : {e : EncodeError} {b : List ℕ} → Err e ≡ Ok b → ⊥
+err-ok h = let q : 0 ≡ 1 = ap is_ok h in absurd omega
+
+pub not-false : (x : Bool) → not x ≡ false → x ≡ true
+not-false true h = refl
+not-false false h = sym h
+
+-- **What a successful encoding is.** Whatever the send predicate: the encoding is the request's
+-- serialization, which passed the send predicate and fits the capacity (encode_request checks
+-- the capacity, then `request_send_ok`, then answers `Ok (serialize_request r)`).
+pub encode-request-ok : (auth : List ℕ) (r : Request) (cap : ℕ) (b : List ℕ) → encode_request auth r cap ≡ Ok b
+    → (b ≡ serialize_request r) × (request_send_ok auth r ≡ true) × (length b ≤ cap)
+encode-request-ok auth r cap b h =
+    elim (cond-cases (ltb cap (length (serialize_request r))) (Err NoCapacity)
+            (cond (not (request_send_ok auth r)) (Err NotSendable) (Ok (serialize_request r))) (Ok b) h) [
+      inl k ↦ absurd (err-ok k.1)
+    | inr k ↦
+        elim (cond-cases (not (request_send_ok auth r)) (Err NotSendable) (Ok (serialize_request r)) (Ok b) k.1) [
+          inl j ↦ absurd (err-ok j.1)
+        | inr j ↦
+            let eb : serialize_request r ≡ b = ap (ok_or (serialize_request r)) j.1 in
+            let le : length (serialize_request r) ≤ cap = (ltb-eq-false_iff cap (length (serialize_request r))).0 k.0 in
+            (sym eb, not-false (request_send_ok auth r) j.0, subst (λ w. length w ≤ cap) eb le) ] ]
+
+-- ---- Submission.
+
+-- **B4, submit (success).** A new client submitting r whose encoding is b: the client reads the
+-- response to r's method with nothing read yet, b queued, and asks for b to be written.
+pub client-submit : (auth : List ℕ) (r : Request) (b : List ℕ) → encode_request auth r OUTPUT_MAX ≡ Ok b
+    → client_step (client_new auth) (CSubmit r) ≡ (client auth (CRead r.method []) b, step 0 [ Write (length b) ])
+client-submit auth r b h = ap (queue_request (client_new auth) r.method) h
+
+-- The same, with the queue as r's serialization.
+pub client-submit-serialized : (auth : List ℕ) (r : Request) (b : List ℕ) → encode_request auth r OUTPUT_MAX ≡ Ok b
+    → client_step (client_new auth) (CSubmit r)
+        ≡ (client auth (CRead r.method []) (serialize_request r), step 0 [ Write (length (serialize_request r)) ])
+client-submit-serialized auth r b h =
+    client-submit auth r b h
+      ∙ ap (λ w. (client auth (CRead r.method []) w, step 0 [ Write (length w) ])) (encode-request-ok auth r OUTPUT_MAX b h).0
+
+-- **B4, submit (refused).** If r cannot be encoded, the client fails as Unencodable with
+-- nothing queued, and reports Fail Unencodable, then Close.
+pub client-submit-err : (auth : List ℕ) (r : Request) (e : EncodeError) → encode_request auth r OUTPUT_MAX ≡ Err e
+    → client_step (client_new auth) (CSubmit r) ≡ (client auth (CFailed Unencodable) [], step 0 [ Fail Unencodable, Close ])
+client-submit-err auth r e h = ap (queue_request (client_new auth) r.method) h
+
+-- ---- Acknowledgements.
+
+pub cond-true : {A : Type 0} (b : Bool) (x y : A) → b ≡ true → cond b x y ≡ x
+cond-true true x y e = refl
+cond-true false x y e = absurd (false≢true e)
+
+-- **B4, one acknowledgement.** While the response's head is read, an acknowledgement of k ≤ |q|
+-- sent bytes keeps the phase, drops k bytes of the queue, asks for the rest to be written (if
+-- any) and delivers nothing.
+pub client-ack : (auth : List ℕ) (m : Method) (h q : List ℕ) (k : ℕ) → k ≤ length q
+    → (client_step (client auth (CRead m h) q) (CWritten k)
+         ≡ (client auth (CRead m h) (drop k q), step 0 (cond (eqb (length (drop k q)) 0) [] [ Write (length (drop k q)) ])))
+      × (delivered (client_step (client auth (CRead m h) q) (CWritten k)).1.actions ≡ [])
+client-ack auth m h q k hk =
+    (cond-true (leb k (length q))
+       (client auth (CRead m h) (drop k q), step 0 (cond (eqb (length (drop k q)) 0) [] [ Write (length (drop k q)) ]))
+       (client_fail (client auth (CRead m h) q) Misuse 0)
+       ((leb-eq-true_iff k (length q)).1 hk),
+     client-written-nodeliver (client auth (CRead m h) q) k)
+
+abbrev pub acks : List ℕ → List CEvent
+acks [] = []
+acks (k ∷ ks) = CWritten k ∷ acks ks
+
+abbrev pub total : List ℕ → ℕ
+total [] = 0
+total (k ∷ ks) = k + total ks
+
+-- **B4, acknowledgements.** Acknowledgements ws that sum to at most the queue q keep the phase
+-- `CRead m h`, leave `drop (total ws) q` queued, and deliver nothing.
+pub client-acks : (auth : List ℕ) (m : Method) (h : List ℕ) (ws q : List ℕ) → total ws ≤ length q
+    → (client_run (client auth (CRead m h) q) (acks ws) ≡ client auth (CRead m h) (drop (total ws) q))
+      × (delivered (client_trace (client auth (CRead m h) q) (acks ws)) ≡ [])
+client-acks auth m h [] q le = (refl, refl)
+client-acks auth m h (k ∷ ks) q le =
+    let le2 : k + total ks ≤ length q = le in
+    let a = client-ack auth m h q k omega in
+    let ld : length (drop k q) ≡ length q - k = length-drop k q in
+    let ih = client-acks auth m h ks (drop k q) omega in
+    let s0 : (client_step (client auth (CRead m h) q) (CWritten k)).0 ≡ client auth (CRead m h) (drop k q) = ap (λ R. R.0) a.0 in
+    (ap (λ c. client_run c (acks ks)) s0 ∙ ih.0 ∙ ap (λ w. client auth (CRead m h) w) (drop-drop (total ks) k q),
+     delivered-append (client_step (client auth (CRead m h) q) (CWritten k)).1.actions
+         (client_trace (client_step (client auth (CRead m h) q) (CWritten k)).0 (acks ks))
+       ∙ ap₂ (λ x y. x ++ y) a.1 (ap (λ c. delivered (client_trace c (acks ks))) s0 ∙ ih.1))
+
+-- ---- The composed I-2 statement.
+
+-- After submitting r (encoded as b) and acknowledging ws, summing to at most |b|: the client
+-- reads the response to r's method, with b's unsent rest queued, b is r's serialization, and
+-- nothing was delivered.
+pub client-i2-state : (auth : List ℕ) (r : Request) (b ws : List ℕ) → encode_request auth r OUTPUT_MAX ≡ Ok b
+    → total ws ≤ length b
+    → (client_run (client_new auth) (CSubmit r ∷ acks ws) ≡ client auth (CRead r.method []) (drop (total ws) b))
+      × (b ≡ serialize_request r)
+      × (delivered (client_trace (client_new auth) (CSubmit r ∷ acks ws)) ≡ [])
+client-i2-state auth r b ws h le =
+    let s = client-submit auth r b h in
+    let a = client-acks auth r.method [] ws b le in
+    (ap (λ R. client_run R.0 (acks ws)) s ∙ a.0,
+     (encode-request-ok auth r OUTPUT_MAX b h).0,
+     ap (λ R. delivered (R.1.actions ++ client_trace R.0 (acks ws))) s ∙ a.1)
+
+-- The actions of I-2's exchange: the submit, the acknowledgements, then I3's adapter feeding the
+-- response stream in chunks cs.
+abbrev pub i2_actions : List ℕ → Request → List ℕ → List (List ℕ) → List Action
+i2_actions auth r ws cs =
+    client_trace (client_new auth) (CSubmit r ∷ acks ws)
+      ++ (feed_client (client_run (client_new auth) (CSubmit r ∷ acks ws)) [] cs).actions
+
+-- **B4 / I-2.** A new client that submits r (encoded as b), sees acknowledgements summing to at
+-- most |b| (all of b, or less), then is fed the response stream x = concat cs in any chunks,
+-- delivers exactly the response that x completes for r's method: [ q ] when
+-- `parse_response r.method x ≡ RespComplete q n`, and nothing otherwise.
+pub client-i2 : (auth : List ℕ) (r : Request) (b ws : List ℕ) (cs : List (List ℕ))
+    → encode_request auth r OUTPUT_MAX ≡ Ok b → total ws ≤ length b
+    → delivered (i2_actions auth r ws cs) ≡ outcome_deliver (parse_response r.method (concat cs))
+client-i2 auth r b ws cs h le =
+    let st = client-i2-state auth r b ws h le in
+    delivered-append (client_trace (client_new auth) (CSubmit r ∷ acks ws))
+        (feed_client (client_run (client_new auth) (CSubmit r ∷ acks ws)) [] cs).actions
+      ∙ ap₂ (λ x y. x ++ y) st.2
+          (ap (λ c. delivered (feed_client c [] cs).actions) st.0 ∙ client-delivers auth r.method (drop (total ws) b) cs)
+
+pub client-i2-deliver : (auth : List ℕ) (r : Request) (b ws : List ℕ) (cs : List (List ℕ)) (q : Response) (n : ℕ)
+    → encode_request auth r OUTPUT_MAX ≡ Ok b → total ws ≤ length b
+    → parse_response r.method (concat cs) ≡ RespComplete q n
+    → delivered (i2_actions auth r ws cs) ≡ [ q ]
+client-i2-deliver auth r b ws cs q n h le e = client-i2 auth r b ws cs h le ∙ ap outcome_deliver e
+
+nil-cons : {A : Type 0} {q : A} {qs : List A} → [] ≡ q ∷ qs → ⊥
+nil-cons h = let k : 0 ≡ suc (length _) = ap length h in absurd omega
+
+only-o : (o : RespOutcome) (q : Response) (qs : List Response) → outcome_deliver o ≡ q ∷ qs
+    → ((n : ℕ) × (o ≡ RespComplete q n)) × (qs ≡ [])
+only-o (RespComplete r n) q qs h = ((n, ap (λ w. RespComplete w n) (ap (head_or r) h)), sym (ap tail_of h))
+only-o RespIncomplete q qs h = absurd (nil-cons h)
+only-o (RespFailed f) q qs h = absurd (nil-cons h)
+
+pub client-i2-only : (auth : List ℕ) (r : Request) (b ws : List ℕ) (cs : List (List ℕ)) (q : Response) (qs : List Response)
+    → encode_request auth r OUTPUT_MAX ≡ Ok b → total ws ≤ length b
+    → delivered (i2_actions auth r ws cs) ≡ q ∷ qs
+    → ((n : ℕ) × (parse_response r.method (concat cs) ≡ RespComplete q n)) × (qs ≡ [])
+client-i2-only auth r b ws cs q qs h le d =
+    only-o (parse_response r.method (concat cs)) q qs (sym (client-i2 auth r b ws cs h le) ∙ d)
+
+-- **N4, interleaved events.** After a successful submit of r from a new client, along any run of
+-- further events in any order (acknowledgements, legal or not, Input of any bytes, EOF, more
+-- submits), at most one response is delivered; if one is, it is the response r' that z, the
+-- bytes consumed by the Input steps up to its step, complete for r's method. Delivery does not
+-- wait for the queue to drain: a response completed early is delivered and the rest of the
+-- request queue is discarded (Engine.antt's `client_body`), so a delivery alone does not show
+-- that the request was fully sent.
+pub client-i2-interleaved : (auth : List ℕ) (r : Request) (b : List ℕ) (evs : List CEvent)
+    → encode_request auth r OUTPUT_MAX ≡ Ok b
+    → COnce r.method (client_delivers (client_new auth) [] (CSubmit r ∷ evs))
+client-i2-interleaved auth r b evs h =
+    subst (λ R. COnce r.method (deliv_from [] (CSubmit r) R evs)) (sym (client-submit auth r b h))
+      (client-trace-deliver auth r.method b evs)
