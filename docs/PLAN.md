@@ -182,10 +182,10 @@ F passes the GET representation, so its Content-Length is right by construction)
   `Expect` or `Trailer`; status 204 or 205 → empty body; otherwise exactly one Content-Length
   equal to `|r.body|` (also for HEAD, where the parse cannot see it).
 
-`encode_request auth r cap` is `Ok s` exactly when `request_send_ok auth r` and `|s| ≤ cap`;
-`encode_response m r cap` likewise. The implementation computes `|s|` from the message before
-building anything (scratch bounded by `cap`); on `Err` nothing is queued and the queue is
-unchanged. So every `Ok` satisfies I3's round trips, `parse_request auth (serialize_request r)
+`encode_request auth r cap` is `Ok s` exactly when `|s| ≤ cap` and `request_send_ok auth r`
+(checked in that order: `NoCapacity` first, then `NotSendable`); `encode_response m r cap`
+likewise. The implementation computes `|s|` from the message before building anything (scratch
+bounded by `cap`); on `Err` nothing is queued and the queue is unchanged. So every `Ok` satisfies I3's round trips, `parse_request auth (serialize_request r)
 ≡ ReqComplete(r, |bytes|)` and `parse_response m (serialize_response m r) ≡ RespComplete(head_view m r, |bytes|)`.
 Kernel-evaluated witnesses: the I-2 health request and the 200/HEAD/204/405 shapes encode `Ok`.
 **Stretch (M7):** syntactic predicates on the *encoded* size imply the round trips (which

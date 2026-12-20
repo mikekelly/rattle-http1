@@ -169,15 +169,18 @@ pub data EncodeError : Type 0 where
   NotSendable : EncodeError
   NoCapacity : EncodeError
 
+-- The capacity is checked first, from the message's length, so that an implementation can
+-- refuse an oversized message before building any of it (scratch bounded by cap); then the
+-- send predicate.
 abbrev pub encode_request : List ℕ → Request → ℕ → Result (List ℕ) EncodeError
 encode_request auth r cap =
-    cond (not (request_send_ok auth r)) (Err NotSendable)
-      (cond (ltb cap (length (serialize_request r))) (Err NoCapacity) (Ok (serialize_request r)))
+    cond (ltb cap (length (serialize_request r))) (Err NoCapacity)
+      (cond (not (request_send_ok auth r)) (Err NotSendable) (Ok (serialize_request r)))
 
 abbrev pub encode_response : Method → Response → ℕ → Result (List ℕ) EncodeError
 encode_response m r cap =
-    cond (not (response_send_ok m r)) (Err NotSendable)
-      (cond (ltb cap (length (serialize_response m r))) (Err NoCapacity) (Ok (serialize_response m r)))
+    cond (ltb cap (length (serialize_response m r))) (Err NoCapacity)
+      (cond (not (response_send_ok m r)) (Err NotSendable) (Ok (serialize_response m r)))
 
 -- The responses that the server engine writes itself (PROFILE "Dispositions": "Every error
 -- response has Connection: close and a bounded fixed body"). Reason phrases are RFC 9110
