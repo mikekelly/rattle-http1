@@ -4,7 +4,7 @@
 
 from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use
-    Bool, List, None, Option, Some, [], cond, eqb, false, leb, length, ltb, min, take, drop, true, ℕ,
+    Bool, Err, List, None, Ok, Option, Result, Some, [], cond, eqb, false, leb, length, ltb, min, not, take, drop, true, ℕ,
     ◌&&◌, ◌||◌, ◌+◌, ◌-◌, ◌++◌, ◌∷◌, ◌<◌, ◌≤◌, ◌≡◌, ◌≢◌, ◌⊎◌, inl, inr
 from native.List use
     length-append, length-drop, length-take, length-take_of_le, take-append-drop, take-take
@@ -12,12 +12,14 @@ from native.Nat use min-eq_left
 from native.Bool use leb-eq-true_iff
 from std.Bool use false≢true
 from std.Path use ap, refl, sym, ◌∙◌
-from Rattle.rfc9112.specs.Bytes use head_end, slice
+from Rattle.rfc9112.specs.Bytes use BODY_MAX, STATUS_LINE_MAX, find_crlf, head_end, slice
 from Rattle.rfc9112.specs.Message use
     Field, GET, HeadFailed, HeadOk, HeadRefused, Method, ReqComplete, ReqHead, ReqIncomplete,
     Refused, Request, RespComplete, RespFailed, RespHead, RespHeadOk, RespIncomplete, Response,
     FieldsTooLarge, TooLarge, decide_request, decide_response, finish_request, finish_response,
-    head_prefix, parse_request, parse_response, request, request_head, response, response_head
+    head_prefix, parse_request, parse_response, request, request_head, response, response_head,
+    Failure, Fault, Summary, is_head, response_checks, response_fields, Malformed, Unsupported,
+    framing_invalid, body_length, summarize, fields, status_line_ok, version_11, status_at
 from Rattle.rfc9112theorems.specs.Lemmas.Defs use decided, resp_decided
 from Rattle.rfc9112theorems.specs.Lemmas.Stability use
     cond-cases, complete_len, complete_req, head_end-bounds, head_end-prefix, is_complete,
@@ -157,3 +159,84 @@ response-suffix m x r n h =
     let pre = response-complete-prefix m x r n h in
     (i.0, i.1, omega, body,
      λ s. response-stable m (take n x) s (ap resp_decided pre) ∙ pre)
+
+-- ---- Responses without a body (RFC 9112 §6.3 rule 1).
+
+abbrev pub resp_ok : RespHead → Bool
+resp_ok (HeadFailed _) = false
+resp_ok (RespHeadOk _ _ _ _) = true
+
+abbrev pub head_status : RespHead → ℕ
+head_status (HeadFailed _) = 0
+head_status (RespHeadOk st _ _ _) = st
+
+abbrev pub head_length : RespHead → ℕ
+head_length (HeadFailed _) = 0
+head_length (RespHeadOk _ _ _ cl) = cl
+
+-- A test that fails the head, passed: what follows it gave the head.
+pub peel : (b : Bool) (f : Failure) (y z : RespHead) → cond b (HeadFailed f) y ≡ z → resp_ok z ≡ true → y ≡ z
+peel true f y z h ok = absurd (false≢true (ap resp_ok h ∙ ok))
+peel false f y z h ok = h
+
+-- The framing checks give a body length of 0 to a HEAD response, a 204 and a 304.
+checks-bodiless : (m : Method) (st0 : ℕ) (reason0 : List ℕ) (fs0 : List Field) (s : Summary)
+    (st : ℕ) (reason : List ℕ) (fs : List Field) (cl : ℕ)
+    → response_checks m st0 reason0 fs0 s ≡ RespHeadOk st reason fs cl
+    → (is_head m || eqb st 204 || eqb st 304) ≡ true → cl ≡ 0
+checks-bodiless m st0 reason0 fs0 s st reason fs cl h t =
+    let Z : RespHead = RespHeadOk st reason fs cl in
+    let R6 : RespHead = RespHeadOk st0 reason0 fs0 (body_length s) in
+    let R5 : RespHead = cond (ltb BODY_MAX (body_length s)) (HeadFailed TooLarge) R6 in
+    let R4 : RespHead = cond (eqb s.lengths 0) (HeadFailed Unsupported) R5 in
+    let R3 : RespHead = cond (is_head m || eqb st0 204 || eqb st0 304) (RespHeadOk st0 reason0 fs0 0) R4 in
+    let R2 : RespHead = cond (ltb 0 s.codings) (HeadFailed Unsupported) R3 in
+    let R1 : RespHead = cond (eqb st0 204 && (ltb 0 s.lengths || ltb 0 s.codings)) (HeadFailed Malformed) R2 in
+    let h1 : R1 ≡ Z = peel (framing_invalid s || not s.conn_ok) Malformed R1 Z h refl in
+    let h2 : R2 ≡ Z = peel (eqb st0 204 && (ltb 0 s.lengths || ltb 0 s.codings)) Malformed R2 Z h1 refl in
+    let h3 : R3 ≡ Z = peel (ltb 0 s.codings) Unsupported R3 Z h2 refl in
+    elim (cond-cases (is_head m || eqb st0 204 || eqb st0 304) (RespHeadOk st0 reason0 fs0 0) R4 Z h3) [
+      inl k ↦ sym (ap head_length k.1)
+    | inr k ↦
+        let h5 : R5 ≡ Z = peel (eqb s.lengths 0) Unsupported R5 Z k.1 refl in
+        let h6 : R6 ≡ Z = peel (ltb BODY_MAX (body_length s)) TooLarge R6 Z h5 refl in
+        let q : st0 ≡ st = ap head_status h6 in
+        absurd (false≢true (sym k.0 ∙ ap (λ w. is_head m || eqb w 204 || eqb w 304) q ∙ t)) ]
+
+fields-bodiless : (m : Method) (st0 : ℕ) (reason0 : List ℕ) (res : Result (List Field) Fault)
+    (st : ℕ) (reason : List ℕ) (fs : List Field) (cl : ℕ)
+    → response_fields m st0 reason0 res ≡ RespHeadOk st reason fs cl
+    → (is_head m || eqb st 204 || eqb st 304) ≡ true → cl ≡ 0
+fields-bodiless m st0 reason0 (Err f) st reason fs cl h t = absurd (false≢true (ap resp_ok h))
+fields-bodiless m st0 reason0 (Ok fs0) st reason fs cl h t = checks-bodiless m st0 reason0 fs0 (summarize fs0) st reason fs cl h t
+
+pub head-bodiless : (m : Method) (buf : List ℕ) (e st : ℕ) (reason : List ℕ) (fs : List Field) (cl : ℕ)
+    → response_head m buf e ≡ RespHeadOk st reason fs cl
+    → (is_head m || eqb st 204 || eqb st 304) ≡ true → cl ≡ 0
+head-bodiless m buf e st reason fs cl h t =
+    let l0 : ℕ = find_crlf buf 0 e in
+    let Z : RespHead = RespHeadOk st reason fs cl in
+    let F6 : RespHead = response_fields m (status_at buf) (slice buf 13 l0) (fields buf l0 e) in
+    let F5 : RespHead = cond (ltb (status_at buf) 200) (HeadFailed Unsupported) F6 in
+    let F4 : RespHead = cond (ltb (status_at buf) 100 || ltb 599 (status_at buf)) (HeadFailed Malformed) F5 in
+    let F3 : RespHead = cond (not (version_11 buf 0)) (HeadFailed Unsupported) F4 in
+    let F2 : RespHead = cond (ltb STATUS_LINE_MAX l0) (HeadFailed TooLarge) F3 in
+    let h1 : F2 ≡ Z = peel (not (status_line_ok buf l0)) Malformed F2 Z h refl in
+    let h2 : F3 ≡ Z = peel (ltb STATUS_LINE_MAX l0) TooLarge F3 Z h1 refl in
+    let h3 : F4 ≡ Z = peel (not (version_11 buf 0)) Unsupported F4 Z h2 refl in
+    let h4 : F5 ≡ Z = peel (ltb (status_at buf) 100 || ltb 599 (status_at buf)) Malformed F5 Z h3 refl in
+    let h5 : F6 ≡ Z = peel (ltb (status_at buf) 200) Unsupported F6 Z h4 refl in
+    fields-bodiless m (status_at buf) (slice buf 13 l0) (fields buf l0 e) st reason fs cl h5 t
+
+-- **T-SUFFIX (responses), no body.** A complete response to HEAD, or with status 204 or 304,
+-- has an empty body and ends at its head end.
+pub response-bodiless : (m : Method) (x : List ℕ) (r : Response) (n : ℕ) → parse_response m x ≡ RespComplete r n
+    → (is_head m || eqb r.status 204 || eqb r.status 304) ≡ true
+    → (r.body ≡ []) × (head_end x ≡ Some n)
+response-bodiless m x r n h t =
+    let i = response-complete-inv m x r n h in
+    let sq : i.2 ≡ r.status = ap (λ q. q.status) i.8 in
+    let z : i.5 ≡ 0 = head-bodiless m (take i.0 x) i.0 i.2 i.3 i.4 i.5 i.6 (ap (λ w. is_head m || eqb w 204 || eqb w 304) sq ∙ t) in
+    let e0 : i.0 + i.5 - i.0 ≡ 0 = omega in
+    (sym (ap (λ q. q.body) i.8) ∙ ap (λ k. take k (drop i.0 x)) e0,
+     i.1 ∙ ap Some (omega only (z, i.9)))
