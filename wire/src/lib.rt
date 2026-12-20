@@ -429,7 +429,7 @@ fn element_ok(k: Element, v: &[u8], a: usize, b: usize) -> bool
 
 /// One more element `[a, b)` (already without its OWS).
 fn add_element(k: Element, i: ListInfo, v: &[u8], a: usize, b: usize) -> ListInfo
-    requires { i.count < 2 ^ 128 - 1 × i.chunked < 2 ^ 128 - 1 }
+    requires { (i.count < 2 ^ 128 - 1) × (i.chunked < 2 ^ 128 - 1) }
     ensures { result ≡ bytes.add_element k i v.now a b }
 {
     if a == b {
@@ -442,11 +442,12 @@ fn add_element(k: Element, i: ListInfo, v: &[u8], a: usize, b: usize) -> ListInf
 }
 
 /// The list value `v`, added to `info` (what earlier lines of the same field gave). The counts
-/// of `info` are at most 2^127, so that no count can overflow.
+/// are `u128` and those of `info` at most 2^127, so that no count can overflow: each scan adds
+/// at most |v| + 1 < 2^63, and `summarize` keeps them below |fs| · 2^63.
 pub fn scan_list(k: Element, info: ListInfo, v: &[u8]) -> ListInfo
-    requires { info.count ≤ 2 ^ 127 × info.chunked ≤ 2 ^ 127 }
+    requires { (info.count ≤ 2 ^ 127) × (info.chunked ≤ 2 ^ 127) }
     ensures { result ≡ bytes.scan_list k info v.now }
-    ensures bound { result.count ≤ info.count + length v.now + 1 × result.chunked ≤ info.chunked + length v.now + 1 }
+    ensures bound { (result.count ≤ info.count + length v.now + 1) × (result.chunked ≤ info.chunked + length v.now + 1) }
 {
     let n = v.len();
     let mut acc = info;
