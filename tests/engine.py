@@ -1,0 +1,121 @@
+"""The I3 engines' transition tables (PLAN §5), event by event: partial acknowledgements,
+k > n (Misuse), repeated and out-of-phase events, terminal absorption, the 500 fallback, early
+responses, client bytes before submit, EOF in each phase, and `open`'s refusals. Each wanted
+answer is written here from the tables. Where PLAN §5's table is silent (an acknowledgement or
+w=0 that leaves bytes queued), the wanted answer is the twin's (specs/Engine.antt `drained`,
+`client_written`): the step re-announces `Write` of what is left.
+
+Run: python3 -I tests/engine.py (from the repository root)."""
+
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from driver import AUTH, DATE, Tally, answers, fx, hx, request, response, trimmed  # noqa: E402
+from framing import error_response  # noqa: E402
+
+
+def main():
+    t = Tally("engine")
+    a, d = hx(AUTH), hx(DATE)
+    S = f"server {a} {d}"
+    G = request(b"GET", b"/health", [(b"Connection", b"close")])
+    HG = request(b"HEAD", b"/health", [(b"Connection", b"close")])
+    disp = f"{len(G)};dispatch.GET.{hx(b'/health')}.{fx(trimmed([(b'Connection', b'close')]))}.-"
+    hdisp = f"{len(HG)};dispatch.HEAD.{hx(b'/health')}.{fx(trimmed([(b'Connection', b'close')]))}.-"
+    rf = [(b"Date", DATE), (b"Content-Length", b"2"), (b"Connection", b"close")]
+    R = f"respond=200/{hx(b'OK')}/{fx(rf)}/{hx(b'ok')}"
+    RB = response(fields=rf, body=b"ok")
+    N = len(RB)
+    E400, E400H = error_response(400, 0), error_response(400, 1)
+    BAD = b"GET / HTTP/1.1\r\n\r\n"  # no Host: 400
+    POST = request(b"POST", b"/p", [(b"Content-Length", b"4")], b"abcd")
+    cases = [
+        # Server, Read: w=0 ignored, w>0 misuse; then Failed absorbs.
+        ("server Read: w=0, w=1, then absorbed", f"{S} w=0 w=1 eof in={hx(G)} {R} w=1 left",
+         f"0 0;fail.misuse;close 0 0 0 0 {hx(G)}"),
+        ("server Read []: eof closes; Closed absorbs", f"{S} eof in={hx(G)} {R} w=1 eof",
+         "0;close 0 0 0 0"),
+        ("server Read h: eof is truncated", f"{S} in=474554 eof w=1", "3;need 0;fail.broken-truncated;close 0"),
+        ("server Read: respond out of phase is ignored", f"{S} in=474554 {R} w=1",
+         "3;need 0 0;fail.misuse;close"),
+        ("server empty chunks and a split head", f"{S} in=- in={hx(G[:5])} in=- in={hx(G[5:])}",
+         f"0;need 5;need 0;need {disp.replace(str(len(G)), str(len(G) - 5), 1)}"),
+        ("server Body: eof is truncated", f"{S} in={hx(POST[:-1])} eof", f"{len(POST) - 1};need 0;fail.broken-truncated;close"),
+        ("server Body: w=1 is misuse", f"{S} in={hx(POST[:-1])} w=1 in=64", f"{len(POST) - 1};need 0;fail.misuse;close 0"),
+        ("server Dispatched: w=1 is misuse", f"{S} in={hx(G)} w=1 out", f"{disp} 0;fail.misuse;close -"),
+        # Server, the happy path with partial acknowledgements, then Closed absorbs.
+        ("server partial acknowledgements", f"{S} in={hx(G)} {R} out w=10 out w={N - 10} out w=1 in=41 eof {R}",
+         f"{disp} 0;write.{N} {hx(RB)} 0;write.{N - 10} {hx(RB[10:])} 0;close - 0 0 0 0"),
+        ("server Responding: k > n is misuse, queue discarded", f"{S} in={hx(G)} {R} w={N + 1} out eof",
+         f"{disp} 0;write.{N} 0;fail.misuse;close - 0"),
+        ("server Responding: k = n closes at once", f"{S} in={hx(G)} {R} w={N}", f"{disp} 0;write.{N} 0;close"),
+        ("server half-close: eof in Dispatched, the response is still sent", f"{S} in={hx(G)} eof {R} {R} in=41 eof w=0",
+         f"{disp} 0 0;write.{N} 0 0 0 0;write.{N}"),
+        ("server one response only", f"{S} in={hx(G)} {R} {R} out", f"{disp} 0;write.{N} 0 {hx(RB)}"),
+        ("server HEAD: the GET response's head", f"{S} in={hx(HG)} {R} out",
+         f"{hdisp} 0;write.{N - 2} {hx(RB[:-2])}"),
+        # Server, a refusal: partial acknowledgements and k > |q| in Failed.
+        ("server refusal, partial acks", f"{S} in={hx(BAD)} out w=5 out w={len(E400)} w=3 {R} eof in=41",
+         f"{len(BAD)};fail.refusal-400;write.{len(E400)} {hx(E400)} 0;write.{len(E400) - 5} {hx(E400[5:])} 0;close 0 0 0 0"),
+        ("server refusal of HEAD: no content", f"{S} in={hx(b'HEAD / HTTP/1.1' + bytes([13, 10, 13, 10]))} out",
+         f"19;fail.refusal-400;write.{len(E400H)} {hx(E400H)}"),
+        ("server refusal keeps the suffix", f"{S} in={hx(BAD + b'NEXT')} left",
+         f"{len(BAD)};fail.refusal-400;write.{len(E400)} {hx(b'NEXT')}"),
+        ("server refusal, w=0", f"{S} in={hx(BAD)} w=0 w={len(E400)}", f"{len(BAD)};fail.refusal-400;write.{len(E400)} 0;write.{len(E400)} 0;close"),
+        # Server: the 500 fallback (also in limits.py).
+        ("server 500 fallback", f"{S} in={hx(G)} respond=200/{hx(b'OK')}/-/- out",
+         f"{disp} 0;write.{len(error_response(500, 0))} {hx(error_response(500, 0))}"),
+        ("server 500 fallback for HEAD", f"{S} in={hx(HG)} respond=304/{hx(b'Not Modified')}/{fx(rf[:1] + rf[2:])}/- out",
+         f"{hdisp} 0;write.{len(error_response(500, 1))} {hx(error_response(500, 1))}"),
+        # Server open.
+        ("server open: upper-case authority", f"server {hx(b'Example.test:8443')} {d} eof", "unopened"),
+        ("server open: no port", f"server {hx(b'example.test')} {d} eof", "unopened"),
+        ("server open: six port digits", f"server {hx(b'example.test:844300')} {d} eof", "unopened"),
+        ("server open: date shape", f"server {a} {hx(b'yesterday')} eof", "unopened"),
+        ("server open: date one byte short", f"server {a} {hx(DATE[:-1])} eof", "unopened"),
+        ("server open: shortest authority", f"server {hx(b'a:1')} {d} eof", "0;close"),
+    ]
+    Q = request(b"GET", b"/", [(b"Connection", b"close")])
+    QH = request(b"HEAD", b"/", [(b"Connection", b"close")])
+    C = f"client {a}"
+    SUB = f"submit=GET/2f/{fx(trimmed([(b'Connection', b'close')]))}/-"
+    SUBH = f"submit=HEAD/2f/{fx(trimmed([(b'Connection', b'close')]))}/-"
+    OK = response(fields=[(b"Content-Length", b"5")], body=b"hello")
+    deliver = f"{len(OK)};deliver.200.4f4b.{fx([(b'Content-Length', b'5')])}.{hx(b'hello')};close"
+    cases += [
+        ("client Idle: empty input, w=0, eof, then Closed absorbs", f"{C} in=- w=0 eof {SUB} out", "0 0 0;close 0 -"),
+        ("client bytes before submit", f"{C} raw={hx(OK)} {SUB} out", "0;fail.broken-malformed;close 0 -"),
+        ("client Idle: w=1 is misuse", f"{C} w=1 {SUB}", "0;fail.misuse;close 0"),
+        ("client submit queues exactly the request", f"{C} {SUB} out", f"0;write.{len(Q)} {hx(Q)}"),
+        ("client partial acknowledgements, then k > |q|", f"{C} {SUB} w=5 out w={len(Q) - 5} out w=1 out",
+         f"0;write.{len(Q)} 0;write.{len(Q) - 5} {hx(Q[5:])} 0 - 0;fail.misuse;close -"),
+        ("client k > n at once", f"{C} {SUB} w={len(Q) + 1} out in={hx(OK)}", f"0;write.{len(Q)} 0;fail.misuse;close - 0"),
+        ("client one outstanding request", f"{C} {SUB} {SUBH} out", f"0;write.{len(Q)} 0 {hx(Q)}"),
+        ("client early response: before the request is written", f"{C} {SUB} in={hx(OK)} out w=1",
+         f"0;write.{len(Q)} {deliver} - 0"),
+        ("client response after the request is written", f"{C} {SUB} w={len(Q)} in={hx(OK)}", f"0;write.{len(Q)} 0 {deliver}"),
+        ("client EOF in Read", f"{C} {SUB} eof out", f"0;write.{len(Q)} 0;fail.broken-truncated;close -"),
+        ("client EOF in Read, some head", f"{C} {SUB} in={hx(OK[:7])} eof", f"0;write.{len(Q)} 7;need 0;fail.broken-truncated;close"),
+        ("client EOF in Body", f"{C} {SUB} in={hx(OK[:-1])} eof", f"0;write.{len(Q)} {len(OK) - 1};need 0;fail.broken-truncated;close"),
+        ("client Done absorbs", f"{C} {SUB} in={hx(OK)} eof in=41 w=1 {SUB} out",
+         f"0;write.{len(Q)} {deliver} 0 0 0 0 -"),
+        ("client failure discards the queue", f"{C} {SUB} in={hx(response(b'100', b'Continue'))} out eof w=1",
+         f"0;write.{len(Q)} {len(response(b'100', b'Continue'))};fail.broken-unsupported;close - 0 0"),
+        ("client unencodable: no Connection: close", f"{C} submit=GET/2f/{fx(trimmed([]))}/- out in={hx(OK)}",
+         "0;fail.unencodable;close - 0"),
+        ("client unencodable: Host not the authority", f"{C} submit=GET/2f/{fx([(b'Host', b'other.test:1'), (b'Connection', b'close')])}/-",
+         "0;fail.unencodable;close"),
+        ("client HEAD: complete at the head", f"{C} {SUBH} in={hx(OK)} left",
+         f"0;write.{len(QH)} {len(OK) - 5};deliver.200.4f4b.{fx([(b'Content-Length', b'5')])}.-;close {hx(b'hello')}"),
+        ("client open: upper case", f"client {hx(b'Example.test:8443')} eof", "unopened"),
+        ("client open: no port", f"client {hx(b'example.test')} eof", "unopened"),
+    ]
+    got = answers([line for _, line, _ in cases])
+    for (label, line, want), g in zip(cases, got):
+        t.check(label, want, g, line[:200])
+    t.done()
+
+
+if __name__ == "__main__":
+    main()
