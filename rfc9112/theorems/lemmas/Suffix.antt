@@ -1,0 +1,159 @@
+-- T-SUFFIX (PLAN §5): a completed message is its head, then exactly its body, and the outcome
+-- is that of its own bytes followed by anything at all: the bytes after it are the next
+-- message's, untouched.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, leb, length, ltb, min, take, drop, true, ℕ,
+    ◌&&◌, ◌||◌, ◌+◌, ◌-◌, ◌++◌, ◌∷◌, ◌<◌, ◌≤◌, ◌≡◌, ◌≢◌, ◌⊎◌, inl, inr
+from native.List use
+    length-append, length-drop, length-take, length-take_of_le, take-append-drop, take-take
+from native.Nat use min-eq_left
+from native.Bool use leb-eq-true_iff
+from std.Bool use false≢true
+from std.Path use ap, refl, sym, ◌∙◌
+from Rattle.rfc9112.specs.Bytes use head_end, slice
+from Rattle.rfc9112.specs.Message use
+    Field, GET, HeadFailed, HeadOk, HeadRefused, Method, ReqComplete, ReqHead, ReqIncomplete,
+    Refused, Request, RespComplete, RespFailed, RespHead, RespHeadOk, RespIncomplete, Response,
+    FieldsTooLarge, TooLarge, decide_request, decide_response, finish_request, finish_response,
+    head_prefix, parse_request, parse_response, request, request_head, response, response_head
+from Rattle.rfc9112theorems.specs.Lemmas.Defs use decided, resp_decided
+from Rattle.rfc9112theorems.specs.Lemmas.Stability use
+    cond-cases, complete_len, complete_req, head_end-bounds, head_end-prefix, is_complete,
+    request-complete-le, request-stable, resp_complete_len, resp_complete_resp, resp_is_complete,
+    response-complete-le, response-stable, slice-append
+
+-- ---- Inverting a completion.
+
+-- What `finish_request` completes with: a valid head, and the body the bytes after it.
+pub finish-inv : (x : List ℕ) (e : ℕ) (hd : ReqHead) (r : Request) (n : ℕ) → finish_request x e hd ≡ ReqComplete r n
+    → (m : Method) × (t : List ℕ) × (fs : List Field) × (cl : ℕ) × (hd ≡ HeadOk m t fs cl) × (e + cl ≤ length x)
+        × (request m t fs (slice x e (e + cl)) ≡ r) × (e + cl ≡ n)
+finish-inv x e (HeadRefused c) r n h = absurd (false≢true (ap is_complete h))
+finish-inv x e (HeadOk m t fs cl) r n h =
+    elim (cond-cases (leb (e + cl) (length x)) (ReqComplete (request m t fs (slice x e (e + cl))) (e + cl)) ReqIncomplete (ReqComplete r n) h) [
+      inl k ↦
+        (m, t, fs, cl, refl, (leb-eq-true_iff (e + cl) (length x)).0 k.0,
+         ap (complete_req (request GET [] [] [])) k.1, ap complete_len k.1)
+    | inr k ↦ absurd (false≢true (ap is_complete k.1)) ]
+
+decide-inv : (auth x : List ℕ) (o : Option ℕ) (r : Request) (n : ℕ) → decide_request auth x o ≡ ReqComplete r n
+    → (e : ℕ) × (o ≡ Some e) × (m : Method) × (t : List ℕ) × (fs : List Field) × (cl : ℕ)
+        × (request_head auth (take e x) e ≡ HeadOk m t fs cl) × (e + cl ≤ length x)
+        × (request m t fs (slice x e (e + cl)) ≡ r) × (e + cl ≡ n)
+decide-inv auth x None r n h =
+    elim (cond-cases (leb 8192 (length x)) (Refused FieldsTooLarge (head_prefix (take 8192 x))) ReqIncomplete (ReqComplete r n) h) [
+      inl k ↦ absurd (false≢true (ap is_complete k.1))
+    | inr k ↦ absurd (false≢true (ap is_complete k.1)) ]
+decide-inv auth x (Some e) r n h =
+    let i = finish-inv x e (request_head auth (take e x) e) r n h in
+    (e, refl, i.0, i.1, i.2, i.3, i.4, i.5, i.6, i.7)
+
+-- **A completion, inverted.** The head ends at e, the head's bytes read as a valid head with a
+-- body of cl bytes, and the request's body is the cl bytes after the head.
+pub request-complete-inv : (auth x : List ℕ) (r : Request) (n : ℕ) → parse_request auth x ≡ ReqComplete r n
+    → (e : ℕ) × (head_end x ≡ Some e) × (m : Method) × (t : List ℕ) × (fs : List Field) × (cl : ℕ)
+        × (request_head auth (take e x) e ≡ HeadOk m t fs cl) × (e + cl ≤ length x)
+        × (request m t fs (slice x e (e + cl)) ≡ r) × (e + cl ≡ n)
+request-complete-inv auth x r n h = decide-inv auth x (head_end x) r n h
+
+pub slice-length : (x : List ℕ) (a b : ℕ) → a ≤ b → b ≤ length x → length (slice x a b) ≡ b - a
+slice-length x a b ab bx =
+    let lt = length-take (b - a) (drop a x) in
+    let ld = length-drop a x in
+    omega
+
+-- The bytes of a completion alone complete the same way.
+pub request-complete-prefix : (auth x : List ℕ) (r : Request) (n : ℕ) → parse_request auth x ≡ ReqComplete r n
+    → parse_request auth (take n x) ≡ ReqComplete r n
+request-complete-prefix auth x r n h =
+    let i = request-complete-inv auth x r n h in
+    let nx : n ≤ length x = request-complete-le auth x r n h in
+    let ln : length (take n x) ≡ n = length-take_of_le n x nx in
+    let split : take n x ++ drop n x ≡ x = take-append-drop n x in
+    let he : head_end (take n x) ≡ Some i.0 =
+        head_end-prefix (take n x) (drop n x) i.0 (ap head_end split ∙ i.1) omega in
+    let tk : take i.0 (take n x) ≡ take i.0 x = take-take i.0 n x ∙ ap (λ k. take k x) (min-eq_left (omega only (i.7, i.9))) in
+    let sl : slice (take n x) i.0 (i.0 + i.5) ≡ slice x i.0 (i.0 + i.5) =
+        sym (slice-append (take n x) (drop n x) i.0 (i.0 + i.5) omega omega) ∙ ap (λ q. slice q i.0 (i.0 + i.5)) split in
+    ap (decide_request auth (take n x)) he
+      ∙ ap (λ q. finish_request (take n x) i.0 (request_head auth q i.0)) tk
+      ∙ ap (finish_request (take n x) i.0) i.6
+      ∙ rw ((leb-eq-true_iff (i.0 + i.5) (length (take n x))).1 omega, sl, i.8, i.9) refl
+
+-- **T-SUFFIX (requests).** A completion `ReqComplete r n` of x: the head ends at some e, the
+-- request takes n = e + |body| bytes, its body is x's bytes [e, n), and those n bytes followed
+-- by any bytes s complete the same way, so the adapter keeps exactly what follows.
+pub request-suffix : (auth x : List ℕ) (r : Request) (n : ℕ) → parse_request auth x ≡ ReqComplete r n
+    → (e : ℕ) × (head_end x ≡ Some e) × (n ≡ e + length r.body) × (r.body ≡ slice x e n)
+        × ((s : List ℕ) → parse_request auth (take n x ++ s) ≡ ReqComplete r n)
+request-suffix auth x r n h =
+    let i = request-complete-inv auth x r n h in
+    let body : r.body ≡ slice x i.0 n = sym (ap (λ q. q.body) i.8) ∙ ap (λ k. slice x i.0 k) i.9 in
+    let bl : length (slice x i.0 (i.0 + i.5)) ≡ i.0 + i.5 - i.0 = slice-length x i.0 (i.0 + i.5) omega i.7 in
+    let lb : length r.body ≡ i.5 = sym (ap (λ q. length q.body) i.8) ∙ bl ∙ omega in
+    let pre = request-complete-prefix auth x r n h in
+    (i.0, i.1, omega, body,
+     λ s. request-stable auth (take n x) s (ap decided pre) ∙ pre)
+
+-- ---- Responses.
+
+pub finish-resp-inv : (x : List ℕ) (e : ℕ) (hd : RespHead) (r : Response) (n : ℕ) → finish_response x e hd ≡ RespComplete r n
+    → (st : ℕ) × (reason : List ℕ) × (fs : List Field) × (cl : ℕ) × (hd ≡ RespHeadOk st reason fs cl) × (e + cl ≤ length x)
+        × (response st reason fs (slice x e (e + cl)) ≡ r) × (e + cl ≡ n)
+finish-resp-inv x e (HeadFailed f) r n h = absurd (false≢true (ap resp_is_complete h))
+finish-resp-inv x e (RespHeadOk st reason fs cl) r n h =
+    elim (cond-cases (leb (e + cl) (length x)) (RespComplete (response st reason fs (slice x e (e + cl))) (e + cl)) RespIncomplete (RespComplete r n) h) [
+      inl k ↦
+        (st, reason, fs, cl, refl, (leb-eq-true_iff (e + cl) (length x)).0 k.0,
+         ap (resp_complete_resp (response 0 [] [] [])) k.1, ap resp_complete_len k.1)
+    | inr k ↦ absurd (false≢true (ap resp_is_complete k.1)) ]
+
+decide-resp-inv : (m : Method) (x : List ℕ) (o : Option ℕ) (r : Response) (n : ℕ) → decide_response m x o ≡ RespComplete r n
+    → (e : ℕ) × (o ≡ Some e) × (st : ℕ) × (reason : List ℕ) × (fs : List Field) × (cl : ℕ)
+        × (response_head m (take e x) e ≡ RespHeadOk st reason fs cl) × (e + cl ≤ length x)
+        × (response st reason fs (slice x e (e + cl)) ≡ r) × (e + cl ≡ n)
+decide-resp-inv m x None r n h =
+    elim (cond-cases (leb 8192 (length x)) (RespFailed TooLarge) RespIncomplete (RespComplete r n) h) [
+      inl k ↦ absurd (false≢true (ap resp_is_complete k.1))
+    | inr k ↦ absurd (false≢true (ap resp_is_complete k.1)) ]
+decide-resp-inv m x (Some e) r n h =
+    let i = finish-resp-inv x e (response_head m (take e x) e) r n h in
+    (e, refl, i.0, i.1, i.2, i.3, i.4, i.5, i.6, i.7)
+
+pub response-complete-inv : (m : Method) (x : List ℕ) (r : Response) (n : ℕ) → parse_response m x ≡ RespComplete r n
+    → (e : ℕ) × (head_end x ≡ Some e) × (st : ℕ) × (reason : List ℕ) × (fs : List Field) × (cl : ℕ)
+        × (response_head m (take e x) e ≡ RespHeadOk st reason fs cl) × (e + cl ≤ length x)
+        × (response st reason fs (slice x e (e + cl)) ≡ r) × (e + cl ≡ n)
+response-complete-inv m x r n h = decide-resp-inv m x (head_end x) r n h
+
+pub response-complete-prefix : (m : Method) (x : List ℕ) (r : Response) (n : ℕ) → parse_response m x ≡ RespComplete r n
+    → parse_response m (take n x) ≡ RespComplete r n
+response-complete-prefix m x r n h =
+    let i = response-complete-inv m x r n h in
+    let nx : n ≤ length x = response-complete-le m x r n h in
+    let ln : length (take n x) ≡ n = length-take_of_le n x nx in
+    let split : take n x ++ drop n x ≡ x = take-append-drop n x in
+    let he : head_end (take n x) ≡ Some i.0 =
+        head_end-prefix (take n x) (drop n x) i.0 (ap head_end split ∙ i.1) omega in
+    let tk : take i.0 (take n x) ≡ take i.0 x = take-take i.0 n x ∙ ap (λ k. take k x) (min-eq_left (omega only (i.7, i.9))) in
+    let sl : slice (take n x) i.0 (i.0 + i.5) ≡ slice x i.0 (i.0 + i.5) =
+        sym (slice-append (take n x) (drop n x) i.0 (i.0 + i.5) omega omega) ∙ ap (λ q. slice q i.0 (i.0 + i.5)) split in
+    ap (decide_response m (take n x)) he
+      ∙ ap (λ q. finish_response (take n x) i.0 (response_head m q i.0)) tk
+      ∙ ap (finish_response (take n x) i.0) i.6
+      ∙ rw ((leb-eq-true_iff (i.0 + i.5) (length (take n x))).1 omega, sl, i.8, i.9) refl
+
+-- **T-SUFFIX (responses).** As for requests, for the method m of the outstanding request.
+pub response-suffix : (m : Method) (x : List ℕ) (r : Response) (n : ℕ) → parse_response m x ≡ RespComplete r n
+    → (e : ℕ) × (head_end x ≡ Some e) × (n ≡ e + length r.body) × (r.body ≡ slice x e n)
+        × ((s : List ℕ) → parse_response m (take n x ++ s) ≡ RespComplete r n)
+response-suffix m x r n h =
+    let i = response-complete-inv m x r n h in
+    let body : r.body ≡ slice x i.0 n = sym (ap (λ q. q.body) i.8) ∙ ap (λ k. slice x i.0 k) i.9 in
+    let bl : length (slice x i.0 (i.0 + i.5)) ≡ i.0 + i.5 - i.0 = slice-length x i.0 (i.0 + i.5) omega i.7 in
+    let lb : length r.body ≡ i.5 = sym (ap (λ q. length q.body) i.8) ∙ bl ∙ omega in
+    let pre = response-complete-prefix m x r n h in
+    (i.0, i.1, omega, body,
+     λ s. response-stable m (take n x) s (ap resp_decided pre) ∙ pre)

@@ -1,2 +1,3 @@
 pub mod Defs
 pub mod Stability
+pub mod Suffix
