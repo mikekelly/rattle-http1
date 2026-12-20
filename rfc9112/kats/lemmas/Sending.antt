@@ -8,8 +8,8 @@ from Rattle.rfc9112.specs.Bytes use OUTPUT_MAX
 from Rattle.rfc9112.specs.Message use
     BadRequest, ContentTooLarge, FieldsTooLarge, GET, HEAD, Malformed, NotImplemented, POST,
     ReqComplete, ReqIncomplete, ReqTruncated, Refused, RespComplete, RespFailed, RespIncomplete,
-    TooLarge, Truncated, UriTooLong, Unsupported, field, parse_request, parse_request_eof,
-    parse_response, parse_response_eof, request, response
+    TooLarge, Truncated, UriTooLong, Unsupported, connection_fields, end_to_end, field, parse_request,
+    parse_request_eof, parse_response, parse_response_eof, request, response
 from Rattle.rfc9112.specs.Encode use
     NotSendable, NoCapacity, encode_request, encode_response, error_message, error_response,
     request_send_ok, response_send_ok, serialize_request, serialize_response
@@ -17,7 +17,7 @@ from Rattle.rfc9112.specs.Engine use
     Close, Deliver, Dispatch, Fail, NeedInput, Refusal, Broken, SBody, SClosed, SDispatched, SEof,
     SFailed, SInput, SRead, SRespond, SResponding, SWritten, Write, client_new, client_step,
     CSubmit, CInput, CEof, CRead, CDone, CFailed, feed_client, feed_server, server, server_new,
-    server_step, step, server_open, client_open
+    server_step, step, server_open, client_open, Misuse, client, CWritten
 from std.Path use refl, ◌≡◌
 
 -- The I-2 health request encodes to exactly its bytes (a kernel-evaluated witness that it is sendable).
@@ -71,3 +71,12 @@ kat-encode-304 = refl
 pub kat-encode-wrong-cl : encode_response HEAD (response 200 [ 79, 75 ] [ field [ 68, 97, 116, 101 ] [ 83, 117, 110, 44, 32, 50, 48, 32, 68, 101, 99, 32, 50, 48, 50, 54, 32, 49, 54, 58, 48, 48, 58, 48, 48, 32, 71, 77, 84 ], field [ 67, 111, 110, 116, 101, 110, 116, 45, 76, 101, 110, 103, 116, 104 ] [ 51 ], field [ 67, 111, 110, 110, 101, 99, 116, 105, 111, 110 ] [ 99, 108, 111, 115, 101 ] ] [ 111, 107 ]) OUTPUT_MAX
     ≡ Err NotSendable
 kat-encode-wrong-cl = refl
+
+-- E5, E6 (W6): 304 is never sent, even with a Content-Length; Trailer is never sent.
+pub kat-encode-304-cl : encode_response GET (response 304 [ 78, 111, 116, 32, 77, 111, 100, 105, 102, 105, 101, 100 ] [ field [ 68, 97, 116, 101 ] [ 83, 117, 110, 44, 32, 50, 48, 32, 68, 101, 99, 32, 50, 48, 50, 54, 32, 49, 54, 58, 48, 48, 58, 48, 48, 32, 71, 77, 84 ], field [ 67, 111, 110, 116, 101, 110, 116, 45, 76, 101, 110, 103, 116, 104 ] [ 48 ], field [ 67, 111, 110, 110, 101, 99, 116, 105, 111, 110 ] [ 99, 108, 111, 115, 101 ] ] []) OUTPUT_MAX
+    ≡ Err NotSendable
+kat-encode-304-cl = refl
+
+pub kat-encode-trailer : encode_response GET (response 200 [ 79, 75 ] [ field [ 68, 97, 116, 101 ] [ 83, 117, 110, 44, 32, 50, 48, 32, 68, 101, 99, 32, 50, 48, 50, 54, 32, 49, 54, 58, 48, 48, 58, 48, 48, 32, 71, 77, 84 ], field [ 67, 111, 110, 116, 101, 110, 116, 45, 76, 101, 110, 103, 116, 104 ] [ 50 ], field [ 67, 111, 110, 110, 101, 99, 116, 105, 111, 110 ] [ 99, 108, 111, 115, 101 ], field [ 84, 114, 97, 105, 108, 101, 114 ] [ 88 ] ] [ 111, 107 ]) OUTPUT_MAX
+    ≡ Err NotSendable
+kat-encode-trailer = refl

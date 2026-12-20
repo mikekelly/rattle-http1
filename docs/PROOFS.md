@@ -136,6 +136,13 @@ one check. X18 is a control (a check that a KAT does exercise).
 
 ## Findings
 
+**Disposition (lead, 20 Dec 17:35 UTC).** Every suggested known answer below (33, including F1's
+two) was added to `tools/kats.py` and `rfc9112/kats/lemmas/` in the commit that follows this
+record; the crate now has 119 `refl` equations and builds green. W6 checked each one in a scratch
+edit against its plant before they were added; the plants were not re-run after the addition.
+F1's functions still have no implementation (PLAN M7, Open); their two known answers now check
+the twin's definitions.
+
 **F1 (neither).** `options`, `connection_specific`, `end_to_end` and `connection_fields`
 (Message.antt; REVIEWS B3 "Fixed in the twin") have no implementation, no known answer and no
 theorem: X16 and X17 build green everywhere. Until M7 implements them, a bug there reaches every

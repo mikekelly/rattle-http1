@@ -224,8 +224,8 @@ satisfy k ≤ n.
 | `Read h` | append bytes until the head ends or reaches 8,192; then as `Body`, or refuse (queue `error_response`, `[Fail (Refusal c), Write n]`, `Failed`), or `[NeedInput]`; consumed = bytes appended | h = [] → `Closed`, `[Close]`; else `Failed Truncated`, `[Fail Truncated, Close]` | ignored | k = 0 ignored; k > 0 → `Failed Misuse`, `[Fail Misuse, Close]` |
 | `Body …` | take min(cl − |b|, |buf|); complete → `Dispatched m`, `[Request r]`; else `[NeedInput]` | `Failed Truncated`, `[Fail Truncated, Close]` | ignored | as `Read` |
 | `Dispatched m` | ignored (consumed 0) | ignored (half-close; the response is still sent) | `encode_response m r OUTPUT_MAX` → queue it, else queue the 500; `Responding`, `[Write n]` | as `Read` |
-| `Responding` | ignored | ignored | ignored (one response) | k ≤ |q|: drop k; queue now empty → `Closed`, `[Close]`; k > |q| → `Failed Misuse`, queue discarded, `[Fail Misuse, Close]` |
-| `Failed f` (absorbing) | ignored | ignored | ignored | drop min(k, |q|) of the error response; `[Close]` when this empties a non-empty queue |
+| `Responding` | ignored | ignored | ignored (one response) | k ≤ |q|: drop k; queue now empty → `Closed`, `[Close]`, else `[Write (remaining)]`; k > |q| → `Failed Misuse`, queue discarded, `[Fail Misuse, Close]` |
+| `Failed f` (absorbing) | ignored | ignored | ignored | drop min(k, |q|) of the error response; `[Close]` when this empties a non-empty queue, `[Write (remaining)]` while bytes remain |
 | `Closed` (absorbing) | ignored | ignored | ignored | ignored |
 
 **Client transition table** (phases `Idle`, `Read m h`, `Body m st reason fs cl b`, `Done`,
@@ -234,7 +234,7 @@ satisfy k ≤ n.
 | Phase \ event | `Submit r` | `Input buf` | `Eof` | `Written k` |
 |---|---|---|---|---|
 | `Idle` | `encode_request auth r OUTPUT_MAX` → queue, `Read r.method []`, `[Write n]`; else `Failed Unencodable`, `[Fail Unencodable, Close]`, nothing queued | buf = [] ignored; else (bytes before any request) `Failed Malformed`, `[Fail Malformed, Close]` | `Closed`, `[Close]` | k = 0 ignored; else `Failed Misuse` |
-| `Read m h`, `Body …` | ignored (one outstanding request) | as the server with `parse_response m`; complete → `Done`, queue discarded, `[Response resp, Close]`; failure → `Failed f`, queue discarded, `[Fail f, Close]` | `Failed Truncated`, `[Fail Truncated, Close]` | k ≤ |q| drop k; else `Failed Misuse`, queue discarded |
+| `Read m h`, `Body …` | ignored (one outstanding request) | as the server with `parse_response m`; complete → `Done`, queue discarded, `[Response resp, Close]`; failure → `Failed f`, queue discarded, `[Fail f, Close]` | `Failed Truncated`, `[Fail Truncated, Close]` | k ≤ |q| drop k (`[Write (remaining)]` while bytes remain); else `Failed Misuse`, queue discarded |
 | `Done`, `Failed f`, `Closed` (absorbing) | ignored | ignored | ignored | ignored |
 
 **Theorems over the step twin (AnTT, `lemmas/`).** `feed s cs` runs `Input` events, each

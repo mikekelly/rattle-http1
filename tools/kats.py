@@ -40,8 +40,8 @@ from Rattle.rfc9112.specs.Bytes use OUTPUT_MAX
 from Rattle.rfc9112.specs.Message use
     BadRequest, ContentTooLarge, FieldsTooLarge, GET, HEAD, Malformed, NotImplemented, POST,
     ReqComplete, ReqIncomplete, ReqTruncated, Refused, RespComplete, RespFailed, RespIncomplete,
-    TooLarge, Truncated, UriTooLong, Unsupported, field, parse_request, parse_request_eof,
-    parse_response, parse_response_eof, request, response
+    TooLarge, Truncated, UriTooLong, Unsupported, connection_fields, end_to_end, field, parse_request,
+    parse_request_eof, parse_response, parse_response_eof, request, response
 from Rattle.rfc9112.specs.Encode use
     NotSendable, NoCapacity, encode_request, encode_response, error_message, error_response,
     request_send_ok, response_send_ok, serialize_request, serialize_response
@@ -49,7 +49,7 @@ from Rattle.rfc9112.specs.Engine use
     Close, Deliver, Dispatch, Fail, NeedInput, Refusal, Broken, SBody, SClosed, SDispatched, SEof,
     SFailed, SInput, SRead, SRespond, SResponding, SWritten, Write, client_new, client_step,
     CSubmit, CInput, CEof, CRead, CDone, CFailed, feed_client, feed_server, server, server_new,
-    server_step, step, server_open, client_open
+    server_step, step, server_open, client_open, Misuse, client, CWritten
 from std.Path use refl, ◌≡◌
 """
 
@@ -120,6 +120,39 @@ def request_kats():
     k("lowercase-method", head(method=b"get"), "Refused NotImplemented false", comment="Methods are case-sensitive: `get` is a valid unknown token.")
     k("empty-line-first", b"\r\n" + GET_HEALTH, "Refused BadRequest false", comment="A leading empty line is not skipped.")
     k("head-refused", head(b"X : y\r\n", method=b"HEAD"), "Refused BadRequest true", comment="A refusal of a HEAD request carries no content.")
+    # W6's mutation campaign (docs/PROOFS.md, "Findings"): known answers that close the twin's escapes.
+    cf = [(b"Connection", b"close, X-Foo"), (b"TE", b"trailers"), (b"x-foo", b"1"), (b"Keep-Alive", b"5"), (b"Accept", b"*/*")]
+    out.append("-- F1: Connection options nominate fields; TE and Keep-Alive are connection-specific.")
+    out.append(f"pub kat-end-to-end : end_to_end {FS(cf)}\n    ≡ {FS(cf[4:])}\nkat-end-to-end = refl\n")
+    out.append(f"pub kat-connection-fields : connection_fields {FS(cf)}\n    ≡ {FS(cf[:4])}\nkat-connection-fields = refl\n")
+
+    def pad(total, method=b"GET"):
+        n = total - len(head(b"X: \r\nX: \r\nX: \r\n", method=method))
+        a, b = n - 2 * (n // 3), n // 3
+        return (head(b"X: " + b"a" * a + b"\r\nX: " + b"a" * b + b"\r\nX: " + b"a" * b + b"\r\n", method=method),
+                [(b"X", b"a" * a), (b"X", b"a" * b), (b"X", b"a" * b)])
+    p, xs = pad(8192)
+    k("head-max", p, f"ReqComplete {req('GET', b'/', [(b'Host', AUTH)] + xs, b'')} 8192", comment="E2: a head of exactly HEAD_MAX bytes.")
+    k("head-over", pad(8193)[0], "Refused FieldsTooLarge false")
+    k("head-noend", pad(8193)[0][:8192], "Refused FieldsTooLarge false")
+    k("head-noend-head", pad(8193, b"HEAD")[0][:8192], "Refused FieldsTooLarge true")
+    k("te-chunked-gzip", head(b"Transfer-Encoding: chunked, gzip\r\n"), "Refused BadRequest false", comment="E3: chunked present but not last.")
+    H, t, v = [(b"Host", AUTH)], b"/" + b"a" * 2047, b"a" * 4093
+    k("target-max", head(target=t), f"ReqComplete {req('GET', t, H, b'')} {len(head(target=t))}", comment="E7: each limit on both sides.")
+    k("target-over", head(target=t + b"a"), "Refused UriTooLong false")
+    k("line-max", head(method=b"M" * 42, target=t), "Refused NotImplemented false")
+    k("line-over", head(method=b"M" * 43, target=t), "Refused BadRequest false")
+    fl = head(b"X: " + v + b"\r\n")
+    k("field-line-max", fl, f"ReqComplete {req('GET', b'/', H + [(b'X', v)], b'')} {len(fl)}")
+    k("field-line-over", head(b"X: " + v + b"a\r\n"), "Refused FieldsTooLarge false")
+    fm = head(b"X: a\r\n" * 31)
+    k("fields-max", fm, f"ReqComplete {req('GET', b'/', H + [(b'X', b'a')] * 31, b'')} {len(fm)}")
+    k("fields-over", head(b"X: a\r\n" * 32), "Refused FieldsTooLarge false")
+    k("target-and-line-over", head(method=b"M" * 40, target=b"/" + b"a" * 2060), "Refused UriTooLong false", comment="E8: two faults, decided by row order.")
+    k("http10-bad-field", head(b"X : y\r\n", version=b"HTTP/1.0"), "Refused BadRequest false")
+    k("absolute-cl-big", head(b"Content-Length: 65537\r\n", method=b"POST", target=b"http://example.test:8443/x"), "Refused NotImplemented false")
+    k("connect-no-port", head(method=b"CONNECT", target=b"example.test:"), "Refused BadRequest false", comment="E9.")
+    k("upgrade-bad", head(b"Upgrade: a/\r\n"), "Refused BadRequest false")
     return out
 
 
@@ -157,6 +190,18 @@ def response_kats():
     k("big-cl", "GET", b"HTTP/1.1 200 OK\r\nContent-Length: 65537\r\n\r\n", "RespFailed TooLarge")
     bh = b"HTTP/1.1 200 OK\r\nContent-Length: 65537\r\n\r\n"
     k("big-cl-head", "HEAD", bh, f"RespComplete {resp(200, b'OK', [(b'Content-Length', b'65537')], b'')} {len(bh)}")
+    # W6's mutation campaign (docs/PROOFS.md, "Findings").
+    k("200-short", "GET", ok[:-1], "RespIncomplete", comment="E1: one body byte short.")
+    k("200-short-eof", "GET", ok[:-1], "RespFailed Truncated", eof=True)
+    k("chunked-gzip", "GET", b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, gzip\r\n\r\n", "RespFailed Malformed", comment="E3.")
+    r = b"a" * 499
+    sm = b"HTTP/1.1 200 " + r + b"\r\nContent-Length: 0\r\n\r\n"
+    k("status-line-max", "GET", sm, f"RespComplete {resp(200, r, [(b'Content-Length', b'0')], b'')} {len(sm)}", comment="E7.")
+    k("status-line-over", "GET", b"HTTP/1.1 200 " + r + b"a\r\nContent-Length: 0\r\n\r\n", "RespFailed TooLarge")
+    k("head-chunked", "HEAD", b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n", "RespFailed Unsupported", comment="E8.")
+    k("status-line-over-http10", "GET", b"HTTP/1.0 200 " + r + b"a\r\nContent-Length: 0\r\n\r\n", "RespFailed TooLarge")
+    k("connection-bad", "GET", b"HTTP/1.1 200 OK\r\nConnection: close, @\r\nContent-Length: 0\r\n\r\n", "RespFailed Malformed", comment="E9.")
+    k("204-te", "GET", b"HTTP/1.1 204 No Content\r\nTransfer-Encoding: chunked\r\n\r\n", "RespFailed Malformed")
     return out
 
 
@@ -190,6 +235,11 @@ def sending_kats():
     rbad = resp(200, b"OK", [(b"Date", DATE), (b"Content-Length", b"3"), (b"Connection", b"close")], b"ok")
     out.append("-- A Content-Length that is not the body's length.")
     out.append(f"pub kat-encode-wrong-cl : encode_response HEAD {rbad} OUTPUT_MAX\n    ≡ Err NotSendable\nkat-encode-wrong-cl = refl\n")
+    r304cl = resp(304, b"Not Modified", [(b"Date", DATE), (b"Content-Length", b"0"), (b"Connection", b"close")], b"")
+    out.append("-- E5, E6 (W6): 304 is never sent, even with a Content-Length; Trailer is never sent.")
+    out.append(f"pub kat-encode-304-cl : encode_response GET {r304cl} OUTPUT_MAX\n    ≡ Err NotSendable\nkat-encode-304-cl = refl\n")
+    rtr = resp(200, b"OK", hf + [(b"Trailer", b"X")], b"ok")
+    out.append(f"pub kat-encode-trailer : encode_response GET {rtr} OUTPUT_MAX\n    ≡ Err NotSendable\nkat-encode-trailer = refl\n")
     return out
 
 
@@ -220,6 +270,11 @@ def engine_kats():
     out.append(f"pub kat-client-submit : (client_step (client_new {L(AUTH)}) (CSubmit {HEALTH})).1 ≡ step 0 [ Write {len(GET_HEALTH)} ]\nkat-client-submit = refl\n")
     out.append(f"pub kat-client-feed : (feed_client {cli} [] [ {L(ok[:20])}, {L(ok[20:])} ]).actions\n"
                f"    ≡ [ NeedInput, Deliver {resp(200, b'OK', okf, b'hello')}, Close ]\nkat-client-feed = refl\n")
+    out.append("-- E4 (W6): acknowledging more than the exposed queue is the adapter's misuse.")
+    out.append(f"pub kat-server-written-over : server_step (server {L(AUTH)} {L(DATE)} SResponding [ 1, 2, 3 ]) (SWritten 4)\n"
+               f"    ≡ (server {L(AUTH)} {L(DATE)} (SFailed Misuse) [], step 0 [ Fail Misuse, Close ])\nkat-server-written-over = refl\n")
+    out.append(f"pub kat-client-written-over : client_step (client {L(AUTH)} (CRead GET []) [ 1, 2, 3 ]) (CWritten 4)\n"
+               f"    ≡ (client {L(AUTH)} (CFailed Misuse) [], step 0 [ Fail Misuse, Close ])\nkat-client-written-over = refl\n")
     out.append("-- Opening: a well-formed authority and date; anything else is refused.")
     out.append(f"pub kat-open : server_open {L(AUTH)} {L(DATE)} ≡ Some {srv}\nkat-open = refl\n")
     out.append(f"pub kat-open-upper : server_open {L(b'Example.test:8443')} {L(DATE)} ≡ None\nkat-open-upper = refl\n")
