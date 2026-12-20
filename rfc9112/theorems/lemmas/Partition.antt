@@ -1,0 +1,33 @@
+-- T-PART (I3, PLAN §5): however a stream is cut into Input events, the server ends as it does
+-- on one Input of the whole stream: the same state, the same actions other than NeedInput, the
+-- same consumption and the same bytes left; so an Eof afterwards also does the same.
+
+from RattleGenerated.Prelude use List, [], drop, ℕ, ◌++◌, ◌∷◌, ◌≡◌
+from std.List use append-nil
+from std.Path use ap, refl, sym, ◌∙◌
+from Rattle.rfc9112.specs.Message use parse_request
+from Rattle.rfc9112.specs.Engine use SEof, feed_server, server_new, server_step
+from Rattle.rfc9112theorems.specs.Lemmas.Defs use acts_of, concat
+from Rattle.rfc9112theorems.specs.Lemmas.Agree use server-agree, server_acts, server_after, server_consumed
+
+-- **T-PART (server).** Chunks cs, against the one chunk `concat cs`.
+pub server-partition : (auth date : List ℕ) (cs : List (List ℕ))
+    → ((feed_server (server_new auth date) [] cs).state ≡ (feed_server (server_new auth date) [] [ concat cs ]).state)
+      × (acts_of (feed_server (server_new auth date) [] cs).actions ≡ acts_of (feed_server (server_new auth date) [] [ concat cs ]).actions)
+      × ((feed_server (server_new auth date) [] cs).consumed ≡ (feed_server (server_new auth date) [] [ concat cs ]).consumed)
+      × ((feed_server (server_new auth date) [] cs).left ≡ (feed_server (server_new auth date) [] [ concat cs ]).left)
+      × (server_step (feed_server (server_new auth date) [] cs).state SEof
+           ≡ server_step (feed_server (server_new auth date) [] [ concat cs ]).state SEof)
+server-partition auth date cs =
+    let a = server-agree auth date cs in
+    let b = server-agree auth date [ concat cs ] in
+    let one : concat [ concat cs ] ≡ concat cs = append-nil (concat cs) in
+    let st : (feed_server (server_new auth date) [] cs).state ≡ (feed_server (server_new auth date) [] [ concat cs ]).state =
+        a.0 ∙ sym (b.0 ∙ ap (server_after auth date) one) in
+    let n : (feed_server (server_new auth date) [] cs).consumed ≡ (feed_server (server_new auth date) [] [ concat cs ]).consumed =
+        a.2 ∙ sym (b.2 ∙ ap (λ w. server_consumed w (parse_request auth w)) one) in
+    (st,
+     a.1 ∙ sym (b.1 ∙ ap (λ w. server_acts date (parse_request auth w)) one),
+     n,
+     a.3 ∙ ap (λ k. drop k (concat cs)) n ∙ sym (b.3 ∙ ap (λ w. drop (feed_server (server_new auth date) [] [ concat cs ]).consumed w) one),
+     ap (λ s. server_step s SEof) st)
