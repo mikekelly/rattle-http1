@@ -13,7 +13,7 @@ by Astra 6.3 (E-R1). The known answers (`rfc9112/kats/`) pin each row.
 |---|---|---|---|
 | 9112 §2.1 | message = start-line CRLF *(field-line CRLF) CRLF [message-body] | `head_end`: the first CR LF CR LF; lines cut at each CRLF (`find_crlf`, `fields_n`) | `get`, `get-cut` |
 | 9112 §2.2 | a recipient MAY recognise a bare LF as a line terminator | **Not taken**: only CRLF ends a line; a head delimited by bare LF never ends (431 at 8,192 bytes, Truncated at EOF) | `bare-lf` |
-| 9112 §2.2 | a bare CR MUST be treated as invalid or replaced by SP | Invalid: CR is in no class that a line's parts accept | `ctl-value` |
+| 9112 §2.2 | a bare CR MUST be treated as invalid or replaced by SP | Invalid: CR is in no class that a line's parts accept (`ctl-value` pins the class with 0x01; `tests/scans.py` checks CR and LF in every class) | `ctl-value` |
 | 9112 §2.2 | a server SHOULD ignore at least one empty line before the request-line | **Not taken** (D-H4): the empty request line is 400 | `empty-line-first` |
 | 9112 §2.2, §5.2 | whitespace between the start-line and the first field: reject or consume | Rejected (400 / Malformed), as obs-fold | `obs-fold` |
 | 9112 §2.3 | HTTP-version = "HTTP/" DIGIT "." DIGIT, case-sensitive | `version_ok` | `bad-version` |
@@ -39,12 +39,17 @@ by Astra 6.3 (E-R1). The known answers (`rfc9112/kats/`) pin each row.
 
 | RFC | What it says | The twin | KATs |
 |---|---|---|---|
-| 9112 §6.1 | Transfer-Encoding with Content-Length: a server MAY reject (400) and MUST close | 400 / Malformed | `te-cl` |
+| 9112 §6.1 | Transfer-Encoding with Content-Length: a server MAY reject (400) and MUST close | 400 / Malformed | `te-cl`, `te-gzip-cl` |
+| 9112 §6.1 | a server MUST NOT send Transfer-Encoding in 1xx or 204 | a 204 with Transfer-Encoding is Malformed at the client | `204-te` |
+| 9112 §6.3 rule 4 (responses) | a response whose final coding is not chunked is delimited by closure | the client: a syntactically valid coding list is Unsupported (D-H3: close-delimited and chunked both refused); an invalid list is Malformed | `chunked`, `chunked-gzip`, `te-gzip`, `te-invalid` |
+| 9110 §10.1.4 | TE (the request field) is not Transfer-Encoding; it is connection-specific | received: an ordinary, connection-specific field; sent: refused (no TE, no Trailer in what E sends) | `req-te-trailers`, `te-response` |
+| 9110 §6.6.2 | Trailer announces trailer fields (chunked only) | received: an ordinary field (no trailers can follow without chunked); sent: refused | `encode-trailer`, `req-trailer` |
 | 9112 §6.3 rule 4 | a request whose final transfer coding is not chunked: MUST 400 | the Transfer-Encoding list parsed across lines: chunked last and once → 501 (D-H2), otherwise 400; parameterised codings 400 (D-H5) | `te-chunked`, `te-gzip-chunked`, `te-gzip`, `te-chunked-gzip`, `te-chunked-twice` |
 | 9110 §8.6 | Content-Length = 1*DIGIT; identical repeats or lists MAY be accepted | **Strict**: one line, 1*DIGIT, leading zeros allowed; repeats and lists 400 / Malformed | `cl-list`, `cl-twice`, `cl-max-head` |
 | 9110 §8.6 | a server MUST NOT send Content-Length in 1xx or 204 | a 204 with Content-Length or Transfer-Encoding is Malformed at the client | `204-cl`, `204-te` |
 | 9112 §6.3 rule 1 | HEAD responses, 1xx, 204 and 304 end after the head | `response_checks`: body length 0 for HEAD, 204, 304 whatever the fields say; 1xx refused | `head`, `204`, `304`, `big-cl-head`, `head-chunked` |
 | 9112 §6.3 rule 7 | a request with neither is of length 0 | `body_length` 0 | `get` |
+| 9110 §9.3.1–2 | content in a GET or HEAD request has no defined semantics; senders SHOULD NOT send it | received: framed by Content-Length and accepted (the application may ignore it) | `post` (framing), `tests/fixtures.py` |
 | 9112 §6.3 rule 8 | a response with neither is close-delimited | **Deviation D-H3**: Unsupported | `no-cl` |
 | 9112 §8 | incomplete messages | `eof_request`, `eof_response`: an incomplete outcome is Truncated at EOF, never complete | `get-cut-eof`, `post-short-eof`, `200-cut-eof` |
 | 9110 §10.1.1, §7.8, §7.6.1 | Expect, Upgrade, Connection lists | elements must be tokens (Upgrade `token ["/" token]`) else 400; Expect and Upgrade present → 501 (D-H2); parameterised expectations 400 (D-H5) | `expect`, `expect-bad`, `upgrade`, `upgrade-bad`, `connection-bad` |
@@ -54,8 +59,10 @@ by Astra 6.3 (E-R1). The known answers (`rfc9112/kats/`) pin each row.
 
 | RFC | What it says | The twin | KATs |
 |---|---|---|---|
-| 9110 §6.6.1 | an origin with a clock MUST send Date in 2xx–4xx | every response E sends has exactly one IMF-fixdate-shaped Date (CR-1, E-CR1: E's own error responses use the date given at `open`) | `error-400`, `encode-200` |
+| 9110 §6.6.1, §5.6.7 | an origin with a clock MUST send Date in 2xx–4xx; IMF-fixdate = day-name `,` SP date1 SP time-of-day SP GMT, names case-sensitive | every response E sends has exactly one Date of that shape (names enumerated; calendar validity and the clock are F's); E's own error responses use the date given at `open` (CR-1, E-CR1) | `error-400`, `encode-200`, `open-date-*` |
 | 9110 §9.3.2 | a server MUST NOT send content in a HEAD response | `serialize_response HEAD` writes the head only, keeping the GET form's Content-Length | `error-400-head`, `encode-200-head`, `encode-wrong-cl` |
 | 9110 §15.5.6 | a 405 MUST carry Allow | refused by `response_send_ok` without Allow | `encode-405-no-allow` |
-| 9110 §15.3.5–6 | no content in 204 or 205 | required empty | — |
-| PROFILE | no 304; Connection: close both ways; no TE/Upgrade/Expect/Trailer sent | `response_send_ok`, `request_send_ok` | `encode-304`, `encode-304-cl`, `encode-trailer`, `encode-no-close` |
+| 9110 §15.3.5–6 | no content in 204 or 205 (a sender requirement) | sent: 204 empty with no Content-Length, 205 empty with `Content-Length: 0`; received: a 205 is framed by its Content-Length like any response (no extra recipient rule) | `204`, `204-cl0`, `205`, `205-head`, `205-cl1`, `205-head-cl1` |
+| PROFILE | no 304; Connection: close both ways (requests: every Connection line is `close`); no Transfer-Encoding, TE, Upgrade, Expect or Trailer sent; a representation ≤ 65,536 with its exact Content-Length (for HEAD too) | `response_send_ok`, `request_send_ok` | `encode-304`, `encode-304-cl`, `encode-trailer`, `encode-no-close`, `req-connection-host`, `head-body-over` |
+| PROFILE | the client's limits: status line 512, head 8,192, field line 4,096, 32 fields, body 65,536; output 73,728 both ways | `status_line`, `fields_n`, `head_end`, `response_checks`, `encode_*` | `status-line-*`, `big-cl`, `tests/limits.py` |
+| PLAN §1 | the configured authority: `host ":" port`, host lower-case letters, digits, `-`, `.`, at most 253 bytes, 1–5 port digits | `auth_shape`, checked by `Server::open` / `Client::open` | `open-host-over`, `open-noport` |

@@ -243,3 +243,26 @@ X7, X9, X10, X13 text only), 15 are refused only by the implementation proof (T9
 T14, T15, X1–X6, X8, X11, X12, X15), and 2 by nothing (F1). The theorem lemmas that fail under
 X14 and X19 were not each classified as statement or text; X19 changes the parse and step twins
 alike, so its failures are probably text only.
+
+## Later plants (after this campaign)
+
+Each change made after the campaign carried its own plants, applied to the working tree, built
+in full, then restored (reported by the worker who made the change; not rerun by W6):
+
+| Change | Bug | Caught by |
+|---|---|---|
+| `http1_fields` (W7) | `te` removed from the fixed connection-specific names | proof: `connection_specific` goal `returns` |
+| `http1_fields` (W7) | Connection options compared case-sensitively | proof: `same_lower` goal `returns-then-c-y` |
+| T-BOUND (W8) | E's error response bound lowered to 100 bytes | proof: `error-small-test` |
+| E-R2 B1 (WA) | impl: `r.body.len() <= 65536` dropped | proof: `response_ok_on` |
+| E-R2 B1 (WA) | twin: `leb (length r.body) BODY_MAX` dropped | KATs `head-body-over`, `head-body-over-cl` |
+| E-R2 S2 (WA) | twin: only-`close` Connection lines made trivial | KAT `req-connection-host` |
+| E-R2 S2 (WA) | impl: `connections == closes` dropped | proof: `request_ok_on` |
+| E-R2 S4 (WA) | twin: response coding back to "chunked last and once" | KATs `chunked-gzip`, `te-gzip`, `te-chunked-twice`, `te-gzip-head` |
+| E-R2 S5 (WA) | twin: host ≤ 253 dropped | KAT `open-host-over` |
+| E-R2 S1 (WA) | twin: date names back to any letters | KATs `open-date-names`, `-day-case`, `-month-case`, `-day`, `-month` |
+| E-R2 S1 (WA) | impl: `day_name` also accepts `Jan` | proof: `day_name` |
+| E-R2 S2 (WA) | twin: TE removed from the forbidden names | KATs `te-response`, `req-te-trailers`, `req-te-chunked` |
+| E-R2 S2 (WA) | twin: the request forbidden-field check dropped | KATs `req-trailer`, `req-te-trailers`, `req-te-chunked` |
+| E-R2 B1 (WA) | twin: 205's empty-body conjunct dropped | KAT `205-cl1` |
+| E-R2 B3/B4 (WB) | a false lemma in `Events.antt`; a wrong state in `client-mixed` | the theorem crate refuses both |

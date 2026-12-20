@@ -53,3 +53,37 @@ at hand-off covers it.
   request for owner agreement.
 - **F-CR4.** `slice-lock` now closes fd 9 for the command. E's `tools/b` keeps its own lock
   handling (with `9>&-`), which stays harmless.
+
+## E-R2: Astra 6.3 (high), conformance review of rattle-http1 at `f9e240f`
+
+**What was reviewed.** `rattle-http1@f9e240f` (clean tree) against PROFILE revision 5, INTERFACES
+I3 with CR-1, WORKSTREAMS E, CONVENTIONS, THEOREM I-2, PLAN revision 2 and E-R1. **The run:**
+`/home/ubuntu/code/rattle/logs/astra-http1-conformance/` (`question.md`, `events.jsonl`,
+`verdict.md`), read-only `codex exec`, 20 Dec 17:36–17:40 UTC. Astra made no changes; it ran the
+existing driver (five test files and 146 in-memory differential checks passed; loopback was
+blocked by its sandbox) and did not rerun AnTT.
+
+**Verdict:** "Not conformant for phase-1 sign-off at `f9e240f`": four blocking items (B1–B4). "The
+core request framing, incremental ownership strategy, suffix preservation and Input partition
+results are sound on review." **Disposition:** every blocking item fixed and proved on `main`
+(commits `8e7166b`, `9281c84`, `07bd345`, `03c2343`, `0837a38`); no second Astra pass.
+
+| # | Finding | Disposition |
+|---|---|---|
+| B1 | A HEAD response could carry a wrong Content-Length (representation > 65,536; 205 with CL 1) | **Fixed** (`9281c84`). `response_send_ok` requires `|body| ≤ BODY_MAX` before the capped comparison, and 205 an empty body with exactly one `Content-Length: 0`. Known answers at 65,536/65,537 and for 205; executable tests in `limits.py`, `scans.py`. Plants A, B, K refused. |
+| B2 | The theorem crate was private and not linked by the driver | **Fixed** (`8e7166b`). `rfc9112theorems` and `rfc9112kats` are public and dependencies of `//cli:http1cli`, whose verdict checks them; README names the import paths for F. |
+| B3 | Errors-never-dispatch covered only Input events | **Fixed** (`Events.antt`, `AfterFail.antt`, `Open.antt`): no EOF, respond, acknowledgement or submit step dispatches or delivers; failed and finished phases absorb every event; nothing after a `Fail`; for any event list from `server_new`, at most one Dispatch, of the request that the consumed bytes parse to (client likewise). Completeness holds for Input feeds only (EOF or misuse can precede completion), stated in README. |
+| B4 | No checked bridge from submission to delivery (I-2) | **Fixed** (`Association.antt`, `Mixed.antt`): a successful submit from `client_new` queues exactly `serialize_request r` with phase `CRead r.method`; legal acknowledgements preserve it; then Deliver q iff `parse_response r.method` of the consumed bytes completes with q, exactly once, also with acknowledgements interleaved. |
+| S1 | Date shape accepted any letters | **Fixed** (`9281c84`): day and month names enumerated, case-sensitive (RFC 9110 §5.6.7); calendar validity and the clock are F's (README "not claimed"). |
+| S2 | Outgoing requests could carry TE, Trailer, other Connection options | **Fixed** for requests (`9281c84`): `TE` and `Trailer` forbidden both ways; every request Connection line must be `close`. Responses still may carry other Connection options (README "not claimed"). |
+| S3 | Connection separation only in the twin | **Fixed**: `http1_fields` (W7, `8904909`) proved equal to the twin; driver command and `tests/connection.py`. |
+| S4 | The client called a valid non-chunked Transfer-Encoding Malformed | **Fixed** (`9281c84`): for responses a syntactically valid coding list is Unsupported (D-H3), an invalid one Malformed; request dispositions unchanged. |
+| S5 | No hostname bound in `auth_shape` | **Fixed** (`9281c84`): host ≤ 253 bytes; T-BOUND proved for every reachable state (`Bound.antt`, W8), including the date. |
+| S6 | E's 431 status line is 44 bytes, PROFILE says "< 40" | **Change request E-CR4** (rattle-http `a70bb7c`): "< 48" proposed; the 512 limit is respected. |
+| S7 | Claims table statuses | **Fixed** in README: the twin's review attributed per review; KATs as proved equations; 400/501 split **Reviewed** with the no-dispatch implication proved; Connection separation **Proved**; cost moved to "not claimed"; the open serializability row names its first goal; mutation counts moved out of the table; "What is not claimed" expanded (raw serializers, date semantics, trace completeness, response Connection options). |
+| S8 | Production output boundary untested | **Fixed** (`07bd345`): 73,728 / 73,729 both ways in `limits.py`. |
+| S9 | SPEC-REVIEW omissions | **Fixed** in `docs/SPEC-REVIEW.md` (client transfer coding, §6.1 for 204 TE, TE versus Transfer-Encoding, Trailer, Date §5.6.7, GET/HEAD request content, 205 at sender and recipient, the client's limits, the authority shape, bare CR's known answer). |
+| N1–N2 | Request twin and Models faithful | No action; README notes `scan_list`'s public `requires` and the raw serializers. |
+| N3 | NeedInput placement not characterised | **Proved** (`NeedInput.antt`): exactly one `NeedInput` per Input step before the decision. |
+| N4 | The paper step's adapter invariant; early delivery | README states the invariant; `Mixed.antt` covers interleaved acknowledgements and states that delivery discards unsent request bytes (F should drain the request before relying on it). |
+| N5 | Evidence corrections | **Fixed**: a response with a 22,298-byte body; `%` tested in the URI classes; every E error response sendable for GET and HEAD (12 known answers), 204 and 405 witnesses. |

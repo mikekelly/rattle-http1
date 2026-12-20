@@ -1,7 +1,9 @@
 # Workstream E: plan
 
 20 December 2026, **revision 2** (after Astra's plan review of revision 1, `9eef202`;
-docs/REVIEWS.md E-R1). Workstream E of the rattle-cat / rattle-http programme: the bounded
+docs/REVIEWS.md E-R1), **with the amendments of the conformance review E-R2** (marked "E-R2"):
+the client's Transfer-Encoding classification, 205, the outgoing field rules, date names and the
+authority bound. Workstream E of the rattle-cat / rattle-http programme: the bounded
 HTTP/1.1 request and response profile of `rattle-http/docs/PROFILE.md` (revision 4), as an AnTT
 twin, proved Rattle parsers and serializers, and the client and server I3 engines
 (`rattle-http/docs/INTERFACES.md` I3). Repository `~/code/rattle-http1`, Bazel module
@@ -38,8 +40,9 @@ one more for a worker worktree, expunged at handoff.
 that `Host` must equal and (server) the connection's IMF-fixdate. F builds `auth` from its
 `DnsName` and port, so E needs no `rattle_http_shared` dependency (no I0 change). `new` refuses
 (returns `None`) unless `auth` is `host ":" port` over lower-case letters, digits, `-` and `.`,
-with 1–5 port digits, and `date` has the IMF-fixdate shape (29 bytes, RFC 9110 §5.6.7: day-name
-`, ` 2DIGIT SP month SP 4DIGIT SP 2DIGIT `:` 2DIGIT `:` 2DIGIT ` GMT`). The value of the date is
+the host at most 253 bytes (E-R2 S5), with 1–5 port digits, and `date` has the IMF-fixdate shape
+(29 bytes, RFC 9110 §5.6.7: day-name `Mon`…`Sun` (E-R2 S1) `, ` 2DIGIT SP month `Jan`…`Dec` SP
+4DIGIT SP 2DIGIT `:` 2DIGIT `:` 2DIGIT ` GMT`). The value of the date is
 F's (A-CLK).
 
 ## 2. The message model (twin `specs/Message.antt`)
@@ -149,8 +152,8 @@ for HEAD, 1xx, 204 and 304):
 | 4 | version ≠ `HTTP/1.1` (strict) | `Unsupported` |
 | 5 | code < 100 or > 599 → `Malformed` (RFC 9110 §15); 1xx → `Unsupported` (D-H3) | as stated |
 | 6 | field lines as server row 5 (obs-fold refused: E-2) | `TooLarge` / `Malformed` |
-| 7 | `Content-Length` with `Transfer-Encoding`; repeated or non-`1*DIGIT` `Content-Length`; invalid `Transfer-Encoding` or `Connection` list; `204` with `Content-Length` or `Transfer-Encoding` (RFC 9110 §8.6, RFC 9112 §6.1) | `Malformed` |
-| 8 | `Transfer-Encoding` present | `Unsupported` |
+| 7 | `Content-Length` with `Transfer-Encoding`; repeated or non-`1*DIGIT` `Content-Length`; a `Transfer-Encoding` or `Connection` list with a non-token element; `204` with `Content-Length` or `Transfer-Encoding` (RFC 9110 §8.6, RFC 9112 §6.1) | `Malformed` |
+| 8 | `Transfer-Encoding` present (a valid list, whatever its last coding: E-R2 S4) | `Unsupported` |
 | 9 | m = HEAD, or 204, or 304 | complete at `e`, empty body, whatever the fields declare |
 | 10 | no `Content-Length` (close-delimited, D-H3) | `Unsupported` |
 | 11 | `Content-Length` > 65,536 | `TooLarge` |
@@ -175,12 +178,14 @@ F passes the GET representation, so its Content-Length is right by construction)
 
 - `request_send_ok auth r`: the bytes parse back, `parse_request auth s ≡ ReqComplete r |s|`
   (which forces method, target, Host = auth, field syntax, Content-Length = |body| or an empty
-  body, no TE/Expect/Upgrade, every limit), and a `Connection` line whose value is `close`.
+  body, no Transfer-Encoding/Expect/Upgrade, every limit), a `Connection` line whose value is
+  `close` and no other Connection line, and no `TE` or `Trailer` (E-R2 S2).
 - `response_send_ok m r`: `parse_response m s ≡ RespComplete (head_view m r) |s|`; status not
   304 and below 600 (and not 1xx, which parsing refuses); exactly one `Date` line of IMF-fixdate
   shape; a `Connection: close` line; `Allow` present on 405; no `Transfer-Encoding`, `Upgrade`,
-  `Expect` or `Trailer`; status 204 or 205 → empty body; otherwise exactly one Content-Length
-  equal to `|r.body|` (also for HEAD, where the parse cannot see it).
+  `Expect`, `Trailer` or `TE`; status 204 → empty body; otherwise `|r.body| ≤ 65,536` and exactly
+  one Content-Length equal to `|r.body|` (also for HEAD, where the parse cannot see it), and for
+  205 an empty body (E-R2 B1).
 
 `encode_request auth r cap` is `Ok s` exactly when `|s| ≤ cap` and `request_send_ok auth r`
 (checked in that order: `NoCapacity` first, then `NotSendable`); `encode_response m r cap`
