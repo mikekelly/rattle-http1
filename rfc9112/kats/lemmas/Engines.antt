@@ -6,7 +6,7 @@
 from RattleGenerated.Prelude use Err, None, Ok, Some, [], false, true, ◌∷◌
 from Rattle.rfc9112.specs.Bytes use OUTPUT_MAX
 from Rattle.rfc9112.specs.Message use
-    BadRequest, ContentTooLarge, FieldsTooLarge, GET, HEAD, Malformed, NotImplemented, POST,
+    BadRequest, ContentTooLarge, FieldsTooLarge, GET, HEAD, Malformed, NotImplemented, POST, ServerError,
     ReqComplete, ReqIncomplete, ReqTruncated, Refused, RespComplete, RespFailed, RespIncomplete,
     TooLarge, Truncated, UriTooLong, Unsupported, connection_fields, end_to_end, field, parse_request,
     parse_request_eof, parse_response, parse_response_eof, request, response

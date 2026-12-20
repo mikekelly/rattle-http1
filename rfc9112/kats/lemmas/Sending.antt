@@ -6,7 +6,7 @@
 from RattleGenerated.Prelude use Err, None, Ok, Some, [], false, true, ◌∷◌
 from Rattle.rfc9112.specs.Bytes use OUTPUT_MAX
 from Rattle.rfc9112.specs.Message use
-    BadRequest, ContentTooLarge, FieldsTooLarge, GET, HEAD, Malformed, NotImplemented, POST,
+    BadRequest, ContentTooLarge, FieldsTooLarge, GET, HEAD, Malformed, NotImplemented, POST, ServerError,
     ReqComplete, ReqIncomplete, ReqTruncated, Refused, RespComplete, RespFailed, RespIncomplete,
     TooLarge, Truncated, UriTooLong, Unsupported, connection_fields, end_to_end, field, parse_request,
     parse_request_eof, parse_response, parse_response_eof, request, response
@@ -49,6 +49,43 @@ kat-error-400-sendable = refl
 
 pub kat-error-431-sendable : response_send_ok HEAD (error_message FieldsTooLarge [ 83, 117, 110, 44, 32, 50, 48, 32, 68, 101, 99, 32, 50, 48, 50, 54, 32, 49, 54, 58, 48, 48, 58, 48, 48, 32, 71, 77, 84 ]) ≡ true
 kat-error-431-sendable = refl
+
+-- Every response E writes itself is sendable, for GET and HEAD (E-R2 N5).
+pub kat-sendable-BadRequest-GET : response_send_ok GET (error_message BadRequest [ 83, 117, 110, 44, 32, 50, 48, 32, 68, 101, 99, 32, 50, 48, 50, 54, 32, 49, 54, 58, 48, 48, 58, 48, 48, 32, 71, 77, 84 ]) ≡ true
+kat-sendable-BadRequest-GET = refl
+
+pub kat-sendable-BadRequest-HEAD : response_send_ok HEAD (error_message BadRequest [ 83, 117, 110, 44, 32, 50, 48, 32, 68, 101, 99, 32, 50, 48, 50, 54, 32, 49, 54, 58, 48, 48, 58, 48, 48, 32, 71, 77, 84 ]) ≡ true
+kat-sendable-BadRequest-HEAD = refl
+
+pub kat-sendable-ContentTooLarge-GET : response_send_ok GET (error_message ContentTooLarge [ 83, 117, 110, 44, 32, 50, 48, 32, 68, 101, 99, 32, 50, 48, 50, 54, 32, 49, 54, 58, 48, 48, 58, 48, 48, 32, 71, 77, 84 ]) ≡ true
+kat-sendable-ContentTooLarge-GET = refl
+
+pub kat-sendable-ContentTooLarge-HEAD : response_send_ok HEAD (error_message ContentTooLarge [ 83, 117, 110, 44, 32, 50, 48, 32, 68, 101, 99, 32, 50, 48, 50, 54, 32, 49, 54, 58, 48, 48, 58, 48, 48, 32, 71, 77, 84 ]) ≡ true
+kat-sendable-ContentTooLarge-HEAD = refl
+
+pub kat-sendable-UriTooLong-GET : response_send_ok GET (error_message UriTooLong [ 83, 117, 110, 44, 32, 50, 48, 32, 68, 101, 99, 32, 50, 48, 50, 54, 32, 49, 54, 58, 48, 48, 58, 48, 48, 32, 71, 77, 84 ]) ≡ true
+kat-sendable-UriTooLong-GET = refl
+
+pub kat-sendable-UriTooLong-HEAD : response_send_ok HEAD (error_message UriTooLong [ 83, 117, 110, 44, 32, 50, 48, 32, 68, 101, 99, 32, 50, 48, 50, 54, 32, 49, 54, 58, 48, 48, 58, 48, 48, 32, 71, 77, 84 ]) ≡ true
+kat-sendable-UriTooLong-HEAD = refl
+
+pub kat-sendable-FieldsTooLarge-GET : response_send_ok GET (error_message FieldsTooLarge [ 83, 117, 110, 44, 32, 50, 48, 32, 68, 101, 99, 32, 50, 48, 50, 54, 32, 49, 54, 58, 48, 48, 58, 48, 48, 32, 71, 77, 84 ]) ≡ true
+kat-sendable-FieldsTooLarge-GET = refl
+
+pub kat-sendable-FieldsTooLarge-HEAD : response_send_ok HEAD (error_message FieldsTooLarge [ 83, 117, 110, 44, 32, 50, 48, 32, 68, 101, 99, 32, 50, 48, 50, 54, 32, 49, 54, 58, 48, 48, 58, 48, 48, 32, 71, 77, 84 ]) ≡ true
+kat-sendable-FieldsTooLarge-HEAD = refl
+
+pub kat-sendable-NotImplemented-GET : response_send_ok GET (error_message NotImplemented [ 83, 117, 110, 44, 32, 50, 48, 32, 68, 101, 99, 32, 50, 48, 50, 54, 32, 49, 54, 58, 48, 48, 58, 48, 48, 32, 71, 77, 84 ]) ≡ true
+kat-sendable-NotImplemented-GET = refl
+
+pub kat-sendable-NotImplemented-HEAD : response_send_ok HEAD (error_message NotImplemented [ 83, 117, 110, 44, 32, 50, 48, 32, 68, 101, 99, 32, 50, 48, 50, 54, 32, 49, 54, 58, 48, 48, 58, 48, 48, 32, 71, 77, 84 ]) ≡ true
+kat-sendable-NotImplemented-HEAD = refl
+
+pub kat-sendable-ServerError-GET : response_send_ok GET (error_message ServerError [ 83, 117, 110, 44, 32, 50, 48, 32, 68, 101, 99, 32, 50, 48, 50, 54, 32, 49, 54, 58, 48, 48, 58, 48, 48, 32, 71, 77, 84 ]) ≡ true
+kat-sendable-ServerError-GET = refl
+
+pub kat-sendable-ServerError-HEAD : response_send_ok HEAD (error_message ServerError [ 83, 117, 110, 44, 32, 50, 48, 32, 68, 101, 99, 32, 50, 48, 50, 54, 32, 49, 54, 58, 48, 48, 58, 48, 48, 32, 71, 77, 84 ]) ≡ true
+kat-sendable-ServerError-HEAD = refl
 
 pub kat-encode-200 : encode_response GET (response 200 [ 79, 75 ] [ field [ 68, 97, 116, 101 ] [ 83, 117, 110, 44, 32, 50, 48, 32, 68, 101, 99, 32, 50, 48, 50, 54, 32, 49, 54, 58, 48, 48, 58, 48, 48, 32, 71, 77, 84 ], field [ 67, 111, 110, 116, 101, 110, 116, 45, 76, 101, 110, 103, 116, 104 ] [ 50 ], field [ 67, 111, 110, 110, 101, 99, 116, 105, 111, 110 ] [ 99, 108, 111, 115, 101 ] ] [ 111, 107 ]) OUTPUT_MAX
     ≡ Ok [ 72, 84, 84, 80, 47, 49, 46, 49, 32, 50, 48, 48, 32, 79, 75, 13, 10, 68, 97, 116, 101, 58, 32, 83, 117, 110, 44, 32, 50, 48, 32, 68, 101, 99, 32, 50, 48, 50, 54, 32, 49, 54, 58, 48, 48, 58, 48, 48, 32, 71, 77, 84, 13, 10, 67, 111, 110, 116, 101, 110, 116, 45, 76, 101, 110, 103, 116, 104, 58, 32, 50, 13, 10, 67, 111, 110, 110, 101, 99, 116, 105, 111, 110, 58, 32, 99, 108, 111, 115, 101, 13, 10, 13, 10, 111, 107 ]

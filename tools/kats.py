@@ -38,7 +38,7 @@ HEADER = """-- {title}
 from RattleGenerated.Prelude use Err, None, Ok, Some, [], false, true, ◌∷◌
 from Rattle.rfc9112.specs.Bytes use OUTPUT_MAX
 from Rattle.rfc9112.specs.Message use
-    BadRequest, ContentTooLarge, FieldsTooLarge, GET, HEAD, Malformed, NotImplemented, POST,
+    BadRequest, ContentTooLarge, FieldsTooLarge, GET, HEAD, Malformed, NotImplemented, POST, ServerError,
     ReqComplete, ReqIncomplete, ReqTruncated, Refused, RespComplete, RespFailed, RespIncomplete,
     TooLarge, Truncated, UriTooLong, Unsupported, connection_fields, end_to_end, field, parse_request,
     parse_request_eof, parse_response, parse_response_eof, request, response
@@ -231,6 +231,10 @@ def sending_kats():
     out.append(f"pub kat-error-400-head : error_response BadRequest true {L(DATE)}\n    ≡ {L(e400[:-12])}\nkat-error-400-head = refl\n")
     out.append(f"pub kat-error-400-sendable : response_send_ok GET (error_message BadRequest {L(DATE)}) ≡ true\nkat-error-400-sendable = refl\n")
     out.append(f"pub kat-error-431-sendable : response_send_ok HEAD (error_message FieldsTooLarge {L(DATE)}) ≡ true\nkat-error-431-sendable = refl\n")
+    out.append("-- Every response E writes itself is sendable, for GET and HEAD (E-R2 N5).")
+    for code in ["BadRequest", "ContentTooLarge", "UriTooLong", "FieldsTooLarge", "NotImplemented", "ServerError"]:
+        for meth in ["GET", "HEAD"]:
+            out.append(f"pub kat-sendable-{code}-{meth} : response_send_ok {meth} (error_message {code} {L(DATE)}) ≡ true\nkat-sendable-{code}-{meth} = refl\n")
     hf = [(b"Date", DATE), (b"Content-Length", b"2"), (b"Connection", b"close")]
     r200 = resp(200, b"OK", hf, b"ok")
     b200 = b"HTTP/1.1 200 OK\r\nDate: " + DATE + b"\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
