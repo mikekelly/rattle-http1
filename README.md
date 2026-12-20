@@ -96,11 +96,15 @@ Association client-submit       encode_request auth r OUTPUT_MAX ≡ Ok b → su
             client-acks         acknowledgements within the queue keep the phase and drop exactly what was sent
             client-i2           submit, acknowledgements, then Input chunks cs: Deliver q iff parse_response r.method (concat cs) ≡ RespComplete q n
 Mixed       client-i2-mixed     the same with acknowledgements interleaved with the chunks (delivery discards any unsent request bytes)
+            client-i2-mixed-exact  when a Deliver q occurs: consumed ≡ n, parse_response r.method (take n x) ≡ RespComplete q n, left ≡ drop n x
+Idle        client-new-once     for ANY event list from client_new (or client_open): no delivery, or idle no-ops, the one successful
+                                  submit of r, then at most one Deliver q, completed for r.method by the bytes consumed after the submit
 RoundTrip   encode-request-roundtrip   encode_request auth r cap ≡ Ok s → parse_request auth s ≡ ReqComplete r |s|
             encode-response-roundtrip  encode_response m r cap ≡ Ok s → parse_response m s ≡ RespComplete (head_view m r) |s|
-Bound       server-step-bounded, client-step-bounded, *-reachable-bounded, server-open-reachable-bounded
-                                every state reachable by any event list keeps head < 8,192, body < cl ≤ 65,536, target ≤ 2,048,
-                                ≤ 32 fields each ≤ 4,096, reason ≤ 512, queue ≤ 73,728, date ≤ 29
+Bound       server-step-bounded, client-step-bounded, *-open-reachable-bounded
+                                every state reachable by any event list from an opened engine keeps head < 8,192, body < cl ≤ 65,536,
+                                target ≤ 2,048, ≤ 32 fields each with |name| + 1 + |value| ≤ 4,096, reason ≤ 512, queue ≤ 73,728,
+                                date ≤ 29, authority ≤ 259 (from server_new/client_new: given |auth| ≤ 259)
 Open        the trace and submit theorems from server_open / client_open
 ```
 
@@ -117,8 +121,8 @@ Open        the trace and submit theorems from server_open / client_open
 | **Suffix preservation**: a complete message is exactly head then body; consumption is its length; what follows is untouched | **Proved** | `Suffix.antt`, `server-agree` (`left`) |
 | **The I3 partition theorem**, both roles, EOF compared separately | **Proved** for the twin's `feed` (the EOF step after any partition equals the one after a single Input; what that EOF step does is the twin's `eof` rule, tested against `parse_*_eof` on the executable at every position). For the executable, each event is proved equal to the twin's step; the executable's run is `feed` under one adapter invariant (below), which is a paper step | `Partition.antt`, `Agree*.antt`, `tests/framing.py` |
 | **Errors never dispatch**: no event other than an Input that completes a request dispatches; refusals queue exactly E's error response; failed engines absorb; nothing after a `Fail`; at most one dispatch in any trace, of the request that the consumed bytes parse to | **Proved** | `NoDispatch.antt`, `Events.antt`, `AfterFail.antt` |
-| E's part of THEOREM.md I-2: the client queues exactly `serialize_request r` of its one request and delivers only the response that `parse_response r.method` reads from the bytes it consumed, exactly once, with acknowledgements before or interleaved | **Proved** (TLS AppData exactness and the health request's construction are D2's and F's) | `Association.antt`, `Mixed.antt` |
-| Bounded retained state (T-BOUND) for every reachable state | **Proved** | `Bound.antt` |
+| E's part of THEOREM.md I-2: the client queues exactly `serialize_request r` of its one request and delivers only the response that `parse_response r.method` reads from the bytes it consumed (consumption equal to that response's length), exactly once, with acknowledgements before or interleaved, and from `client_new` for any event list | **Proved** (TLS AppData exactness and the health request's construction are D2's and F's) | `Association.antt`, `Mixed.antt`, `Idle.antt` |
+| Bounded retained state (T-BOUND) for every state reachable by any event list from an opened engine: head, body, target, fields (name, colon and value ≤ 4,096 each), reason, queue, date and authority | **Proved** | `Bound.antt` |
 | The 400 / 501 split | **Reviewed**: exact as PROFILE says, coarser where **D-H5** declares. That neither status accepts or dispatches is **proved** (above) | PLAN §3, PROFILE D-H5 |
 | Connection-specific fields kept apart (RFC 9110 §7.6.1): Connection, the fields its options name, and the fixed set; the parsed message keeps every field in order | **Proved** (`http1_fields` equals the twin) | `fields/src/lib.rt` |
 | Which messages are sendable, characterised syntactically | **Open** (PLAN M7; first goal: a predicate on the encoded size and fields implying `request_send_ok`, new `rfc9112/theorems/lemmas/Sendable.antt`). Witnesses by known answer: the I-2 health request, 200, HEAD, 204, 205, 405, every E error response | `kats/lemmas/Sending.antt` |
@@ -130,7 +134,7 @@ Open        the trace and submit theorems from server_open / client_open
 implementation plants by W6 and 20 more by the workers who wrote each crate, every one refused by
 a proof; 37 twin plants, 26 of which escaped every known answer at the time (2 escaped every
 check): 33 known answers were added to close them. The campaign was not rerun after that
-addition. Each later change carried its own plants (WA: 11, W7: 2, W8: 1), all refused.
+addition. Each later change carried its own plants (WA: 11, W7: 2, W8: 1 and 2, WC: 1, WB: 2), all refused.
 
 **The paper step.** By induction over the adapter's Input calls: the executable model starts in
 `Server::open`'s (or a successful `submit`'s) state with nothing pending; each call presents
@@ -159,11 +163,10 @@ covered. F's adapter is where this invariant becomes a checked contract.
   channels; `written` copies the remaining queue on each call.
 - **Raw serializers.** `serialize_*` check nothing; only `encode_*` and the engines guarantee a
   sendable message.
-- **A general trace theorem beyond the ones above.** Arbitrary server traces get at-most-once and
-  soundness (`server-trace-dispatch`); completeness holds for Input feeds. Client traces are
-  covered from a successful submit (`client-i2-interleaved`, `client-trace-deliver`); events
-  before the submit (some are ignored: an empty Input, `Written 0`) are covered only as
-  `docs/HANDOFF.md` states.
+- **Completeness over arbitrary traces.** Arbitrary event lists get at-most-once and soundness
+  (`server-trace-dispatch`, `client-new-once`); completeness (a complete message is dispatched or
+  delivered) holds for Input feeds and the adapter's interleaved feed, since EOF or misuse can
+  come first in an arbitrary list.
 - **Socket delivery and the adapter.** I3's adapter, TLS and sockets are F's and D's
   (THEOREM.md A-TRANS); the paper step above.
 - **The driver's own text handling**, which has no contract.

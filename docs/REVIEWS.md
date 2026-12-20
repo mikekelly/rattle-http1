@@ -99,9 +99,9 @@ sufficiently for F to proceed against the published contracts and theorems." No 
 
 | # | Finding | Disposition |
 |---|---|---|
-| 1 | T-BOUND omits the retained authority; the field bound allows name and value 4,096 each | ITEM1 |
-| 2 | `client-i2-mixed` lacks the cumulative consumption equation | ITEM2 |
-| 3 | The README's description of client traces before the submit is wrong (an empty Input and `Written 0` are ignored in `CIdle`) | ITEM3 |
+| 1 | T-BOUND omits the retained authority; the field bound allows name and value 4,096 each | **Fixed** (W8, `0265028`): `server_bounded`/`client_bounded` include `length auth ≤ 259` (from `auth_shape`, `auth-length`), and `field_bounded` is `|name| + 1 + |value| ≤ 4096`. The theorems from `server_open`/`client_open` need no hypothesis; the four from `server_new`/`client_new` now take `length auth ≤ 259` (stated in the README) |
+| 2 | `client-i2-mixed` lacks the cumulative consumption equation | **Fixed** (WB, `a4a21c4`): `MixP` carries `ccons_of m y + F.consumed ≡ ccons_of m (y ++ chunks es)`; `client-mixed` gains consumption and leftover; `client-mixed-complete` and `client-i2-mixed-exact` give, when q is delivered, consumption n with `parse_response r.method (take n x) ≡ RespComplete q n` |
+| 3 | The README's description of client traces before the submit is wrong (an empty Input and `Written 0` are ignored in `CIdle`) | **Fixed** (WB, `e588d05`, `Idle.antt`): `client-new-once` for any event list from `client_new` (and `client-open-once`): no delivery, or idle no-ops, the one successful submit of r, then at most one delivery, completed for `r.method` by the bytes consumed after the submit; README wording corrected |
 | 4 | PLAN/HANDOFF said "exactly one" `Connection: close`; F's field-filtering obligation missing; 204 exception | **Fixed** (`8ef4dfb`): at least one, every line exactly `close`, repeats allowed; HANDOFF directs F to `http1_fields::end_to_end` before interpreting application fields; 204 and 205 rules stated |
 | 5 | E-CR4 (status-line generated maximum) unresolved | Awaiting the orchestrator (rattle-http `a70bb7c`) |
 | 6 | Claims and standards wording | **Fixed** (`8ef4dfb`): the cost row removed from the table (explained under "What is not claimed"); the partition row distinguishes EOF equality from the EOF rule's evidence; review attribution per review; the client's token-only coding grammar; GET/HEAD content at the sender; response Upgrade/Expect/Trailer; `error_response`'s date precondition documented (README, HANDOFF) |

@@ -9,14 +9,13 @@ python3 -I tests/run_all.py            # 7 of 7 test files pass
 ```
 
 **First open proof obligations** (none blocks F's integration; Astra's conformance review E-R2
-is dispositioned in `docs/REVIEWS.md`, all four blocking items fixed and proved):
+is dispositioned in `docs/REVIEWS.md`, all four blocking items fixed and proved; its focused
+re-review at `3c13fa5` found no blocking item, and findings 1–4 and 6 are fixed since):
 
 1. Which messages are sendable, characterised syntactically (PLAN M7, request and response): a
    predicate on the fields and encoded size implying `request_send_ok` / `response_send_ok`, in a
    new `rfc9112/theorems/lemmas/Sendable.antt`.
-2. Client traces with events before the submit: an empty Input and `Written 0` are ignored in
-   `CIdle`, other events fail or close (`Engine.antt`); the trace theorems start at a successful
-   submit (WB is extending this; see `docs/REVIEWS.md`, E-R2 re-review).
+2. A mechanised cost model (each byte appended once, the head parsed once), if wanted.
 
 **Profile change requests.** E-CR1–E-CR3 approved as built in CR-1 (D-H3 extended, D-H4, D-H5;
 I3's `error_response e head date`). **E-CR4 open** (rattle-http `a70bb7c`): PROFILE's generated
