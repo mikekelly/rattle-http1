@@ -37,3 +37,19 @@ at hand-off covers it.
 | S6 | Tests and plants | **Adopted** in PLAN §7–§8 (two-way splits of every fixture, concatenated responses, mixed faults, engine events; the incremental-search plant corrected to a skipped candidate end). |
 | N1 | Zero consumption until completion | Superseded by B5's redesign (the engine consumes as it reads; the adapter holds less). |
 | N2 | Order of work | **Adopted.** First milestone = checked framing with EOF and suffix plus a linked driver; M7 cut first. |
+
+## CR-1: the orchestrator's rulings on E-CR1–E-CR3 (rattle-http `6b82fbb`, 20 Dec about 17:45 UTC)
+
+**Acknowledged by E.** All three approved as built; no code changes.
+
+- **E-CR1.** INTERFACES.md I3 now reads `error_response e head date` (Date from
+  `Server::open(auth, date)`; HEAD writes the head only with the GET form's Content-Length; the
+  500 for an unencodable response). E's twin and `http1_encode` already implement exactly this.
+- **E-CR2.** D-H3 extended (the client refuses obs-fold and any status line other than
+  `HTTP/1.1`); the new **D-H4** covers the server (leading empty lines not skipped; 501 for other
+  versions). Declared as deviations, not strict choices. `docs/SPEC-REVIEW.md` cites them.
+- **E-CR3.** The coarser 400/501 split is the declared deviation **D-H5**; the README's claims
+  table claims the split exact only where PROFILE says so, and cites D-H5. This answers E-R1 B1's
+  request for owner agreement.
+- **F-CR4.** `slice-lock` now closes fd 9 for the command. E's `tools/b` keeps its own lock
+  handling (with `9>&-`), which stays harmless.

@@ -331,7 +331,11 @@ the same slice lock. W1: `http1_wire` (scans, head, parse_request, parse_respons
 frozen twin. W2: the fixture table, Python tests and differential harness, then the driver
 protocol. The lead keeps the twin, the lemmas, the engines and the plants.
 
-## 11. Change requests (proposed; WORKSTREAMS "Changes affecting running workstreams")
+## 11. Change requests (WORKSTREAMS "Changes affecting running workstreams")
+
+**All three approved as built in CR-1** (rattle-http `6b82fbb`): E-1 is I3's `error_response e head date`;
+E-2 extends D-H3 and adds D-H4; E-3 is the declared deviation D-H5 (PROFILE revision 5). The
+entries below are the proposals as made.
 
 - **E-1 (I3 server, PROFILE "Origin responses").** I3's `error_response e` cannot carry `Date`
   (RFC 9110 §6.6.1, required on 4xx from an origin with a clock; PROFILE on every response) or
