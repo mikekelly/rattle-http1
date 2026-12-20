@@ -1,0 +1,66 @@
+-- The event theorems from the public constructors (`server_open`, `client_open`) and for any
+-- state by its phase, rather than from `server_new` / `client_new` and states written out.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use Bool, List, None, Ok, Option, Some, [], cond, false, length, true, ℕ, ◌&&◌, ◌∷◌, ◌≡◌, inl, inr
+from std.Bool use false≢true
+from std.Path use ap, refl, subst, sym, ◌∙◌
+from Rattle.rfc9112.specs.Bytes use OUTPUT_MAX, auth_shape, imf_shape
+from Rattle.rfc9112.specs.Message use Request
+from Rattle.rfc9112.specs.Encode use encode_request
+from Rattle.rfc9112.specs.Engine use
+    CRead, CSubmit, Client, Reason, SEvent, SFailed, Server, Write, client, client_new, client_open,
+    client_step, server, server_new, server_open, server_step, step
+from Rattle.rfc9112theorems.specs.Lemmas.Stability use cond-cases
+from Rattle.rfc9112theorems.specs.Lemmas.Bound use is_some_server, server_or
+from Rattle.rfc9112theorems.specs.Lemmas.NoDispatch use dispatched
+from Rattle.rfc9112theorems.specs.Lemmas.Events use Once, server-failed-absorbs, server-trace-dispatch, server_dispatches
+from Rattle.rfc9112theorems.specs.Lemmas.Association use client-submit
+
+-- **B3, a failed server, by its phase.** Every server whose phase is `SFailed f` stays at
+-- `SFailed f` on every event and dispatches nothing.
+pub server-failed-absorbs-at : (s : Server) (f : Reason) (ev : SEvent) → s.phase ≡ SFailed f
+    → ((server_step s ev).0.phase ≡ SFailed f) × (dispatched (server_step s ev).1.actions ≡ [])
+server-failed-absorbs-at s f ev h =
+    subst (λ t. ((server_step t ev).0.phase ≡ SFailed f) × (dispatched (server_step t ev).1.actions ≡ []))
+      (sym (ap (λ p. server s.auth s.date p s.out) h))
+      (server-failed-absorbs s.auth s.date s.out f ev)
+
+-- What `server_open` admits is a new connection.
+pub server-open-new : (auth date : List ℕ) (s : Server) → server_open auth date ≡ Some s → server_new auth date ≡ s
+server-open-new auth date s h =
+    elim (cond-cases (auth_shape auth && imf_shape date) (Some (server_new auth date)) None (Some s) h) [
+      inl k ↦ ap (λ o. server_or o (server_new auth date)) k.1
+    | inr k ↦ absurd (false≢true (ap is_some_server k.1)) ]
+
+-- **B3 (server), from `server_open`.** Along any run of events from a connection that
+-- `server_open` admits, at most one request is dispatched, the one that the bytes consumed up to
+-- its step complete.
+pub server-open-trace-dispatch : (auth date : List ℕ) (s : Server) (evs : List SEvent) → server_open auth date ≡ Some s
+    → Once auth (server_dispatches s [] evs)
+server-open-trace-dispatch auth date s evs h =
+    subst (λ t. Once auth (server_dispatches t [] evs)) (server-open-new auth date s h) (server-trace-dispatch auth date evs)
+
+abbrev pub client_or : Option Client → Client → Client
+client_or None d = d
+client_or (Some c) d = c
+
+abbrev pub is_some_client : Option Client → Bool
+is_some_client None = false
+is_some_client (Some _) = true
+
+-- What `client_open` admits is a new client.
+pub client-open-new : (auth : List ℕ) (c : Client) → client_open auth ≡ Some c → client_new auth ≡ c
+client-open-new auth c h =
+    elim (cond-cases (auth_shape auth) (Some (client_new auth)) None (Some c) h) [
+      inl k ↦ ap (λ o. client_or o (client_new auth)) k.1
+    | inr k ↦ absurd (false≢true (ap is_some_client k.1)) ]
+
+-- **B4, from `client_open`.** A client that `client_open` admits, submitting r encoded as b,
+-- reads the response to r's method with b queued, and asks for b to be written.
+pub client-open-submit : (auth : List ℕ) (c : Client) (r : Request) (b : List ℕ) → client_open auth ≡ Some c
+    → encode_request auth r OUTPUT_MAX ≡ Ok b
+    → client_step c (CSubmit r) ≡ (client auth (CRead r.method []) b, step 0 [ Write (length b) ])
+client-open-submit auth c r b o h =
+    subst (λ t. client_step t (CSubmit r) ≡ (client auth (CRead r.method []) b, step 0 [ Write (length b) ]))
+      (client-open-new auth c o) (client-submit auth r b h)

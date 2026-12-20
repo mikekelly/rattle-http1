@@ -8,3 +8,9 @@ pub mod Partition
 pub mod NoDispatch
 pub mod RoundTrip
 pub mod Bound
+pub mod Events
+pub mod Association
+pub mod NeedInput
+pub mod Mixed
+pub mod AfterFail
+pub mod Open

@@ -1,0 +1,793 @@
+-- T-NODISPATCH for every event (PLAN §5; the conformance review's B3). NoDispatch.antt covers
+-- runs of Input events; here the other events and the failed and finished phases:
+--
+--   * one step: EOF, a response and an acknowledgement never dispatch (server); a submit, EOF
+--     and an acknowledgement never deliver (client);
+--   * absorption: a failed server stays failed with no dispatch on every event (draining its
+--     error response); a dispatched, responding or closed server ignores Input and never
+--     dispatches again; a failed, done or closed client ignores every event;
+--   * traces: along any run of events from a new server, at most one request is dispatched,
+--     and it is the request that the bytes consumed by the Input steps up to its step complete;
+--     likewise for responses along any run of events from the client after a submit.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], cond, drop, eqb, false, leb, length, ltb, take, true, ℕ,
+    ◌+◌, ◌-◌, ◌++◌, ◌∷◌, ◌≤◌, ◌≡◌, ◌⊎◌, inl, inr
+from native.List use drop-length, length-append, length-take_of_le, take-append, take-length, take_of_length-le
+from std.Bool use false≢true
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌
+from Rattle.rfc9112.specs.Message use
+    Code, Failure, Field, HeadOk, HeadRefused, Method, ReqComplete, ReqHead, ReqIncomplete, ReqOutcome,
+    ReqTruncated, Refused, Request, RespComplete, RespFailed, RespHead, RespHeadOk, HeadFailed,
+    RespIncomplete, RespOutcome, Response, parse_request, parse_response, request_head, response_head
+from Rattle.rfc9112.specs.Bytes use OUTPUT_MAX, head_end
+from Rattle.rfc9112.specs.Encode use EncodeError, encode_request, encode_response
+from Rattle.rfc9112.specs.Engine use
+    Action, CBody, CClosed, CDone, CEof, CEvent, CFailed, CIdle, CInput, CPhase, CRead, CSubmit,
+    CWritten, Client, Close, Deliver, Dispatch, Fail, Misuse, NeedInput, Reason, SBody, SClosed,
+    SDispatched, SEof, SEvent, SFailed, SInput, SPhase, SRead, SRespond, SResponding, SWritten, Server,
+    Step, Write, client, client_eof, client_fail, client_input, client_step, client_submit, client_written,
+    drained, ignore_c, ignore_s, queue_request, queue_response, server, server_eof, server_fail,
+    server_input, server_new, server_respond, server_step, server_written, step
+from Rattle.rfc9112theorems.specs.Lemmas.Bound use cond-elim
+from Rattle.rfc9112theorems.specs.Lemmas.Agree use
+    StepP, parse-not-trunc, pending_state, body_state, server-step-agree, server_after, server_acts,
+    server_consumed, server_state
+from Rattle.rfc9112theorems.specs.Lemmas.AgreeClient use
+    CStepP, cbody_state, client-step-agree, client_acts, client_after, client_consumed, client_state,
+    cpending_state
+from Rattle.rfc9112theorems.specs.Lemmas.NoDispatch use
+    delivered, delivered-acts_of, dispatched, dispatched-acts_of
+from Rattle.rfc9112theorems.specs.Lemmas.Stability use request-complete-le, response-complete-le
+from Rattle.rfc9112theorems.specs.Lemmas.Suffix use request-complete-prefix, response-complete-prefix
+
+-- ---- Lists of actions.
+
+pub dispatched-cond : (b : Bool) (x y : List Action) → dispatched x ≡ [] → dispatched y ≡ [] → dispatched (cond b x y) ≡ []
+dispatched-cond true x y hx hy = hx
+dispatched-cond false x y hx hy = hy
+
+pub delivered-cond : (b : Bool) (x y : List Action) → delivered x ≡ [] → delivered y ≡ [] → delivered (cond b x y) ≡ []
+delivered-cond true x y hx hy = hx
+delivered-cond false x y hx hy = hy
+
+pub dispatched-append : (a b : List Action) → dispatched (a ++ b) ≡ dispatched a ++ dispatched b
+dispatched-append [] b = refl
+dispatched-append (NeedInput ∷ a) b = dispatched-append a b
+dispatched-append (Write n ∷ a) b = dispatched-append a b
+dispatched-append (Dispatch q ∷ a) b = ap (λ w. q ∷ w) (dispatched-append a b)
+dispatched-append (Deliver p ∷ a) b = dispatched-append a b
+dispatched-append (Close ∷ a) b = dispatched-append a b
+dispatched-append (Fail f ∷ a) b = dispatched-append a b
+
+pub delivered-append : (a b : List Action) → delivered (a ++ b) ≡ delivered a ++ delivered b
+delivered-append [] b = refl
+delivered-append (NeedInput ∷ a) b = delivered-append a b
+delivered-append (Write n ∷ a) b = delivered-append a b
+delivered-append (Dispatch q ∷ a) b = delivered-append a b
+delivered-append (Deliver p ∷ a) b = ap (λ w. p ∷ w) (delivered-append a b)
+delivered-append (Close ∷ a) b = delivered-append a b
+delivered-append (Fail f ∷ a) b = delivered-append a b
+
+pub cond-either : {A : Type 0} (b : Bool) (x y : A) → (cond b x y ≡ x) ⊎ (cond b x y ≡ y)
+cond-either true x y = inl refl
+cond-either false x y = inr refl
+
+-- ---- The server, one step.
+
+-- A step that dispatches nothing (shut, so that the branches of a `cond` match first-order).
+pub nd : Server × Step → Type 0
+nd r = dispatched r.1.actions ≡ []
+
+pub nd-of : (r : Server × Step) → dispatched r.1.actions ≡ [] → nd r
+unfolding nd
+nd-of r h = h
+
+pub nd-to : (r : Server × Step) → nd r → dispatched r.1.actions ≡ []
+unfolding nd
+nd-to r h = h
+
+eof-nd : (s : Server) (p : SPhase) → nd (server_eof s p)
+eof-nd s (SRead []) = nd-of _ refl
+eof-nd s (SRead (x ∷ h)) = nd-of _ refl
+eof-nd s (SBody m t fs cl b) = nd-of _ refl
+eof-nd s (SDispatched m) = nd-of _ refl
+eof-nd s SResponding = nd-of _ refl
+eof-nd s (SFailed f) = nd-of _ refl
+eof-nd s SClosed = nd-of _ refl
+
+queue-nd : (s : Server) (m : Method) (res : Result (List ℕ) EncodeError) → nd (queue_response s m res)
+queue-nd s m (Ok b) = nd-of _ refl
+queue-nd s m (Err e) = nd-of _ refl
+
+respond-nd : (s : Server) (p : SPhase) (r : Response) → nd (server_respond s p r)
+respond-nd s (SDispatched m) r = queue-nd s m (encode_response m r OUTPUT_MAX)
+respond-nd s (SRead h) r = nd-of _ refl
+respond-nd s (SBody m t fs cl b) r = nd-of _ refl
+respond-nd s SResponding r = nd-of _ refl
+respond-nd s (SFailed f) r = nd-of _ refl
+respond-nd s SClosed r = nd-of _ refl
+
+-- What a failed server emits on an acknowledgement: at most the rest of its error response, or
+-- Close.
+pub drain-nd : (q : List ℕ) (k : ℕ) → dispatched (cond (ltb 0 (length q)) (drained q k) []) ≡ []
+drain-nd q k =
+    dispatched-cond (ltb 0 (length q)) (drained q k) []
+      (dispatched-cond (eqb (length (drop k q)) 0) [ Close ] [ Write (length (drop k q)) ] refl refl) refl
+
+written-nd : (s : Server) (p : SPhase) (k : ℕ) → nd (server_written s p k)
+written-nd s (SFailed f) k = nd-of _ (drain-nd s.out k)
+written-nd s SClosed k = nd-of _ refl
+written-nd s SResponding k =
+    cond-elim nd (leb k (length s.out)) _ _
+      (λ _. cond-elim nd (eqb (length (drop k s.out)) 0) _ _ (λ _. nd-of _ refl) (λ _. nd-of _ refl))
+      (λ _. nd-of _ refl)
+written-nd s (SRead h) k = cond-elim nd (eqb k 0) _ _ (λ _. nd-of _ refl) (λ _. nd-of _ refl)
+written-nd s (SBody m t fs cl b) k = cond-elim nd (eqb k 0) _ _ (λ _. nd-of _ refl) (λ _. nd-of _ refl)
+written-nd s (SDispatched m) k = cond-elim nd (eqb k 0) _ _ (λ _. nd-of _ refl) (λ _. nd-of _ refl)
+
+-- **B3, one server step.** In every state, EOF, a response and an acknowledgement (of any
+-- count, misuse included) dispatch nothing.
+pub server-eof-nodispatch : (s : Server) → dispatched (server_step s SEof).1.actions ≡ []
+server-eof-nodispatch s = nd-to (server_step s SEof) (eof-nd s s.phase)
+
+pub server-respond-nodispatch : (s : Server) (r : Response) → dispatched (server_step s (SRespond r)).1.actions ≡ []
+server-respond-nodispatch s r = nd-to (server_step s (SRespond r)) (respond-nd s s.phase r)
+
+pub server-written-nodispatch : (s : Server) (k : ℕ) → dispatched (server_step s (SWritten k)).1.actions ≡ []
+server-written-nodispatch s k = nd-to (server_step s (SWritten k)) (written-nd s s.phase k)
+
+-- ---- The server: absorption.
+
+-- **B3, a failed server.** Every event leaves it failed, for the same reason, and dispatches
+-- nothing; Input, EOF and a response change nothing at all; an acknowledgement drains its queue
+-- (the error response), and emits at most the rest of it or Close.
+pub server-failed-absorbs : (a d o : List ℕ) (f : Reason) (ev : SEvent)
+    → ((server_step (server a d (SFailed f) o) ev).0.phase ≡ SFailed f)
+      × (dispatched (server_step (server a d (SFailed f) o) ev).1.actions ≡ [])
+server-failed-absorbs a d o f (SInput buf) = (refl, refl)
+server-failed-absorbs a d o f SEof = (refl, refl)
+server-failed-absorbs a d o f (SRespond r) = (refl, refl)
+server-failed-absorbs a d o f (SWritten k) = (refl, drain-nd o k)
+
+pub server-failed-ignores : (a d o : List ℕ) (f : Reason)
+    → ((buf : List ℕ) → server_step (server a d (SFailed f) o) (SInput buf) ≡ (server a d (SFailed f) o, step 0 []))
+      × (server_step (server a d (SFailed f) o) SEof ≡ (server a d (SFailed f) o, step 0 []))
+      × ((r : Response) → server_step (server a d (SFailed f) o) (SRespond r) ≡ (server a d (SFailed f) o, step 0 []))
+      × ((k : ℕ) → (server_step (server a d (SFailed f) o) (SWritten k)).0 ≡ server a d (SFailed f) (drop k o))
+server-failed-ignores a d o f = (λ buf. refl, refl, λ r. refl, λ k. refl)
+
+-- The phases after the request's decision: none of them reads input or dispatches again.
+abbrev pub live : SPhase → Bool
+live (SRead _) = true
+live (SBody _ _ _ _ _) = true
+live (SDispatched _) = false
+live SResponding = false
+live (SFailed _) = false
+live SClosed = false
+
+input-quiet : (s : Server) (p : SPhase) (buf : List ℕ) → live p ≡ false → server_input s p buf ≡ ignore_s s
+input-quiet s (SRead h) buf l = absurd (false≢true (sym l))
+input-quiet s (SBody m t fs cl b) buf l = absurd (false≢true (sym l))
+input-quiet s (SDispatched m) buf l = refl
+input-quiet s SResponding buf l = refl
+input-quiet s (SFailed f) buf l = refl
+input-quiet s SClosed buf l = refl
+
+-- **B3, after the decision.** A dispatched, responding, failed or closed server ignores Input:
+-- the same state, nothing consumed, no action.
+pub server-quiet-input : (s : Server) (buf : List ℕ) → live s.phase ≡ false
+    → server_step s (SInput buf) ≡ (s, step 0 [])
+server-quiet-input s buf l = input-quiet s s.phase buf l
+
+-- A step that dispatches nothing and leaves the server after the decision.
+pub qd : Server × Step → Type 0
+qd r = (dispatched r.1.actions ≡ []) × (live r.0.phase ≡ false)
+
+pub qd-of : (r : Server × Step) → dispatched r.1.actions ≡ [] → live r.0.phase ≡ false → qd r
+unfolding qd
+qd-of r h l = (h, l)
+
+pub qd-to : (r : Server × Step) → qd r → (dispatched r.1.actions ≡ []) × (live r.0.phase ≡ false)
+unfolding qd
+qd-to r h = h
+
+quiet-queue : (s : Server) (m : Method) (res : Result (List ℕ) EncodeError) → qd (queue_response s m res)
+quiet-queue s m (Ok b) = qd-of _ refl refl
+quiet-queue s m (Err e) = qd-of _ refl refl
+
+quiet-eof : (s : Server) (p : SPhase) → live s.phase ≡ false → qd (server_eof s p)
+quiet-eof s (SRead []) q = qd-of _ refl refl
+quiet-eof s (SRead (x ∷ h)) q = qd-of _ refl refl
+quiet-eof s (SBody m t fs cl b) q = qd-of _ refl refl
+quiet-eof s (SDispatched m) q = qd-of _ refl q
+quiet-eof s SResponding q = qd-of _ refl q
+quiet-eof s (SFailed f) q = qd-of _ refl q
+quiet-eof s SClosed q = qd-of _ refl q
+
+quiet-respond : (s : Server) (p : SPhase) (r : Response) → live s.phase ≡ false → live p ≡ false → qd (server_respond s p r)
+quiet-respond s (SDispatched m) r q l = quiet-queue s m (encode_response m r OUTPUT_MAX)
+quiet-respond s (SRead h) r q l = absurd (false≢true (sym l))
+quiet-respond s (SBody m t fs cl b) r q l = absurd (false≢true (sym l))
+quiet-respond s SResponding r q l = qd-of _ refl q
+quiet-respond s (SFailed f) r q l = qd-of _ refl q
+quiet-respond s SClosed r q l = qd-of _ refl q
+
+quiet-written : (s : Server) (p : SPhase) (k : ℕ) → live s.phase ≡ false → live p ≡ false → qd (server_written s p k)
+quiet-written s (SFailed f) k q l = qd-of _ (drain-nd s.out k) refl
+quiet-written s SClosed k q l = qd-of _ refl q
+quiet-written s SResponding k q l =
+    cond-elim qd (leb k (length s.out)) _ _
+      (λ _. cond-elim qd (eqb (length (drop k s.out)) 0) _ _ (λ _. qd-of _ refl refl) (λ _. qd-of _ refl refl))
+      (λ _. qd-of _ refl refl)
+quiet-written s (SDispatched m) k q l = cond-elim qd (eqb k 0) _ _ (λ _. qd-of _ refl q) (λ _. qd-of _ refl refl)
+quiet-written s (SRead h) k q l = absurd (false≢true (sym l))
+quiet-written s (SBody m t fs cl b) k q l = absurd (false≢true (sym l))
+
+-- **B3, after the decision, every event.** From a dispatched, responding, failed or closed
+-- server, no event dispatches, and the server stays after the decision.
+pub server-quiet-step : (s : Server) (ev : SEvent) → live s.phase ≡ false
+    → (dispatched (server_step s ev).1.actions ≡ []) × (live (server_step s ev).0.phase ≡ false)
+server-quiet-step s (SInput buf) q = qd-to (server_step s (SInput buf)) (qd-of (server_step s (SInput buf))
+    (ap (λ R. dispatched R.1.actions) (input-quiet s s.phase buf q)) (ap (λ R. live R.0.phase) (input-quiet s s.phase buf q) ∙ q))
+server-quiet-step s SEof q = qd-to (server_step s SEof) (quiet-eof s s.phase q)
+server-quiet-step s (SRespond r) q = qd-to (server_step s (SRespond r)) (quiet-respond s s.phase r q q)
+server-quiet-step s (SWritten k) q = qd-to (server_step s (SWritten k)) (quiet-written s s.phase k q q)
+
+-- ---- The server, any run of events.
+
+-- The actions of a run of events, in order.
+abbrev pub server_trace : Server → List SEvent → List Action
+server_trace s [] = []
+server_trace s (ev ∷ evs) = (server_step s ev).1.actions ++ server_trace (server_step s ev).0 evs
+
+-- The bytes read so far, y, after one step that consumed k bytes of its event: an Input's first
+-- k bytes are appended; other events read nothing.
+abbrev pub s_read : List ℕ → SEvent → ℕ → List ℕ
+s_read y (SInput buf) k = y ++ take k buf
+s_read y SEof k = y
+s_read y (SRespond _) k = y
+s_read y (SWritten _) k = y
+
+abbrev pub tag_with : List Request → List ℕ → List (Request × List ℕ)
+tag_with [] y = []
+tag_with (q ∷ qs) y = (q, y) ∷ tag_with qs y
+
+abbrev pub untag : List (Request × List ℕ) → List Request
+untag [] = []
+untag (p ∷ ps) = p.0 ∷ untag ps
+
+-- Every request dispatched along a run of events from s, y having been read before: the
+-- request, with the bytes consumed by all Input steps up to and including the step that
+-- dispatched it.
+abbrev pub server_dispatches : Server → List ℕ → List SEvent → List (Request × List ℕ)
+server_dispatches s y [] = []
+server_dispatches s y (ev ∷ evs) =
+    tag_with (dispatched (server_step s ev).1.actions) (s_read y ev (server_step s ev).1.consumed)
+      ++ server_dispatches (server_step s ev).0 (s_read y ev (server_step s ev).1.consumed) evs
+
+abbrev pub disp_from : List ℕ → SEvent → Server × Step → List SEvent → List (Request × List ℕ)
+disp_from y ev R evs = tag_with (dispatched R.1.actions) (s_read y ev R.1.consumed) ++ server_dispatches R.0 (s_read y ev R.1.consumed) evs
+
+pub untag-append : (a b : List (Request × List ℕ)) → untag (a ++ b) ≡ untag a ++ untag b
+untag-append [] b = refl
+untag-append (p ∷ a) b = ap (λ w. p.0 ∷ w) (untag-append a b)
+
+pub untag-tag_with : (qs : List Request) (y : List ℕ) → untag (tag_with qs y) ≡ qs
+untag-tag_with [] y = refl
+untag-tag_with (q ∷ qs) y = ap (λ w. q ∷ w) (untag-tag_with qs y)
+
+-- The requests of `server_dispatches` are exactly those that the run's actions dispatch.
+pub untag-server_dispatches : (s : Server) (y : List ℕ) (evs : List SEvent)
+    → untag (server_dispatches s y evs) ≡ dispatched (server_trace s evs)
+untag-server_dispatches s y [] = refl
+untag-server_dispatches s y (ev ∷ evs) =
+    untag-append (tag_with (dispatched (server_step s ev).1.actions) (s_read y ev (server_step s ev).1.consumed))
+        (server_dispatches (server_step s ev).0 (s_read y ev (server_step s ev).1.consumed) evs)
+      ∙ ap₂ (λ a b. a ++ b) (untag-tag_with (dispatched (server_step s ev).1.actions) (s_read y ev (server_step s ev).1.consumed))
+          (untag-server_dispatches (server_step s ev).0 (s_read y ev (server_step s ev).1.consumed) evs)
+      ∙ sym (dispatched-append (server_step s ev).1.actions (server_trace (server_step s ev).0 evs))
+
+-- After the decision, nothing more is dispatched.
+pub server-quiet-run : (s : Server) (y : List ℕ) (evs : List SEvent) → live s.phase ≡ false → server_dispatches s y evs ≡ []
+server-quiet-run s y [] q = refl
+server-quiet-run s y (ev ∷ evs) q =
+    let st = server-quiet-step s ev q in
+    ap₂ (λ a b. tag_with a (s_read y ev (server_step s ev).1.consumed) ++ b) st.0
+      (server-quiet-run (server_step s ev).0 (s_read y ev (server_step s ev).1.consumed) evs st.1)
+
+disp-quiet : (y : List ℕ) (ev : SEvent) (R : Server × Step) (evs : List SEvent) → qd R → disp_from y ev R evs ≡ []
+disp-quiet y ev R evs h =
+    let st = qd-to R h in
+    ap₂ (λ a b. tag_with a (s_read y ev R.1.consumed) ++ b) st.0 (server-quiet-run R.0 (s_read y ev R.1.consumed) evs st.1)
+
+-- What a run may dispatch: nothing, or one request r that the bytes z read up to it complete,
+-- with all of z.
+abbrev pub Once : List ℕ → List (Request × List ℕ) → Type 0
+Once auth l =
+    (l ≡ []) ⊎ ((r : Request) × (z : List ℕ) × (l ≡ [ (r, z) ]) × (parse_request auth z ≡ ReqComplete r (length z)))
+
+-- Before the decision, the server is the state that the bytes read so far determine.
+body-live : (auth date y : List ℕ) (e : ℕ) (hd : ReqHead) → live (body_state auth date y e hd).phase ≡ true
+body-live auth date y e (HeadOk m t fs cl) = refl
+body-live auth date y e (HeadRefused c) = refl
+
+pending-live : (auth date y : List ℕ) (o : Option ℕ) → live (pending_state auth date y o).phase ≡ true
+pending-live auth date y None = refl
+pending-live auth date y (Some e) = body-live auth date y e (request_head auth (take e y) e)
+
+pub pre-live : (auth date y : List ℕ) → parse_request auth y ≡ ReqIncomplete → live (server_after auth date y).phase ≡ true
+pre-live auth date y h = ap (λ o. live (server_state auth date y o).phase) h ∙ pending-live auth date y (head_end y)
+
+respond-live : (s : Server) (p : SPhase) (r : Response) → live p ≡ true → server_respond s p r ≡ ignore_s s
+respond-live s (SRead h) r l = refl
+respond-live s (SBody m t fs cl b) r l = refl
+respond-live s (SDispatched m) r l = absurd (false≢true l)
+respond-live s SResponding r l = absurd (false≢true l)
+respond-live s (SFailed f) r l = absurd (false≢true l)
+respond-live s SClosed r l = absurd (false≢true l)
+
+written-live : (s : Server) (p : SPhase) (k : ℕ) → live p ≡ true
+    → (server_written s p k ≡ ignore_s s) ⊎ (server_written s p k ≡ server_fail s Misuse)
+written-live s (SRead h) k l = cond-either (eqb k 0) (ignore_s s) (server_fail s Misuse)
+written-live s (SBody m t fs cl b) k l = cond-either (eqb k 0) (ignore_s s) (server_fail s Misuse)
+written-live s (SDispatched m) k l = absurd (false≢true l)
+written-live s SResponding k l = absurd (false≢true l)
+written-live s (SFailed f) k l = absurd (false≢true l)
+written-live s SClosed k l = absurd (false≢true l)
+
+eof-live : (s : Server) (p : SPhase) → live p ≡ true → qd (server_eof s p)
+eof-live s (SRead []) l = qd-of _ refl refl
+eof-live s (SRead (x ∷ h)) l = qd-of _ refl refl
+eof-live s (SBody m t fs cl b) l = qd-of _ refl refl
+eof-live s (SDispatched m) l = absurd (false≢true l)
+eof-live s SResponding l = absurd (false≢true l)
+eof-live s (SFailed f) l = absurd (false≢true l)
+eof-live s SClosed l = absurd (false≢true l)
+
+abbrev pub PreS : List ℕ → List ℕ → List SEvent → Type 0
+PreS auth date evs = (z : List ℕ) → parse_request auth z ≡ ReqIncomplete → Once auth (server_dispatches (server_after auth date z) z evs)
+
+-- One Input before the decision, by its outcome on the bytes read so far and the new ones.
+pre-out : (auth date buf : List ℕ) (evs : List SEvent) (y : List ℕ) → PreS auth date evs
+    → (R : Server × Step) → StepP auth date y ReqIncomplete buf buf R
+    → (o : ReqOutcome) → parse_request auth (y ++ buf) ≡ o
+    → Once auth (disp_from y (SInput buf) R evs)
+pre-out auth date buf evs y ih R st ReqIncomplete e =
+    let c1 : length y + R.1.consumed ≡ length (y ++ buf) = st.1 ∙ ap (server_consumed (y ++ buf)) e in
+    let la : length (y ++ buf) ≡ length y + length buf = length-append y buf in
+    let kk : R.1.consumed ≡ length buf = omega in
+    let zb : y ++ take R.1.consumed buf ≡ y ++ buf = ap (λ j. y ++ take j buf) kk ∙ ap (λ w. y ++ w) (take-length buf) in
+    let d0 : dispatched R.1.actions ≡ [] = sym (dispatched-acts_of R.1.actions) ∙ ap dispatched (st.2 ∙ ap (server_acts date) e) in
+    let eq : disp_from y (SInput buf) R evs ≡ server_dispatches (server_after auth date (y ++ buf)) (y ++ buf) evs =
+        ap (λ w. tag_with w (y ++ take R.1.consumed buf) ++ server_dispatches R.0 (y ++ take R.1.consumed buf) evs) d0
+          ∙ ap (λ w. server_dispatches R.0 w evs) zb
+          ∙ ap (λ w. server_dispatches w (y ++ buf) evs) st.0 in
+    subst (Once auth) (sym eq) (ih (y ++ buf) e)
+pre-out auth date buf evs y ih R st (ReqComplete r n) e =
+    let c1 : length y + R.1.consumed ≡ n = st.1 ∙ ap (server_consumed (y ++ buf)) e in
+    let nx : n ≤ length (y ++ buf) = request-complete-le auth (y ++ buf) r n e in
+    let la : length (y ++ buf) ≡ length y + length buf = length-append y buf in
+    let kb : R.1.consumed ≤ length buf = omega in
+    let lt : length (take R.1.consumed buf) ≡ R.1.consumed = length-take_of_le R.1.consumed buf kb in
+    let z = y ++ take R.1.consumed buf in
+    let lz0 : length z ≡ length y + length (take R.1.consumed buf) = length-append y (take R.1.consumed buf) in
+    let lz : length z ≡ n = omega in
+    let ty : take n y ≡ y = take_of_length-le y omega in
+    let tz : take n (y ++ buf) ≡ z =
+        take-append n y buf ∙ ap₂ (λ a b. a ++ take b buf) ty omega in
+    let pz : parse_request auth z ≡ ReqComplete r (length z) =
+        ap (parse_request auth) (sym tz) ∙ request-complete-prefix auth (y ++ buf) r n e ∙ ap (ReqComplete r) (sym lz) in
+    let d1 : dispatched R.1.actions ≡ [ r ] = sym (dispatched-acts_of R.1.actions) ∙ ap dispatched (st.2 ∙ ap (server_acts date) e) in
+    let q : live R.0.phase ≡ false = ap (λ s. live s.phase) (st.0 ∙ ap (server_state auth date (y ++ buf)) e) in
+    inr (r, z,
+         ap₂ (λ a b. tag_with a z ++ b) d1 (server-quiet-run R.0 z evs q),
+         pz)
+pre-out auth date buf evs y ih R st (Refused c hp) e =
+    let d0 : dispatched R.1.actions ≡ [] = sym (dispatched-acts_of R.1.actions) ∙ ap dispatched (st.2 ∙ ap (server_acts date) e) in
+    let q : live R.0.phase ≡ false = ap (λ s. live s.phase) (st.0 ∙ ap (server_state auth date (y ++ buf)) e) in
+    inl (disp-quiet y (SInput buf) R evs (qd-of R d0 q))
+pre-out auth date buf evs y ih R st ReqTruncated e = absurd (parse-not-trunc auth (y ++ buf) e)
+
+pre-input : (auth date buf : List ℕ) (evs : List SEvent) (y : List ℕ) → parse_request auth y ≡ ReqIncomplete
+    → PreS auth date evs → Once auth (server_dispatches (server_after auth date y) y (SInput buf ∷ evs))
+pre-input auth date buf evs y h ih =
+    let inp : drop (server_consumed y (parse_request auth y)) y ++ buf ≡ buf =
+        ap (λ o. drop (server_consumed y o) y ++ buf) h ∙ ap (λ w. w ++ buf) (drop-length y) in
+    let st0 = subst (λ i. StepP auth date y (parse_request auth y) buf i (server_step (server_after auth date y) (SInput i))) inp
+               (server-step-agree auth date y buf) in
+    let st = subst (λ o. StepP auth date y o buf buf (server_step (server_after auth date y) (SInput buf))) h st0 in
+    pre-out auth date buf evs y ih (server_step (server_after auth date y) (SInput buf)) st (parse_request auth (y ++ buf)) refl
+
+pre-ev : (auth date : List ℕ) (ev : SEvent) (evs : List SEvent) (y : List ℕ) → parse_request auth y ≡ ReqIncomplete
+    → PreS auth date evs → Once auth (server_dispatches (server_after auth date y) y (ev ∷ evs))
+pre-ev auth date (SInput buf) evs y h ih = pre-input auth date buf evs y h ih
+pre-ev auth date SEof evs y h ih =
+    inl (disp-quiet y SEof (server_step (server_after auth date y) SEof) evs
+          (eof-live (server_after auth date y) (server_after auth date y).phase (pre-live auth date y h)))
+pre-ev auth date (SRespond r) evs y h ih =
+    subst (λ R. Once auth (disp_from y (SRespond r) R evs))
+      (sym (respond-live (server_after auth date y) (server_after auth date y).phase r (pre-live auth date y h)))
+      (ih y h)
+pre-ev auth date (SWritten k) evs y h ih =
+    elim (written-live (server_after auth date y) (server_after auth date y).phase k (pre-live auth date y h)) [
+      inl e ↦ subst (λ R. Once auth (disp_from y (SWritten k) R evs)) (sym e) (ih y h)
+    | inr e ↦ inl (subst (λ R. disp_from y (SWritten k) R evs ≡ []) (sym e)
+                    (disp-quiet y (SWritten k) (server_fail (server_after auth date y) Misuse) evs (qd-of _ refl refl))) ]
+
+pre-run : (auth date : List ℕ) (evs : List SEvent) → PreS auth date evs
+pre-run auth date [] y h = inl refl
+pre-run auth date (ev ∷ evs) y h = pre-ev auth date ev evs y h (λ z hz. pre-run auth date evs z hz)
+
+-- **B3 / T-NODISPATCH (server), every event.** Along any run of events from a new connection,
+-- in any order (Input of any bytes, EOF, responses, acknowledgements of any count, before or
+-- after a failure), the server dispatches at most one request; if it dispatches r, then z, the
+-- bytes that its Input steps consumed up to and including the dispatching step, complete
+-- exactly r with all of z: `parse_request auth z ≡ ReqComplete r (length z)`.
+pub server-trace-dispatch : (auth date : List ℕ) (evs : List SEvent)
+    → Once auth (server_dispatches (server_new auth date) [] evs)
+server-trace-dispatch auth date evs = pre-run auth date evs [] refl
+
+-- The same, for the run's actions themselves: nothing is dispatched, or exactly one request.
+pub server-trace-once : (auth date : List ℕ) (evs : List SEvent)
+    → (dispatched (server_trace (server_new auth date) evs) ≡ [])
+      ⊎ ((r : Request) × (z : List ℕ) × (dispatched (server_trace (server_new auth date) evs) ≡ [ r ])
+           × (parse_request auth z ≡ ReqComplete r (length z)))
+server-trace-once auth date evs =
+    let u = untag-server_dispatches (server_new auth date) [] evs in
+    elim (server-trace-dispatch auth date evs) [
+      inl e ↦ inl (sym u ∙ ap untag e)
+    | inr k ↦ inr (k.0, k.1, sym u ∙ ap untag k.2, k.3) ]
+
+-- ---- The client, one step.
+
+-- A step that delivers nothing.
+pub ndc : Client × Step → Type 0
+ndc r = delivered r.1.actions ≡ []
+
+pub ndc-of : (r : Client × Step) → delivered r.1.actions ≡ [] → ndc r
+unfolding ndc
+ndc-of r h = h
+
+pub ndc-to : (r : Client × Step) → ndc r → delivered r.1.actions ≡ []
+unfolding ndc
+ndc-to r h = h
+
+cqueue-ndc : (c : Client) (m : Method) (res : Result (List ℕ) EncodeError) → ndc (queue_request c m res)
+cqueue-ndc c m (Ok b) = ndc-of _ refl
+cqueue-ndc c m (Err e) = ndc-of _ refl
+
+csubmit-ndc : (c : Client) (p : CPhase) (r : Request) → ndc (client_submit c p r)
+csubmit-ndc c CIdle r = cqueue-ndc c r.method (encode_request c.auth r OUTPUT_MAX)
+csubmit-ndc c (CRead m h) r = ndc-of _ refl
+csubmit-ndc c (CBody m st reason fs cl b) r = ndc-of _ refl
+csubmit-ndc c CDone r = ndc-of _ refl
+csubmit-ndc c (CFailed f) r = ndc-of _ refl
+csubmit-ndc c CClosed r = ndc-of _ refl
+
+ceof-ndc : (c : Client) (p : CPhase) → ndc (client_eof c p)
+ceof-ndc c CIdle = ndc-of _ refl
+ceof-ndc c (CRead m h) = ndc-of _ refl
+ceof-ndc c (CBody m st reason fs cl b) = ndc-of _ refl
+ceof-ndc c CDone = ndc-of _ refl
+ceof-ndc c (CFailed f) = ndc-of _ refl
+ceof-ndc c CClosed = ndc-of _ refl
+
+cwritten-ndc : (c : Client) (p : CPhase) (k : ℕ) → ndc (client_written c p k)
+cwritten-ndc c (CRead m h) k =
+    cond-elim ndc (leb k (length c.out)) _ _
+      (λ _. ndc-of _ (delivered-cond (eqb (length (drop k c.out)) 0) [] [ Write (length (drop k c.out)) ] refl refl))
+      (λ _. ndc-of _ refl)
+cwritten-ndc c (CBody m st reason fs cl b) k =
+    cond-elim ndc (leb k (length c.out)) _ _
+      (λ _. ndc-of _ (delivered-cond (eqb (length (drop k c.out)) 0) [] [ Write (length (drop k c.out)) ] refl refl))
+      (λ _. ndc-of _ refl)
+cwritten-ndc c CIdle k = cond-elim ndc (eqb k 0) _ _ (λ _. ndc-of _ refl) (λ _. ndc-of _ refl)
+cwritten-ndc c CDone k = ndc-of _ refl
+cwritten-ndc c (CFailed f) k = ndc-of _ refl
+cwritten-ndc c CClosed k = ndc-of _ refl
+
+-- **B3, one client step.** In every state, a submit, EOF and an acknowledgement (of any count,
+-- misuse included) deliver nothing.
+pub client-submit-nodeliver : (c : Client) (r : Request) → delivered (client_step c (CSubmit r)).1.actions ≡ []
+client-submit-nodeliver c r = ndc-to (client_step c (CSubmit r)) (csubmit-ndc c c.phase r)
+
+pub client-eof-nodeliver : (c : Client) → delivered (client_step c CEof).1.actions ≡ []
+client-eof-nodeliver c = ndc-to (client_step c CEof) (ceof-ndc c c.phase)
+
+pub client-written-nodeliver : (c : Client) (k : ℕ) → delivered (client_step c (CWritten k)).1.actions ≡ []
+client-written-nodeliver c k = ndc-to (client_step c (CWritten k)) (cwritten-ndc c c.phase k)
+
+-- ---- The client: absorption.
+
+-- The phases after the response's decision.
+abbrev pub cdone : CPhase → Bool
+cdone CIdle = false
+cdone (CRead _ _) = false
+cdone (CBody _ _ _ _ _ _) = false
+cdone CDone = true
+cdone (CFailed _) = true
+cdone CClosed = true
+
+abbrev pub client_on : Client → CPhase → CEvent → Client × Step
+client_on c p (CSubmit r) = client_submit c p r
+client_on c p (CInput buf) = client_input c p buf
+client_on c p CEof = client_eof c p
+client_on c p (CWritten k) = client_written c p k
+
+cdone-ignore : (c : Client) (p : CPhase) (ev : CEvent) → cdone p ≡ true → client_on c p ev ≡ ignore_c c
+cdone-ignore c CDone (CSubmit r) h = refl
+cdone-ignore c CDone (CInput buf) h = refl
+cdone-ignore c CDone CEof h = refl
+cdone-ignore c CDone (CWritten k) h = refl
+cdone-ignore c (CFailed f) (CSubmit r) h = refl
+cdone-ignore c (CFailed f) (CInput buf) h = refl
+cdone-ignore c (CFailed f) CEof h = refl
+cdone-ignore c (CFailed f) (CWritten k) h = refl
+cdone-ignore c CClosed (CSubmit r) h = refl
+cdone-ignore c CClosed (CInput buf) h = refl
+cdone-ignore c CClosed CEof h = refl
+cdone-ignore c CClosed (CWritten k) h = refl
+cdone-ignore c CIdle ev h = absurd (false≢true h)
+cdone-ignore c (CRead m hh) ev h = absurd (false≢true h)
+cdone-ignore c (CBody m st reason fs cl b) ev h = absurd (false≢true h)
+
+-- **B3, a failed, done or closed client.** Every event leaves it exactly as it is, consumes
+-- nothing and emits nothing (so no Deliver).
+pub client-done-absorbs : (c : Client) (ev : CEvent) → cdone c.phase ≡ true → client_step c ev ≡ (c, step 0 [])
+client-done-absorbs c ev h = cdone-ignore c c.phase ev h
+
+-- ---- The client, any run of events.
+
+abbrev pub client_trace : Client → List CEvent → List Action
+client_trace c [] = []
+client_trace c (ev ∷ evs) = (client_step c ev).1.actions ++ client_trace (client_step c ev).0 evs
+
+abbrev pub c_read : List ℕ → CEvent → ℕ → List ℕ
+c_read y (CInput buf) k = y ++ take k buf
+c_read y (CSubmit _) k = y
+c_read y CEof k = y
+c_read y (CWritten _) k = y
+
+abbrev pub ctag_with : List Response → List ℕ → List (Response × List ℕ)
+ctag_with [] y = []
+ctag_with (q ∷ qs) y = (q, y) ∷ ctag_with qs y
+
+abbrev pub cuntag : List (Response × List ℕ) → List Response
+cuntag [] = []
+cuntag (p ∷ ps) = p.0 ∷ cuntag ps
+
+-- Every response delivered along a run of events from c, y having been read before: the
+-- response, with the bytes consumed by all Input steps up to and including the step that
+-- delivered it.
+abbrev pub client_delivers : Client → List ℕ → List CEvent → List (Response × List ℕ)
+client_delivers c y [] = []
+client_delivers c y (ev ∷ evs) =
+    ctag_with (delivered (client_step c ev).1.actions) (c_read y ev (client_step c ev).1.consumed)
+      ++ client_delivers (client_step c ev).0 (c_read y ev (client_step c ev).1.consumed) evs
+
+abbrev pub deliv_from : List ℕ → CEvent → Client × Step → List CEvent → List (Response × List ℕ)
+deliv_from y ev R evs = ctag_with (delivered R.1.actions) (c_read y ev R.1.consumed) ++ client_delivers R.0 (c_read y ev R.1.consumed) evs
+
+pub cuntag-append : (a b : List (Response × List ℕ)) → cuntag (a ++ b) ≡ cuntag a ++ cuntag b
+cuntag-append [] b = refl
+cuntag-append (p ∷ a) b = ap (λ w. p.0 ∷ w) (cuntag-append a b)
+
+pub cuntag-ctag_with : (qs : List Response) (y : List ℕ) → cuntag (ctag_with qs y) ≡ qs
+cuntag-ctag_with [] y = refl
+cuntag-ctag_with (q ∷ qs) y = ap (λ w. q ∷ w) (cuntag-ctag_with qs y)
+
+pub cuntag-client_delivers : (c : Client) (y : List ℕ) (evs : List CEvent)
+    → cuntag (client_delivers c y evs) ≡ delivered (client_trace c evs)
+cuntag-client_delivers c y [] = refl
+cuntag-client_delivers c y (ev ∷ evs) =
+    cuntag-append (ctag_with (delivered (client_step c ev).1.actions) (c_read y ev (client_step c ev).1.consumed))
+        (client_delivers (client_step c ev).0 (c_read y ev (client_step c ev).1.consumed) evs)
+      ∙ ap₂ (λ a b. a ++ b) (cuntag-ctag_with (delivered (client_step c ev).1.actions) (c_read y ev (client_step c ev).1.consumed))
+          (cuntag-client_delivers (client_step c ev).0 (c_read y ev (client_step c ev).1.consumed) evs)
+      ∙ sym (delivered-append (client_step c ev).1.actions (client_trace (client_step c ev).0 evs))
+
+-- After the decision, nothing more is delivered.
+pub client-done-run : (c : Client) (y : List ℕ) (evs : List CEvent) → cdone c.phase ≡ true → client_delivers c y evs ≡ []
+client-done-run c y [] h = refl
+client-done-run c y (ev ∷ evs) h =
+    subst (λ R. deliv_from y ev R evs ≡ []) (sym (client-done-absorbs c ev h)) (client-done-run c (c_read y ev 0) evs h)
+
+pub cd : Client × Step → Type 0
+cd r = (delivered r.1.actions ≡ []) × (cdone r.0.phase ≡ true)
+
+pub cd-of : (r : Client × Step) → delivered r.1.actions ≡ [] → cdone r.0.phase ≡ true → cd r
+unfolding cd
+cd-of r h l = (h, l)
+
+pub cd-to : (r : Client × Step) → cd r → (delivered r.1.actions ≡ []) × (cdone r.0.phase ≡ true)
+unfolding cd
+cd-to r h = h
+
+deliv-done : (y : List ℕ) (ev : CEvent) (R : Client × Step) (evs : List CEvent) → cd R → deliv_from y ev R evs ≡ []
+deliv-done y ev R evs h =
+    let st = cd-to R h in
+    ap₂ (λ a b. ctag_with a (c_read y ev R.1.consumed) ++ b) st.0 (client-done-run R.0 (c_read y ev R.1.consumed) evs st.1)
+
+abbrev pub COnce : Method → List (Response × List ℕ) → Type 0
+COnce m l =
+    (l ≡ []) ⊎ ((r : Response) × (z : List ℕ) × (l ≡ [ (r, z) ]) × (parse_response m z ≡ RespComplete r (length z)))
+
+-- Before the decision: reading the head or the body.
+abbrev pub clive : CPhase → Bool
+clive CIdle = false
+clive (CRead _ _) = true
+clive (CBody _ _ _ _ _ _) = true
+clive CDone = false
+clive (CFailed _) = false
+clive CClosed = false
+
+-- Before the decision, the client is the state that the bytes read so far determine, with
+-- whatever is still queued: its phase does not depend on the queue.
+cbody-form : (auth : List ℕ) (m : Method) (b y : List ℕ) (e : ℕ) (hd : RespHead)
+    → (cbody_state auth m b y e hd ≡ client auth (cbody_state auth m [] y e hd).phase b) × (clive (cbody_state auth m [] y e hd).phase ≡ true)
+cbody-form auth m b y e (RespHeadOk st reason fs cl) = (refl, refl)
+cbody-form auth m b y e (HeadFailed f) = (refl, refl)
+
+cpend-form : (auth : List ℕ) (m : Method) (b y : List ℕ) (o : Option ℕ)
+    → (cpending_state auth m b y o ≡ client auth (cpending_state auth m [] y o).phase b) × (clive (cpending_state auth m [] y o).phase ≡ true)
+cpend-form auth m b y None = (refl, refl)
+cpend-form auth m b y (Some e) = cbody-form auth m b y e (response_head m (take e y) e)
+
+-- The phase that the bytes y read so far determine.
+abbrev pub cphase_of : List ℕ → Method → List ℕ → CPhase
+cphase_of auth m y = (client_after auth m [] y).phase
+
+pub cpre-form : (auth : List ℕ) (m : Method) (b y : List ℕ) → parse_response m y ≡ RespIncomplete
+    → (client_after auth m b y ≡ client auth (cphase_of auth m y) b) × (clive (cphase_of auth m y) ≡ true)
+cpre-form auth m b y h =
+    let f = cpend-form auth m b y (head_end y) in
+    (ap (client_state auth m b y) h ∙ f.0 ∙ ap (λ o. client auth (client_state auth m [] y o).phase b) (sym h),
+     ap (λ o. clive (client_state auth m [] y o).phase) h ∙ f.1)
+
+csubmit-live : (c : Client) (p : CPhase) (r : Request) → clive p ≡ true → client_submit c p r ≡ ignore_c c
+csubmit-live c CIdle r l = absurd (false≢true l)
+csubmit-live c (CRead m h) r l = refl
+csubmit-live c (CBody m st reason fs cl b) r l = refl
+csubmit-live c CDone r l = absurd (false≢true l)
+csubmit-live c (CFailed f) r l = absurd (false≢true l)
+csubmit-live c CClosed r l = absurd (false≢true l)
+
+ceof-live : (c : Client) (p : CPhase) → clive p ≡ true → cd (client_eof c p)
+ceof-live c CIdle l = absurd (false≢true l)
+ceof-live c (CRead m h) l = cd-of _ refl refl
+ceof-live c (CBody m st reason fs cl b) l = cd-of _ refl refl
+ceof-live c CDone l = absurd (false≢true l)
+ceof-live c (CFailed f) l = absurd (false≢true l)
+ceof-live c CClosed l = absurd (false≢true l)
+
+-- In a live phase, an acknowledgement of at most the queue drops that many bytes of it and
+-- delivers nothing; more is misuse.
+pub cwritten-live : (a : List ℕ) (p : CPhase) (b : List ℕ) (k : ℕ) → clive p ≡ true
+    → ((acts : List Action) × (client_written (client a p b) p k ≡ (client a p (drop k b), step 0 acts)) × (delivered acts ≡ []))
+      ⊎ (client_written (client a p b) p k ≡ client_fail (client a p b) Misuse 0)
+cwritten-live a CIdle b k l = absurd (false≢true l)
+cwritten-live a (CRead mm h) b k l =
+    elim (cond-either (leb k (length b))
+            (client a (CRead mm h) (drop k b), step 0 (cond (eqb (length (drop k b)) 0) [] [ Write (length (drop k b)) ]))
+            (client_fail (client a (CRead mm h) b) Misuse 0)) [
+      inl e ↦ inl (cond (eqb (length (drop k b)) 0) [] [ Write (length (drop k b)) ], e,
+                   delivered-cond (eqb (length (drop k b)) 0) [] [ Write (length (drop k b)) ] refl refl)
+    | inr e ↦ inr e ]
+cwritten-live a (CBody mm st reason fs cl bd) b k l =
+    elim (cond-either (leb k (length b))
+            (client a (CBody mm st reason fs cl bd) (drop k b), step 0 (cond (eqb (length (drop k b)) 0) [] [ Write (length (drop k b)) ]))
+            (client_fail (client a (CBody mm st reason fs cl bd) b) Misuse 0)) [
+      inl e ↦ inl (cond (eqb (length (drop k b)) 0) [] [ Write (length (drop k b)) ], e,
+                   delivered-cond (eqb (length (drop k b)) 0) [] [ Write (length (drop k b)) ] refl refl)
+    | inr e ↦ inr e ]
+cwritten-live a CDone b k l = absurd (false≢true l)
+cwritten-live a (CFailed f) b k l = absurd (false≢true l)
+cwritten-live a CClosed b k l = absurd (false≢true l)
+
+abbrev pub PreC : List ℕ → Method → List CEvent → Type 0
+PreC auth m evs = (z b : List ℕ) → parse_response m z ≡ RespIncomplete → COnce m (client_delivers (client_after auth m b z) z evs)
+
+cpre-out : (auth : List ℕ) (m : Method) (b buf : List ℕ) (evs : List CEvent) (y : List ℕ) → PreC auth m evs
+    → (R : Client × Step) → CStepP auth m b y RespIncomplete buf buf R
+    → (o : RespOutcome) → parse_response m (y ++ buf) ≡ o
+    → COnce m (deliv_from y (CInput buf) R evs)
+cpre-out auth m b buf evs y ih R st RespIncomplete e =
+    let c1 : length y + R.1.consumed ≡ length (y ++ buf) = st.1 ∙ ap (client_consumed (y ++ buf)) e in
+    let la : length (y ++ buf) ≡ length y + length buf = length-append y buf in
+    let kk : R.1.consumed ≡ length buf = omega in
+    let zb : y ++ take R.1.consumed buf ≡ y ++ buf = ap (λ j. y ++ take j buf) kk ∙ ap (λ w. y ++ w) (take-length buf) in
+    let d0 : delivered R.1.actions ≡ [] = sym (delivered-acts_of R.1.actions) ∙ ap delivered (st.2 ∙ ap client_acts e) in
+    let eq : deliv_from y (CInput buf) R evs ≡ client_delivers (client_after auth m b (y ++ buf)) (y ++ buf) evs =
+        ap (λ w. ctag_with w (y ++ take R.1.consumed buf) ++ client_delivers R.0 (y ++ take R.1.consumed buf) evs) d0
+          ∙ ap (λ w. client_delivers R.0 w evs) zb
+          ∙ ap (λ w. client_delivers w (y ++ buf) evs) st.0 in
+    subst (COnce m) (sym eq) (ih (y ++ buf) b e)
+cpre-out auth m b buf evs y ih R st (RespComplete r n) e =
+    let c1 : length y + R.1.consumed ≡ n = st.1 ∙ ap (client_consumed (y ++ buf)) e in
+    let nx : n ≤ length (y ++ buf) = response-complete-le m (y ++ buf) r n e in
+    let la : length (y ++ buf) ≡ length y + length buf = length-append y buf in
+    let kb : R.1.consumed ≤ length buf = omega in
+    let lt : length (take R.1.consumed buf) ≡ R.1.consumed = length-take_of_le R.1.consumed buf kb in
+    let z = y ++ take R.1.consumed buf in
+    let lz0 : length z ≡ length y + length (take R.1.consumed buf) = length-append y (take R.1.consumed buf) in
+    let lz : length z ≡ n = omega in
+    let ty : take n y ≡ y = take_of_length-le y omega in
+    let tz : take n (y ++ buf) ≡ z =
+        take-append n y buf ∙ ap₂ (λ a b. a ++ take b buf) ty omega in
+    let pz : parse_response m z ≡ RespComplete r (length z) =
+        ap (parse_response m) (sym tz) ∙ response-complete-prefix m (y ++ buf) r n e ∙ ap (RespComplete r) (sym lz) in
+    let d1 : delivered R.1.actions ≡ [ r ] = sym (delivered-acts_of R.1.actions) ∙ ap delivered (st.2 ∙ ap client_acts e) in
+    let q : cdone R.0.phase ≡ true = ap (λ s. cdone s.phase) (st.0 ∙ ap (client_state auth m b (y ++ buf)) e) in
+    inr (r, z,
+         ap₂ (λ a b. ctag_with a z ++ b) d1 (client-done-run R.0 z evs q),
+         pz)
+cpre-out auth m b buf evs y ih R st (RespFailed f) e =
+    let d0 : delivered R.1.actions ≡ [] = sym (delivered-acts_of R.1.actions) ∙ ap delivered (st.2 ∙ ap client_acts e) in
+    let q : cdone R.0.phase ≡ true = ap (λ s. cdone s.phase) (st.0 ∙ ap (client_state auth m b (y ++ buf)) e) in
+    inl (deliv-done y (CInput buf) R evs (cd-of R d0 q))
+
+cpre-input : (auth : List ℕ) (m : Method) (b buf : List ℕ) (evs : List CEvent) (y : List ℕ) → parse_response m y ≡ RespIncomplete
+    → PreC auth m evs → COnce m (client_delivers (client_after auth m b y) y (CInput buf ∷ evs))
+cpre-input auth m b buf evs y h ih =
+    let inp : drop (client_consumed y (parse_response m y)) y ++ buf ≡ buf =
+        ap (λ o. drop (client_consumed y o) y ++ buf) h ∙ ap (λ w. w ++ buf) (drop-length y) in
+    let st0 = subst (λ i. CStepP auth m b y (parse_response m y) buf i (client_step (client_after auth m b y) (CInput i))) inp
+               (client-step-agree auth m b y buf) in
+    let st = subst (λ o. CStepP auth m b y o buf buf (client_step (client_after auth m b y) (CInput buf))) h st0 in
+    cpre-out auth m b buf evs y ih (client_step (client_after auth m b y) (CInput buf)) st (parse_response m (y ++ buf)) refl
+
+cpre-written : (auth : List ℕ) (m : Method) (b : List ℕ) (k : ℕ) (evs : List CEvent) (y : List ℕ) → parse_response m y ≡ RespIncomplete
+    → PreC auth m evs → COnce m (client_delivers (client auth (cphase_of auth m y) b) y (CWritten k ∷ evs))
+cpre-written auth m b k evs y h ih =
+    elim (cwritten-live auth (cphase_of auth m y) b k (cpre-form auth m b y h).1) [
+      inl a ↦
+        let eq : deliv_from y (CWritten k) (client auth (cphase_of auth m y) (drop k b), step 0 a.0) evs
+                   ≡ client_delivers (client_after auth m (drop k b) y) y evs =
+            ap (λ w. ctag_with w y ++ client_delivers (client auth (cphase_of auth m y) (drop k b)) y evs) a.2
+              ∙ ap (λ w. client_delivers w y evs) (sym (cpre-form auth m (drop k b) y h).0) in
+        subst (λ R. COnce m (deliv_from y (CWritten k) R evs)) (sym a.1) (subst (COnce m) (sym eq) (ih y (drop k b) h))
+    | inr e ↦ inl (subst (λ R. deliv_from y (CWritten k) R evs ≡ []) (sym e)
+                    (deliv-done y (CWritten k) (client_fail (client auth (cphase_of auth m y) b) Misuse 0) evs (cd-of _ refl refl))) ]
+
+cpre-ev : (auth : List ℕ) (m : Method) (ev : CEvent) (evs : List CEvent) (y b : List ℕ) → parse_response m y ≡ RespIncomplete
+    → PreC auth m evs → COnce m (client_delivers (client_after auth m b y) y (ev ∷ evs))
+cpre-ev auth m (CInput buf) evs y b h ih = cpre-input auth m b buf evs y h ih
+cpre-ev auth m (CSubmit r) evs y b h ih =
+    let f = cpre-form auth m b y h in
+    subst (λ c. COnce m (client_delivers c y (CSubmit r ∷ evs))) (sym f.0)
+      (subst (λ R. COnce m (deliv_from y (CSubmit r) R evs))
+        (sym (csubmit-live (client auth (cphase_of auth m y) b) (cphase_of auth m y) r f.1))
+        (subst (λ c. COnce m (client_delivers c y evs)) f.0 (ih y b h)))
+cpre-ev auth m CEof evs y b h ih =
+    let f = cpre-form auth m b y h in
+    subst (λ c. COnce m (client_delivers c y (CEof ∷ evs))) (sym f.0)
+      (inl (deliv-done y CEof (client_step (client auth (cphase_of auth m y) b) CEof) evs
+             (ceof-live (client auth (cphase_of auth m y) b) (cphase_of auth m y) f.1)))
+cpre-ev auth m (CWritten k) evs y b h ih =
+    subst (λ c. COnce m (client_delivers c y (CWritten k ∷ evs))) (sym (cpre-form auth m b y h).0)
+      (cpre-written auth m b k evs y h ih)
+
+cpre-run : (auth : List ℕ) (m : Method) (evs : List CEvent) → PreC auth m evs
+cpre-run auth m [] y b h = inl refl
+cpre-run auth m (ev ∷ evs) y b h = cpre-ev auth m ev evs y b h (λ z b2 hz. cpre-run auth m evs z b2 hz)
+
+-- **B3 / T-NODISPATCH (client), every event.** Along any run of events from the client after a
+-- submit (method m, any queued bytes b), in any order (Input of any bytes, EOF, acknowledgements
+-- of any count, further submits), the client delivers at most one response; if it delivers r,
+-- then z, the bytes that its Input steps consumed up to and including the delivering step,
+-- complete exactly r with all of z: `parse_response m z ≡ RespComplete r (length z)`.
+pub client-trace-deliver : (auth : List ℕ) (m : Method) (b : List ℕ) (evs : List CEvent)
+    → COnce m (client_delivers (client auth (CRead m []) b) [] evs)
+client-trace-deliver auth m b evs = cpre-run auth m evs [] b refl
+
+pub client-trace-once : (auth : List ℕ) (m : Method) (b : List ℕ) (evs : List CEvent)
+    → (delivered (client_trace (client auth (CRead m []) b) evs) ≡ [])
+      ⊎ ((r : Response) × (z : List ℕ) × (delivered (client_trace (client auth (CRead m []) b) evs) ≡ [ r ])
+           × (parse_response m z ≡ RespComplete r (length z)))
+client-trace-once auth m b evs =
+    let u = cuntag-client_delivers (client auth (CRead m []) b) [] evs in
+    elim (client-trace-deliver auth m b evs) [
+      inl e ↦ inl (sym u ∙ ap cuntag e)
+    | inr k ↦ inr (k.0, k.1, sym u ∙ ap cuntag k.2, k.3) ]
