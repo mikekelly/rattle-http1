@@ -139,7 +139,8 @@ one check. X18 is a control (a check that a KAT does exercise).
 **Disposition (lead, 20 Dec 17:35 UTC).** Every suggested known answer below (33, including F1's
 two) was added to `tools/kats.py` and `rfc9112/kats/lemmas/` in the commit that follows this
 record; the crate now has 119 `refl` equations and builds green. W6 checked each one in a scratch
-edit against its plant before they were added; the plants were not re-run after the addition.
+edit against its plant before they were added; all 37 twin plants were rerun at `05737e9`
+(section "Rerun of the 37 twin plants", at the end): every one is refused by a known answer.
 F1's functions still have no implementation (PLAN M7, Open); their two known answers now check
 the twin's definitions.
 
@@ -267,3 +268,154 @@ in full, then restored (reported by the worker who made the change; not rerun by
 | E-R2 B1 (WA) | twin: 205's empty-body conjunct dropped | KAT `205-cl1` |
 | E-R2 S2 for responses (WC) | impl: `connections == closes` dropped from `response_ok_on` | proof: `response_ok_on` goal `returns` |
 | E-R2 B3/B4 (WB) | a false lemma in `Events.antt`; a wrong state in `client-mixed` | the theorem crate refuses both |
+
+## Rerun of the 37 twin plants against the current twin and known answers
+
+20 Dec 2026, 18:56–19:07 UTC, at `main` `05737e9` (after the 33 known answers of "Findings", the
+E-R2 conformance fixes and their own known answers; 166 `refl` declarations). Asked by the
+orchestrator before E is closed, because the campaign above was not rerun after those additions.
+
+**How.** A disposable worktree of `05737e9`; a green baseline first (`bazel build -k
+//rfc9112/kats:rfc9112kats //rfc9112/theorems:rfc9112theorems //engine:http1_engine
+//fields:http1_fields`, exit 0); then each plant as an exact patch on `rfc9112/specs/` (every
+`old` text occurring exactly once; listed below), the same build through `rattle-http/tools/slice-lock
+16-23`, each refusal mapped from the build log's locations to its declaration, and the specs
+restored (`git checkout -- rfc9112/specs`, tree clean) before the next. Each build took 11–22 s.
+The patches are the ones of the tables above, re-expressed against the current twin text: T2
+adds its `dup_next` helper; T9 and X18 edit `te_ok`, which only the request side uses since E-R2
+S4; X9 and X10 edit the current `response_checks`.
+
+**Result: every one of the 37 twin plants is refused by at least one known answer.** None is
+caught only by a theorem or only by an implementation proof, and none escapes every check
+(earlier: 26 escaped every known answer and 2 escaped every check). Every plant also makes the
+implementations fail to prove (expected: they are proved equal to the unplanted twin). *KAT*,
+*Theorems* and *Implementation* list the refusing declarations (the first six; "+n" more).
+
+| # | Bug | KAT | Theorems | Implementation | Outcome |
+|---|---|---|---|---|---|
+| T1 | consumed length off by one (mandatory) | `kat-client-submit`, `kat-client-feed`, `kat-get`, `kat-get-suffix`, `kat-post`, `kat-head-dup` (+7) | `finish-complete-le`, `finish-not-trunc`, `step-head`, `step-body`, `step-head-pending`, `finish-inv` | `wire:parse_request-returns` | caught by KAT |
+| T2 | a duplicate field dropped (mandatory) | `kat-two-hosts`, `kat-te-chunked-twice`, `kat-cl-twice`, `kat-head-max`, `kat-fields-max` | `with_line-le` | `wire:prepend-line` | caught by KAT |
+| T3a | premature completion, request (mandatory) | `kat-post-short`, `kat-post-short-eof` | `stab-finish`, `finish-complete-le`, `finish-not-trunc`, `step-head`, `step-body`, `step-head-pending` (+1) | `wire:parse_request-returns` | caught by KAT |
+| T3b | premature completion, response (mandatory) | `kat-200-short`, `kat-200-short-eof` | `stab-finish-resp`, `finish-resp-complete-le`, `cstep-head`, `cstep-body`, `cstep-head-pending`, `finish-resp-inv` | `wire:parse_response-returns` | caught by KAT |
+| T4 | a HEAD response body parsed (mandatory) | `kat-head`, `kat-big-cl-head`, `kat-error-431-sendable`, `kat-sendable-BadRequest-HEAD`, `kat-sendable-ContentTooLarge-HEAD`, `kat-sendable-UriTooLong-HEAD` (+5) | `response_checks-ok`, `checks-bodiless` | `wire:response_checks` | caught by KAT |
+| T5 | 204 with Content-Length accepted (mandatory) | `kat-204-cl`, `kat-204-cl0` | `response_checks-ok`, `checks-bodiless` | `wire:response_checks` | caught by KAT |
+| T6 | Host count unchecked | `kat-two-hosts` | `request_checks-ok` | `wire:request_checks` | caught by KAT |
+| T7 | whitespace before the colon accepted | `kat-ws-colon`, `kat-head-refused`, `kat-http10-bad-field` | `field_at-ok` | `wire:field_line` | caught by KAT |
+| T8a | head limit off by one (8193) | `kat-head-over` | `head_end-bounds`, `head_end-hit`, `head_end-append-some`, `head_end-append-none`, `head_end-prefix`, `head_end-snoc-hit` (+2) | `wire:head_end` | caught by KAT |
+| T8b | 431 only from 8193 bytes | `kat-head-noend`, `kat-head-noend-head` | `stab-decide`, `decide-complete-le`, `decide-not-trunc`, `refused-facts-o`, `step-read-none`, `step-pending` (+1) | `wire:parse_request-returns` | caught by KAT |
+| T9 | chunked not required last | `kat-te-chunked-gzip` | — | `wire:te_ok` | caught by KAT |
+| T10 | percent triplet hex digits unchecked | `kat-pct-bad` | — | `wire:uri-step` | caught by KAT |
+| T11 | the server refusing without queuing the error response | `kat-server-refuse` | `refuse-b`, `step-read-none`, `step-head` | `engine:refuse` | caught by KAT |
+| T12a | written accepting k > queue length (server) | `kat-server-written-over` | `server_written-b`, `written-nd`, `quiet-written`, `server_written-ff` | `engine:server_written` | caught by KAT |
+| T12b | written accepting k > queue length (client) | `kat-client-written-over` | `client_written-b`, `cwritten-ndc`, `cwritten-live`, `client_written-cf`, `client-ack`, `cwritten-le` | `engine:client_written` | caught by KAT |
+| T13 | a HEAD response written with its body | `kat-error-400-head`, `kat-error-431-sendable`, `kat-sendable-BadRequest-HEAD`, `kat-sendable-ContentTooLarge-HEAD`, `kat-sendable-UriTooLong-HEAD`, `kat-sendable-FieldsTooLarge-HEAD` (+4) | — | `encode:serialize_response`, `encode:response_len` | caught by KAT |
+| T14 | 304 let through | `kat-encode-304-cl` | `encode-response-roundtrip` | `encode:response_send_ok`, `encode:encode_response` | caught by KAT |
+| T15 | Trailer missed as a forbidden field | `kat-encode-trailer`, `kat-req-trailer` | — | `encode:outward_note` | caught by KAT |
+| X1 | target limit 2049 | `kat-target-over` | — | `wire:request_line-is` | caught by KAT |
+| X2 | request-line limit 2101 | `kat-line-over` | — | `wire:request_line-is` | caught by KAT |
+| X3 | status-line limit 513 | `kat-status-line-over`, `kat-status-line-over-http10` | — | `wire:response_head` | caught by KAT |
+| X4 | field-line limit 4097 | `kat-field-line-over` | — | `wire:field_line` | caught by KAT |
+| X5 | 33 field lines | `kat-fields-over` | — | `wire:fields` | caught by KAT |
+| X6 | row 4 (line > 2100, 400) before row 3 (target > 2048, 414) | `kat-target-and-line-over` | `request_line-ok` | `wire:request_line-is` | caught by KAT |
+| X7 | client: HEAD/204/304 row before the Transfer-Encoding row | `kat-head-chunked`, `kat-te-gzip-head` | `response_checks-ok`, `checks-bodiless` | `wire:response_checks` | caught by KAT |
+| X8 | version (501) before the field lines (400/431) | `kat-http10-bad-field` | `version_then-ok` | `wire:request_head-returns` | caught by KAT |
+| X9 | client: invalid Connection list accepted | `kat-connection-bad` | `response_checks-ok`, `checks-bodiless` | `wire:response_checks` | caught by KAT |
+| X10 | client: 204 with Transfer-Encoding Unsupported, not Malformed | `kat-204-te` | `response_checks-ok`, `checks-bodiless` | `wire:response_checks` | caught by KAT |
+| X11 | authority-form with an empty port | `kat-connect-no-port` | — | `wire:authority_ok` | caught by KAT |
+| X12 | row 16 (413) before rows 13–15 (501) | `kat-absolute-cl-big` | `request_profile-ok` | `wire:request_checks` | caught by KAT |
+| X13 | client: version (Unsupported) before the status-line limit (TooLarge) | `kat-status-line-over-http10` | `status_line-ok`, `head-bodiless` | `wire:response_head` | caught by KAT |
+| X14 | a 431 refusal of a HEAD request flagged as not HEAD | `kat-head-noend-head` | `stab-decide`, `decide-complete-le`, `decide-not-trunc`, `refused-facts-o`, `step-read-none`, `step-pending` (+1) | `wire:parse_request-returns` | caught by KAT |
+| X15 | Upgrade list validity unchecked | `kat-upgrade-bad` | `request_checks-ok` | `wire:request_checks` | caught by KAT |
+| X16 | TE not connection-specific | `kat-end-to-end`, `kat-connection-fields` | — | `fields:connection_specific` | caught by KAT |
+| X17 | Connection options matched case-sensitively | `kat-end-to-end`, `kat-connection-fields` | — | `fields:nominated` | caught by KAT |
+| X18 | control: chunked twice accepted | `kat-te-chunked-twice` | — | `wire:te_ok` | caught by KAT |
+| X19 | HEAD_MAX 8193 (the shared constant) | `kat-head-over`, `kat-head-noend`, `kat-head-noend-head` | `decide-inv`, `decide-resp-inv` | `engine:absorb`, `engine:server_read`, `engine:client_read`, `wire:parse_request-returns`, `wire:parse_response-returns`, `wire:head_end` | caught by KAT |
+
+Counts: 37 planted; 37 refused by a known answer; 0 by a theorem or implementation proof alone;
+0 by nothing. The theorem column again includes lemmas whose proofs restate the planted text
+(see the note above the first twin table).
+
+<details><summary>The exact patches (old → new, ⏎ = newline)</summary>
+
+```
+T1 Message.antt: (ReqComplete (request m t fs (slice buf e (e + cl))) (e + cl))
+    → (ReqComplete (request m t fs (slice buf e (e + cl))) (suc (e + cl)))
+T2 Message.antt: abbrev pub with_line : Result Field Fault
+    → abbrev pub dup_next : Field → List Field → Bool⏎dup_next _ [] = false⏎dup_next l (g ∷ _) = same l.name g.name⏎⏎abbrev pub with_line : Result Field Fault
+T2 Message.antt: with_line (Ok l) (Ok ls) = Ok (l ∷ ls)
+    → with_line (Ok l) (Ok ls) = Ok (cond (dup_next l ls) ls (l ∷ ls))
+T3a Message.antt: cond (leb (e + cl) (length buf)) (ReqComplete
+    → cond (leb (e + cl) (suc (length buf))) (ReqComplete
+T3b Message.antt: cond (leb (e + cl) (length buf)) (RespComplete
+    → cond (leb (e + cl) (suc (length buf))) (RespComplete
+T4 Message.antt: (cond (is_head m || eqb st 204 || eqb st 304)
+    → (cond (eqb st 204 || eqb st 304)
+T5 Message.antt: (cond (eqb st 204 && (ltb 0 s.lengths || ltb 0 s.codings))
+    → (cond (eqb st 204 && ltb 0 s.codings)
+T6 Message.antt: (cond (not (eqb s.hosts 1) || not (same s.host auth))
+    → (cond (not (same s.host auth))
+T7 Message.antt: || not (all_in Tchar buf p c)
+    → || not (all_in Tchar buf p (rskip Ows buf p c))
+T7 Message.antt: (Ok (field (slice buf p c)
+    → (Ok (field (slice buf p (rskip Ows buf p c))
+T8a Bytes.antt: head_end buf = search buf 4 (min (length buf) HEAD_MAX)
+    → head_end buf = search buf 4 (min (length buf) (suc HEAD_MAX))
+T8b Message.antt: cond (leb HEAD_MAX (length buf)) (Refused FieldsTooLarge
+    → cond (leb (suc HEAD_MAX) (length buf)) (Refused FieldsTooLarge
+T9 Message.antt: te_ok i = i.ok && eqb i.chunked 1 && i.last
+    → te_ok i = i.ok && eqb i.chunked 1
+T10 Bytes.antt: (ltb (a + 2) b && is_hex (byte_at buf (a + 1)) && is_hex (byte_at buf (a + 2)) && uri_n k buf (a + 3) b fuel)
+    → (ltb (a + 2) b && uri_n k buf (a + 3) b fuel)
+T11 Engine.antt:     (server s.auth s.date (SFailed (Refusal c)) (error_response c h s.date),⏎     step taken [ Fail (Refusal c), Write (length (error_response c h s.date)) ])
+    →     (server s.auth s.date (SFailed (Refusal c)) [],⏎     step taken [ Fail (Refusal c), Close ])
+T12a Engine.antt:     cond (leb k (length s.out))
+    →     cond (leb k (length s.out) || ltb 0 k)
+T12b Engine.antt: client_written c (CRead m h) k =⏎    cond (leb k (length c.out))
+    → client_written c (CRead m h) k =⏎    cond (leb k (length c.out) || ltb 0 k)
+T13 Encode.antt: ++ cond (is_head m) [] r.body))
+    → ++ r.body))
+T14 Encode.antt:       && not (eqb r.status 304)⏎
+    → 
+T15 Encode.antt:  || named f.name TRAILER
+    → 
+X1 Bytes.antt: TARGET_MAX = 2048
+    → TARGET_MAX = 2049
+X2 Bytes.antt: REQUEST_LINE_MAX = 2100
+    → REQUEST_LINE_MAX = 2101
+X3 Bytes.antt: STATUS_LINE_MAX = 512
+    → STATUS_LINE_MAX = 513
+X4 Bytes.antt: FIELD_LINE_MAX = 4096
+    → FIELD_LINE_MAX = 4097
+X5 Bytes.antt: FIELD_COUNT_MAX = 32
+    → FIELD_COUNT_MAX = 33
+X6 Message.antt:       (cond (ltb TARGET_MAX (s2 - suc s1)) (HeadRefused UriTooLong)⏎        (cond (ltb REQUEST_LINE_MAX l0) (HeadRefused BadRequest)
+    →       (cond (ltb REQUEST_LINE_MAX l0) (HeadRefused BadRequest)⏎        (cond (ltb TARGET_MAX (s2 - suc s1)) (HeadRefused UriTooLong)
+X7 Message.antt:         (cond (ltb 0 s.codings) (HeadFailed Unsupported)⏎          (cond (is_head m || eqb st 204 || eqb st 304) (RespHeadOk st reason fs 0)
+    →         (cond (is_head m || eqb st 204 || eqb st 304) (RespHeadOk st reason fs 0)⏎          (cond (ltb 0 s.codings) (HeadFailed Unsupported)
+X8 Message.antt: version_then _ _ _ _ _ (Err f) = HeadRefused (fault_code f)
+    → version_then _ _ _ _ v (Err f) = cond v (HeadRefused (fault_code f)) (HeadRefused NotImplemented)
+X9 Message.antt: cond (framing_invalid s || not s.conn_ok) (HeadFailed Malformed)
+    → cond (framing_invalid s) (HeadFailed Malformed)
+X10 Message.antt: (cond (eqb st 204 && (ltb 0 s.lengths || ltb 0 s.codings))
+    → (cond (eqb st 204 && ltb 0 s.lengths)
+X11 Message.antt:  && ltb (rskip Digit buf a b) b && ltb a
+    →  && ltb a
+X12 Message.antt:     cond (not (is_origin (target_form buf s1 (suc s1) s2))) (HeadRefused NotImplemented)⏎      (cond (ltb 0 s.codings || ltb 0 s.expects || ltb 0 s.upgrades) (HeadRefused NotImplemented)⏎        (cond (ltb BODY_MAX (body_length s)) (HeadRefused ContentTooLarge)
+    →     cond (ltb BODY_MAX (body_length s)) (HeadRefused ContentTooLarge)⏎      (cond (not (is_origin (target_form buf s1 (suc s1) s2))) (HeadRefused NotImplemented)⏎        (cond (ltb 0 s.codings || ltb 0 s.expects || ltb 0 s.upgrades) (HeadRefused NotImplemented)
+X13 Message.antt:       (cond (ltb STATUS_LINE_MAX l0) (HeadFailed TooLarge)⏎        (cond (not (version_11 buf 0)) (HeadFailed Unsupported)
+    →       (cond (not (version_11 buf 0)) (HeadFailed Unsupported)⏎        (cond (ltb STATUS_LINE_MAX l0) (HeadFailed TooLarge)
+X14 Message.antt: (Refused FieldsTooLarge (head_prefix (take HEAD_MAX buf)))
+    → (Refused FieldsTooLarge false)
+X15 Message.antt: (not (s.conn_ok && s.expect_ok && s.upgrade_ok))
+    → (not (s.conn_ok && s.expect_ok))
+X16 Message.antt:       || named n [ 116, 101 ] || named n TRANSFER_ENCODING
+    →       || named n TRANSFER_ENCODING
+X17 Message.antt: nominated (o ∷ os) n = same (lower_all o) (lower_all n) || nominated os n
+    → nominated (o ∷ os) n = same o n || nominated os n
+X18 Message.antt: te_ok i = i.ok && eqb i.chunked 1 && i.last
+    → te_ok i = i.ok && ltb 0 i.chunked && i.last
+X19 Bytes.antt: HEAD_MAX = 8192
+    → HEAD_MAX = 8193
+```
+
+</details>

@@ -133,8 +133,9 @@ Open        the trace and submit theorems from server_open / client_open
 **Mutation evidence** (`docs/PROOFS.md`; CONVENTIONS "Twins, mutation and planted bugs"): 34
 implementation plants by W6 and 20 more by the workers who wrote each crate, every one refused by
 a proof; 37 twin plants, 26 of which escaped every known answer at the time (2 escaped every
-check): 33 known answers were added to close them. The campaign was not rerun after that
-addition. Each later change carried its own plants (WA: 11, W7: 2, W8: 1 and 2, WC: 1, WB: 2), all refused.
+check): 33 known answers were added to close them. Rerun at `05737e9` against the current
+twin and its 166 known answers, every one of the 37 twin plants is refused by a known answer
+(none escapes). Each later change carried its own plants (WA: 11, W7: 2, W8: 1 and 2, WC: 1, WB: 2), all refused.
 
 **The paper step.** By induction over the adapter's Input calls: the executable model starts in
 `Server::open`'s (or a successful `submit`'s) state with nothing pending; each call presents
