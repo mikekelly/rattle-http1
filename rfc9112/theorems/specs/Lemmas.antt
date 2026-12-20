@@ -4,3 +4,4 @@ pub mod Suffix
 pub mod Absorb
 pub mod Agree
 pub mod Partition
+pub mod NoDispatch

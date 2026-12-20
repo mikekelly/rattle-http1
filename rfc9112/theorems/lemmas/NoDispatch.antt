@@ -1,0 +1,70 @@
+-- T-NODISPATCH (PLAN §5), from T-AGREE: a fed server dispatches a request only when the stream
+-- completes one, and then exactly once and exactly that request; a refusal never dispatches and
+-- leaves exactly the error response queued.
+
+from RattleGenerated.Prelude use Bool, List, [], drop, ℕ, ◌++◌, ◌∷◌, ◌≡◌
+from std.List use append-nil
+from std.Path use ap, refl, sym, ◌∙◌
+from Rattle.rfc9112.specs.Message use
+    Code, ReqComplete, ReqIncomplete, ReqOutcome, ReqTruncated, Refused, Request, parse_request
+from Rattle.rfc9112.specs.Encode use error_response
+from Rattle.rfc9112.specs.Engine use
+    Action, Close, Deliver, Dispatch, Fail, NeedInput, Refusal, SFailed, Write, feed_server, server,
+    server_new
+from Rattle.rfc9112theorems.specs.Lemmas.Defs use act_of, acts_of, concat
+from Rattle.rfc9112theorems.specs.Lemmas.Agree use server-agree, server_acts, server_after, server_state
+
+-- The requests that a list of actions dispatches, in order.
+abbrev pub dispatched : List Action → List Request
+dispatched [] = []
+dispatched (NeedInput ∷ r) = dispatched r
+dispatched (Write _ ∷ r) = dispatched r
+dispatched (Dispatch q ∷ r) = q ∷ dispatched r
+dispatched (Deliver _ ∷ r) = dispatched r
+dispatched (Close ∷ r) = dispatched r
+dispatched (Fail _ ∷ r) = dispatched r
+
+-- The request that an outcome dispatches, if any.
+abbrev pub outcome_dispatch : ReqOutcome → List Request
+outcome_dispatch (ReqComplete r _) = [ r ]
+outcome_dispatch ReqIncomplete = []
+outcome_dispatch (Refused _ _) = []
+outcome_dispatch ReqTruncated = []
+
+pub dispatched-acts_of : (l : List Action) → dispatched (acts_of l) ≡ dispatched l
+dispatched-acts_of [] = refl
+dispatched-acts_of (NeedInput ∷ r) = dispatched-acts_of r
+dispatched-acts_of (Write n ∷ r) = dispatched-acts_of r
+dispatched-acts_of (Dispatch q ∷ r) = ap (λ w. q ∷ w) (dispatched-acts_of r)
+dispatched-acts_of (Deliver p ∷ r) = dispatched-acts_of r
+dispatched-acts_of (Close ∷ r) = dispatched-acts_of r
+dispatched-acts_of (Fail f ∷ r) = dispatched-acts_of r
+
+pub dispatched-server_acts : (date : List ℕ) (o : ReqOutcome) → dispatched (server_acts date o) ≡ outcome_dispatch o
+dispatched-server_acts date (ReqComplete r n) = refl
+dispatched-server_acts date ReqIncomplete = refl
+dispatched-server_acts date (Refused c h) = refl
+dispatched-server_acts date ReqTruncated = refl
+
+-- **T-NODISPATCH (server).** For every partition cs of x: the requests dispatched are exactly
+-- [ r ] when `parse_request auth x ≡ ReqComplete r n`, and none otherwise.
+pub server-dispatches : (auth date : List ℕ) (cs : List (List ℕ))
+    → dispatched (feed_server (server_new auth date) [] cs).actions ≡ outcome_dispatch (parse_request auth (concat cs))
+server-dispatches auth date cs =
+    sym (dispatched-acts_of (feed_server (server_new auth date) [] cs).actions)
+      ∙ ap dispatched (server-agree auth date cs).1
+      ∙ dispatched-server_acts date (parse_request auth (concat cs))
+
+pub server-dispatch-once : (auth date : List ℕ) (cs : List (List ℕ)) (r : Request) (n : ℕ)
+    → parse_request auth (concat cs) ≡ ReqComplete r n
+    → dispatched (feed_server (server_new auth date) [] cs).actions ≡ [ r ]
+server-dispatch-once auth date cs r n h = server-dispatches auth date cs ∙ ap outcome_dispatch h
+
+-- A refused stream never dispatches, and the server fails with exactly E's error response queued.
+pub server-refused : (auth date : List ℕ) (cs : List (List ℕ)) (c : Code) (hp : Bool)
+    → parse_request auth (concat cs) ≡ Refused c hp
+    → (dispatched (feed_server (server_new auth date) [] cs).actions ≡ [])
+      × ((feed_server (server_new auth date) [] cs).state ≡ server auth date (SFailed (Refusal c)) (error_response c hp date))
+server-refused auth date cs c hp h =
+    (server-dispatches auth date cs ∙ ap outcome_dispatch h,
+     (server-agree auth date cs).0 ∙ ap (server_state auth date (concat cs)) h)
