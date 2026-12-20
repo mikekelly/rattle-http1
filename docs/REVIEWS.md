@@ -79,7 +79,7 @@ results are sound on review." **Disposition:** every blocking item fixed and pro
 | S3 | Connection separation only in the twin | **Fixed**: `http1_fields` (W7, `8904909`) proved equal to the twin; driver command and `tests/connection.py`. |
 | S4 | The client called a valid non-chunked Transfer-Encoding Malformed | **Fixed** (`9281c84`): for responses a syntactically valid coding list is Unsupported (D-H3), an invalid one Malformed; request dispositions unchanged. |
 | S5 | No hostname bound in `auth_shape` | **Fixed** (`9281c84`): host ≤ 253 bytes; T-BOUND proved for every reachable state (`Bound.antt`, W8), including the date. |
-| S6 | E's 431 status line is 44 bytes, PROFILE says "< 40" | **Change request E-CR4** (rattle-http `a70bb7c`): "< 48" proposed; the 512 limit is respected. |
+| S6 | E's 431 status line is 44 bytes, PROFILE says "< 40" | **Change request E-CR4** (rattle-http `a70bb7c`), **approved as CR-4** (rattle-http `cd78255`): the generated maximum is "< 48"; the 512 limit is respected; the standard reason phrase stays. |
 | S7 | Claims table statuses | **Fixed** in README: the twin's review attributed per review; KATs as proved equations; 400/501 split **Reviewed** with the no-dispatch implication proved; Connection separation **Proved**; cost moved to "not claimed"; the open serializability row names its first goal; mutation counts moved out of the table; "What is not claimed" expanded (raw serializers, date semantics, trace completeness). |
 | S8 | Production output boundary untested | **Fixed** (`07bd345`): 73,728 / 73,729 both ways in `limits.py`. |
 | S9 | SPEC-REVIEW omissions | **Fixed** in `docs/SPEC-REVIEW.md` (client transfer coding, §6.1 for 204 TE, TE versus Transfer-Encoding, Trailer, Date §5.6.7, GET/HEAD request content, 205 at sender and recipient, the client's limits, the authority shape, bare CR's known answer). |
@@ -103,6 +103,22 @@ sufficiently for F to proceed against the published contracts and theorems." No 
 | 2 | `client-i2-mixed` lacks the cumulative consumption equation | **Fixed** (WB, `a4a21c4`): `MixP` carries `ccons_of m y + F.consumed ≡ ccons_of m (y ++ chunks es)`; `client-mixed` gains consumption and leftover; `client-mixed-complete` and `client-i2-mixed-exact` give, when q is delivered, consumption n with `parse_response r.method (take n x) ≡ RespComplete q n` |
 | 3 | The README's description of client traces before the submit is wrong (an empty Input and `Written 0` are ignored in `CIdle`) | **Fixed** (WB, `e588d05`, `Idle.antt`): `client-new-once` for any event list from `client_new` (and `client-open-once`): no delivery, or idle no-ops, the one successful submit of r, then at most one delivery, completed for `r.method` by the bytes consumed after the submit; README wording corrected |
 | 4 | PLAN/HANDOFF said "exactly one" `Connection: close`; F's field-filtering obligation missing; 204 exception | **Fixed** (`8ef4dfb`): at least one, every line exactly `close`, repeats allowed; HANDOFF directs F to `http1_fields::end_to_end` before interpreting application fields; 204 and 205 rules stated |
-| 5 | E-CR4 (status-line generated maximum) unresolved | Awaiting the orchestrator (rattle-http `a70bb7c`) |
+| 5 | E-CR4 (status-line generated maximum) unresolved | **Resolved**: approved as CR-4 (rattle-http `cd78255`), "< 48" |
 | 6 | Claims and standards wording | **Fixed** (`8ef4dfb`): the cost row removed from the table (explained under "What is not claimed"); the partition row distinguishes EOF equality from the EOF rule's evidence; review attribution per review; the client's token-only coding grammar; GET/HEAD content at the sender; response Upgrade/Expect/Trailer; `error_response`'s date precondition documented (README, HANDOFF) |
 | Note | Two known-answer declarations repeat earlier equations | Recorded: 166 is a count of checked declarations, not of distinct cases |
+
+## CR-9: the final libraries review (Astra, `rattle/logs/astra-final-libraries/verdict.md`), findings 10 and 14
+
+E was reopened for a documentation and script round under the orchestrator's CR-9 rulings.
+
+| # | Finding | Disposition |
+|---|---|---|
+| 10 | Two claims-table phrases (README rows on errors-never-dispatch and I-2, and the arbitrary-trace bullet) imply stronger trace guarantees than the theorems: arbitrary traces give **at most** one delivery; exactly one needs a successful encoding, admissible acknowledgements and a complete response feed; a failed server still emits `Write`/`Close` while draining its error response | **Fixed** in README: "nothing after a `Fail`" is now "no subsequent dispatch or delivery after a `Fail`", saying that a failed server may still emit `Write` and `Close` while it drains; the I-2 row states **at most one** delivery on any event list from `client_new` (`client-new-once`) and **exactly one** only under its conditions (successful `encode_request`, acknowledgements within the queue, Input chunks completing a response: `client-i2`, `client-i2-mixed-exact`); the arbitrary-trace bullet and the theorem list say the same. No theorem changed. |
+| 14 | Reproduction and status records stale: `tools/b`'s lock path, the reproduction commands, HANDOFF's CR-1/CR-4 status, historical against final hashes | **Fixed**: `tools/b` calls the sibling-relative `../rattle-http/tools/slice-lock` (no `/home/ubuntu` path; `SLICE=…` picks the slice; the fd-9 workaround is gone since F-CR4); the README's "Building and testing" lists the three sibling checkouts, the compiler check, the `user.bazelrc` to create, and the full commands, including the known answers' regeneration check (`git diff --exit-code`); HANDOFF records CR-1 and CR-4 as approved (no change request open) and every removed worktree; the README separates the final-pin driver hash from three historical ones, by revision; REVIEWS E-R2 S6 and the re-review's item 5 record CR-4. |
+
+**Rebuild.** These changes touch no build input. The build was rerun with the new `tools/b` on
+slice 8-15 (the slice C shares), 20 Dec 22:23–22:49 UTC: `SLICE=8-15 tools/b build //...` exit 0
+(Rattle's own libraries were rechecked, since the slice changed the actions' environment); the
+driver's SHA-256 is unchanged, `fa092195c4c65910d6105080df20e148584ed5af82e18cb33cff3f5b6ca1cd30`;
+`python3 -I tests/run_all.py` 7 of 7 files pass; `python3 -I tools/kats.py` regenerates the
+known answers unchanged.

@@ -1,23 +1,25 @@
 #!/usr/bin/env bash
-# tools/b ARGS...: `bazel ARGS` on this lead's slice (cores 16-23, nice 19), quiet output.
+# tools/b ARGS...: `bazel ARGS` through rattle-http's slice lock, with quiet output (errors,
+# open goals and the full log's path).
 #
-# Takes the same exclusive lock as rattle-http/tools/slice-lock (CONVENTIONS.md, "Host rules"),
-# but keeps the lock's descriptor out of Bazel: slice-lock execs Bazel with the descriptor
-# open, so the Bazel server that the client starts inherits it and holds the slice after the
-# build ends (the next build on the slice then waits on its own server). Here the lock is held
-# by this script while Bazel runs, and Bazel gets the descriptor closed (`9>&-`).
+# The lock is rattle-http's `tools/slice-lock` (CONVENTIONS.md, "Host rules"), found in the
+# sibling checkout `../rattle-http` next to this repository; it runs Bazel at nice 19 on one
+# 8-core slice, holding that slice's lock, and closes the lock's descriptor for the command (CR-1,
+# F-CR4), so a Bazel server never keeps the slice. The slice is 16-23 unless SLICE says otherwise
+# (`SLICE=8-15 tools/b build //...`). A Bazel server keeps the CPU affinity of the client that
+# started it: run `bazel shutdown` before building on another slice.
 set -uo pipefail
-cd "$(dirname "$0")/.."
-slice=16-23
-dir="${XDG_CACHE_HOME:-$HOME/.cache}/rattle-http"
-mkdir -p "$dir"
-exec 9>"$dir/slice-$slice.lock"
-flock -w "${SLICE_LOCK_WAIT:-3600}" 9 || { echo "tools/b: slice $slice busy" >&2; exit 4; }
-free_gb=$(( $(df -B1 --output=avail /home | tail -1 | tr -dc '0-9') / 1000000000 ))
-[ "$free_gb" -ge 30 ] || { echo "tools/b: only ${free_gb} GB free under /home" >&2; exit 3; }
+root="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$root"
+slice="${SLICE:-16-23}"
+lock="$root/../rattle-http/tools/slice-lock"
+if [ ! -x "$lock" ]; then
+  echo "tools/b: no slice-lock at $lock (check out rattle-http next to this repository)" >&2
+  exit 2
+fi
 log="${TMPDIR:-/tmp}/rattle-http1-b.$$.log"
-RATTLE_SLICE=$slice nice -n 19 taskset -c $slice bazel "$@" >"$log" 2>&1 9>&-
+"$lock" "$slice" -- bazel "$@" >"$log" 2>&1
 status=$?
-grep -E "^(error|warning: unused)|^ *--> |^    goal|^ERROR" "$log" | grep -v "Use --sandbox_debug" | awk "!seen[\$0]++" | head -${B_LINES:-60}
+grep -E "^(error|warning: unused)|^ *--> |^    goal|^ERROR|^slice-lock" "$log" | grep -v "Use --sandbox_debug" | awk "!seen[\$0]++" | head -"${B_LINES:-60}"
 echo "exit $status (log $log)"
 exit $status

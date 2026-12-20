@@ -90,15 +90,17 @@ Events      *-eof-nodispatch, *-respond-, *-written-, client-submit-/eof-/writte
             server-failed-absorbs, server-quiet-step, client-done-absorbs   failed and finished engines absorb every event
             server-trace-dispatch   for ANY event list from server_new: at most one Dispatch r, and parse_request auth z ≡ ReqComplete r |z|
                                     for z the bytes consumed by the Input steps up to it        (client-trace-deliver likewise)
-AfterFail   server-no-dispatch-after-fail, client-no-deliver-after-fail   nothing is dispatched or delivered after a Fail
+AfterFail   server-no-dispatch-after-fail, client-no-deliver-after-fail   no subsequent dispatch or delivery after a Fail
+                                (a failed server may still emit Write and Close while it drains its error response)
 Association client-submit       encode_request auth r OUTPUT_MAX ≡ Ok b → submit from client_new gives CRead r.method with queue b,
                                   [Write |b|], and b ≡ serialize_request r          (client-submit-err: Unencodable, nothing queued)
             client-acks         acknowledgements within the queue keep the phase and drop exactly what was sent
-            client-i2           submit, acknowledgements, then Input chunks cs: Deliver q iff parse_response r.method (concat cs) ≡ RespComplete q n
+            client-i2           a successful submit, acknowledgements within the queue, then Input chunks cs:
+                                  Deliver q iff parse_response r.method (concat cs) ≡ RespComplete q n, and then exactly once
 Mixed       client-i2-mixed     the same with acknowledgements interleaved with the chunks (delivery discards any unsent request bytes)
             client-i2-mixed-exact  when a Deliver q occurs: consumed ≡ n, parse_response r.method (take n x) ≡ RespComplete q n, left ≡ drop n x
 Idle        client-new-once     for ANY event list from client_new (or client_open): no delivery, or idle no-ops, the one successful
-                                  submit of r, then at most one Deliver q, completed for r.method by the bytes consumed after the submit
+                                  submit of r, then AT MOST one Deliver q, completed for r.method by the bytes consumed after the submit
 RoundTrip   encode-request-roundtrip   encode_request auth r cap ≡ Ok s → parse_request auth s ≡ ReqComplete r |s|
             encode-response-roundtrip  encode_response m r cap ≡ Ok s → parse_response m s ≡ RespComplete (head_view m r) |s|
 Bound       server-step-bounded, client-step-bounded, *-open-reachable-bounded
@@ -120,8 +122,8 @@ Open        the trace and submit theorems from server_open / client_open
 | A decided outcome never changes with more bytes; a completion takes no more bytes than are there | **Proved** | `Stability.antt` |
 | **Suffix preservation**: a complete message is exactly head then body; consumption is its length; what follows is untouched | **Proved** | `Suffix.antt`, `server-agree` (`left`) |
 | **The I3 partition theorem**, both roles, EOF compared separately | **Proved** for the twin's `feed` (the EOF step after any partition equals the one after a single Input; what that EOF step does is the twin's `eof` rule, tested against `parse_*_eof` on the executable at every position). For the executable, each event is proved equal to the twin's step; the executable's run is `feed` under one adapter invariant (below), which is a paper step | `Partition.antt`, `Agree*.antt`, `tests/framing.py` |
-| **Errors never dispatch**: no event other than an Input that completes a request dispatches; refusals queue exactly E's error response; failed engines absorb; nothing after a `Fail`; at most one dispatch in any trace, of the request that the consumed bytes parse to | **Proved** | `NoDispatch.antt`, `Events.antt`, `AfterFail.antt` |
-| E's part of THEOREM.md I-2: the client queues exactly `serialize_request r` of its one request and delivers only the response that `parse_response r.method` reads from the bytes it consumed (consumption equal to that response's length), exactly once, with acknowledgements before or interleaved, and from `client_new` for any event list | **Proved** (TLS AppData exactness and the health request's construction are D2's and F's) | `Association.antt`, `Mixed.antt`, `Idle.antt` |
+| **Errors never dispatch**: no event other than an Input that completes a request dispatches; refusals queue exactly E's error response; a failed engine stays failed (a failed server only drains its queued error response, which may emit `Write` and `Close`); no subsequent dispatch or delivery after a `Fail`; at most one dispatch in any trace, of the request that the consumed bytes parse to | **Proved** | `NoDispatch.antt`, `Events.antt`, `AfterFail.antt` |
+| E's part of THEOREM.md I-2: a successful submit queues exactly `serialize_request r` of the client's one request and keeps `r.method`; on any event list from `client_new` there is **at most one** delivery, and a delivered response is the one that `parse_response r.method` reads from the bytes consumed after the submit (`client-new-once`). **Exactly one** delivery when the request encodes (`encode_request … ≡ Ok b`), the acknowledgements stay within the queue, and the Input chunks complete a response: then it is delivered once, consuming exactly that response's bytes, with acknowledgements before or interleaved (`client-i2`, `client-i2-mixed-exact`) | **Proved** (TLS AppData exactness and the health request's construction are D2's and F's) | `Association.antt`, `Mixed.antt`, `Idle.antt` |
 | Bounded retained state (T-BOUND) for every state reachable by any event list from an opened engine: head, body, target, fields (name, colon and value ≤ 4,096 each), reason, queue, date and authority | **Proved** | `Bound.antt` |
 | The 400 / 501 split | **Reviewed**: exact as PROFILE says, coarser where **D-H5** declares. That neither status accepts or dispatches is **proved** (above) | PLAN §3, PROFILE D-H5 |
 | Connection-specific fields kept apart (RFC 9110 §7.6.1): Connection, the fields its options name, and the fixed set; the parsed message keeps every field in order | **Proved** (`http1_fields` equals the twin) | `fields/src/lib.rt` |
@@ -164,29 +166,53 @@ covered. F's adapter is where this invariant becomes a checked contract.
   channels; `written` copies the remaining queue on each call.
 - **Raw serializers.** `serialize_*` check nothing; only `encode_*` and the engines guarantee a
   sendable message.
-- **Completeness over arbitrary traces.** Arbitrary event lists get at-most-once and soundness
-  (`server-trace-dispatch`, `client-new-once`); completeness (a complete message is dispatched or
-  delivered) holds for Input feeds and the adapter's interleaved feed, since EOF or misuse can
-  come first in an arbitrary list.
+- **Exactly-once over arbitrary traces.** Arbitrary event lists get at most one dispatch or
+  delivery, and soundness (`server-trace-dispatch`, `client-new-once`). Exactly one is proved
+  only under its conditions: for the server, an Input feed of a complete request
+  (`server-dispatches`); for the client, a successful encoding, acknowledgements within the
+  queue, and Input chunks that complete a response (`client-i2`, `client-i2-mixed-exact`). In
+  an arbitrary list, EOF, misuse or a failed encoding can come first.
 - **Socket delivery and the adapter.** I3's adapter, TLS and sockets are F's and D's
   (THEOREM.md A-TRANS); the paper step above.
 - **The driver's own text handling**, which has no contract.
 
 ## Building and testing
 
-Rattle `3237c1496bb7566637d2bacf51c67d8c984d4e56` by `local_path_override` (`../rattle/rattle`),
-compiler SHA-256 `f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0`. No other
-module dependency. On the shared host, through the slice lock:
+**What a checkout needs.** Three sibling checkouts in one directory: this repository, `rattle`
+at `3237c1496bb7566637d2bacf51c67d8c984d4e56` (the `local_path_override` is `../rattle/rattle`;
+its compiler's SHA-256 must be `f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0`),
+and `rattle-http`, whose `tools/slice-lock` `tools/b` runs. No other module dependency. The
+machine settings are not in git (`user.bazelrc` is ignored); create them as CONVENTIONS.md says:
 
 ```sh
-tools/b build //...                    # every crate, the known answers, the theorems and the driver verdict
-sha256sum bazel-bin/cli/http1cli       # fa092195c4c65910d6105080df20e148584ed5af82e18cb33cff3f5b6ca1cd30
-python3 -I tests/run_all.py            # 7 test files on that executable, about 3 s
-python3 -I tools/kats.py               # regenerates rfc9112/kats/lemmas/*.antt
+cd rattle-http1
+sha256sum ../rattle/rattle/build/rattle      # f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0
+printf 'build --repository_cache=%s\nbuild --jobs=8\n' "$(cd .. && pwd)/rattle/downloads/bazel-repo-cache" > user.bazelrc
 ```
 
-`tools/b` takes rattle-http's slice lock for cores 16–23 (nice 19, `--jobs=8` from
-`user.bazelrc`) and prints errors and open goals compactly. The last results (20 Dec 2026):
+**Reproduce** (on the shared host, through the slice lock; `SLICE=8-15 tools/b …` for another
+slice, after `bazel shutdown`):
+
+```sh
+tools/b build //...                    # exit 0: every crate, the 166 known answers, the theorems, the driver verdict
+sha256sum bazel-bin/cli/http1cli       # the final-pin hash below
+python3 -I tests/run_all.py            # 7 of 7 test files on that executable, about 3 s (HTTP1CLI=… for another binary)
+python3 -I tools/kats.py && git diff --exit-code rfc9112/kats   # the known answers regenerate unchanged
+```
+
+`tools/b` prints errors and open goals compactly and the full log's path. The planted-bug
+campaigns are reproduced from `docs/PROOFS.md`, which lists each patch exactly.
+
+**Driver executable hashes** (`sha256sum bazel-bin/cli/http1cli`):
+
+| | SHA-256 | Revisions |
+|---|---|---|
+| **Final pin** | `fa092195c4c65910d6105080df20e148584ed5af82e18cb33cff3f5b6ca1cd30` | `d407c14` onwards (the last change to code the driver links), from clean builds at `3c13fa5` and `11b6a2f`; later commits change theorems, documents and scripts only; rebuilt with the same hash in the CR-9 round (slice 8-15, `docs/REVIEWS.md`) |
+| Historical | `2afc29ac1f8dd431af6d6dbee63f326c9b35ad409391552e91a330e492cacff4` | `9281c84`–`3110edb` (E-R2 fixes before the response Connection rule) |
+| Historical | `bf280e20f8e95bff884eb7e2a635508ee840177a8a9a6655ce58be36b6a7a05e` | `1c03c6e`–`8e7166b` (with `http1_fields`, before the E-R2 fixes) |
+| Historical | `5f72893262e7bb5d1e3e653e63e45d4cfb32d2ef2a99b1be776dd170173e5e5a` | `5c517ab`–`f9e240f` (the first driver; reviewed in E-R2) |
+
+The test counts below are the final pin's (20 Dec 2026):
 
 | Test file | Checks | What |
 |---|---|---|
