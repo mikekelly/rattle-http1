@@ -33,3 +33,8 @@ act_of (Fail f) = [ Fail f ]
 abbrev pub acts_of : List Action → List Action
 acts_of [] = []
 acts_of (a ∷ r) = act_of a ++ acts_of r
+
+-- The bytes of a list of chunks, in order.
+abbrev pub concat : List (List ℕ) → List ℕ
+concat [] = []
+concat (c ∷ cs) = c ++ concat cs

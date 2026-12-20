@@ -1,0 +1,138 @@
+-- How the engines read a head: `absorb` appends one byte at a time and stops at the first
+-- length at which the head ends or reaches HEAD_MAX. From a head with no end yet and below
+-- HEAD_MAX, it stops exactly at the head end of the whole stream (`head_end`), else at
+-- HEAD_MAX, else after every byte.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, leb, length, ltb, min, take, drop, true, ℕ,
+    ◌&&◌, ◌||◌, ◌+◌, ◌-◌, ◌++◌, ◌∷◌, ◌<◌, ◌≤◌, ◌≡◌, ◌≢◌, ◌⊎◌, inl, inr
+from native.List use length-append, take_left
+from native.Nat use min-eq_left
+from native.Bool use leb-eq-true_iff, leb-eq-false_iff
+from std.List use append-nil, append_assoc
+from std.Bool use false≢true, true≢false
+from std.Path use ap, ap₂, refl, sym, ◌∙◌
+from Rattle.rfc9112.specs.Bytes use HEAD_MAX, ends_head, head_end, search_n
+from Rattle.rfc9112.specs.Engine use absorb, one_more
+from Rattle.rfc9112theorems.specs.Lemmas.Stability use
+    bool-cases, cond-cases, head_end-append-none, head_end-append-some, none-some, search_n-append
+
+abbrev pub mk : List ℕ → ℕ → List ℕ × ℕ
+mk a b = (a, b)
+
+-- The length of the head once `absorb h buf` stops.
+abbrev pub abs_len : List ℕ → List ℕ → ℕ
+abs_len h [] = length h
+abs_len h (x ∷ xs) =
+    cond (ends_head (h ++ [ x ]) (suc (length h)) || leb HEAD_MAX (suc (length h))) (suc (length h)) (abs_len (h ++ [ x ]) xs)
+
+pub length-snoc : (h : List ℕ) (x : ℕ) → length (h ++ [ x ]) ≡ suc (length h)
+length-snoc h x = length-append h [ x ] ∙ omega
+
+pub abs_len-bounds : (h buf : List ℕ) → (length h ≤ abs_len h buf) × (abs_len h buf ≤ length h + length buf)
+abs_len-bounds h [] = (omega, omega)
+abs_len-bounds h (x ∷ xs) =
+    elim (bool-cases (ends_head (h ++ [ x ]) (suc (length h)) || leb HEAD_MAX (suc (length h)))) [
+      inl hb ↦ rw hb (omega, omega)
+    | inr hb ↦
+        let ih = abs_len-bounds (h ++ [ x ]) xs in
+        let ih0 = ih.0 in
+        let ih1 = ih.1 in
+        let l = length-snoc h x in
+        rw hb (omega, omega) ]
+
+-- `absorb` takes the first `abs_len` bytes of the whole.
+pub absorb-eq : (h buf : List ℕ) → absorb h buf ≡ mk (take (abs_len h buf) (h ++ buf)) (abs_len h buf - length h)
+absorb-eq h [] = ap₂ mk (sym (take_left h [])) omega
+absorb-eq h (x ∷ xs) =
+    let l = length-snoc h x in
+    let assoc : h ++ [ x ] ++ xs ≡ h ++ (x ∷ xs) = append_assoc h [ x ] xs in
+    elim (bool-cases (ends_head (h ++ [ x ]) (suc (length h)) || leb HEAD_MAX (suc (length h)))) [
+      inl hb ↦
+        let tk : take (suc (length h)) (h ++ (x ∷ xs)) ≡ h ++ [ x ] =
+            ap (λ k. take k (h ++ (x ∷ xs))) (sym l) ∙ ap (λ z. take (length (h ++ [ x ])) z) (sym assoc)
+              ∙ take_left (h ++ [ x ]) xs in
+        rw hb (ap₂ mk (sym tk) omega)
+    | inr hb ↦
+        let ih = absorb-eq (h ++ [ x ]) xs in
+        let b = abs_len-bounds (h ++ [ x ]) xs in
+        let b0 = b.0 in
+        rw hb (ap one_more ih ∙ ap₂ mk (ap (λ z. take (abs_len (h ++ [ x ]) xs) z) assoc) omega) ]
+
+-- ---- One more byte on a head with no end yet.
+
+pub search_n-snoc : (buf : List ℕ) (a n : ℕ) → search_n buf a n ≡ None
+    → search_n buf a (suc n) ≡ cond (ends_head buf (a + n)) (Some (a + n)) None
+search_n-snoc buf a zero h = ap (λ k. cond (ends_head buf k) (Some k) None) (omega)
+search_n-snoc buf a (suc n) h =
+    elim (cond-cases (ends_head buf a) (Some a) (search_n buf (suc a) n) None h) [
+      inl k ↦ absurd (none-some (sym k.1))
+    | inr k ↦
+        rw k.0 (search_n-snoc buf (suc a) n k.1 ∙ ap (λ j. cond (ends_head buf j) (Some j) None) (omega)) ]
+
+pub head_end-snoc-hit : (h : List ℕ) (x : ℕ) → head_end h ≡ None → length h < HEAD_MAX
+    → ends_head (h ++ [ x ]) (suc (length h)) ≡ true → head_end (h ++ [ x ]) ≡ Some (suc (length h))
+head_end-snoc-hit h x hn lt he =
+    let l = length-snoc h x in
+    elim (bool-cases (leb 4 (suc (length h)))) [
+      inl four ↦
+        let f : 4 ≤ suc (length h) = (leb-eq-true_iff 4 (suc (length h))).0 four in
+        let n1 : suc (min (length (h ++ [ x ])) HEAD_MAX) - 4 ≡ suc (suc (min (length h) HEAD_MAX) - 4) = omega in
+        let before : search_n (h ++ [ x ]) 4 (suc (min (length h) HEAD_MAX) - 4) ≡ None =
+            search_n-append h [ x ] 4 (suc (min (length h) HEAD_MAX) - 4) omega ∙ hn in
+        let at : 4 + (suc (min (length h) HEAD_MAX) - 4) ≡ suc (length h) = omega in
+        ap (λ k. search_n (h ++ [ x ]) 4 k) n1
+          ∙ search_n-snoc (h ++ [ x ]) 4 (suc (min (length h) HEAD_MAX) - 4) before
+          ∙ ap (λ j. cond (ends_head (h ++ [ x ]) j) (Some j) None) at
+          ∙ rw he refl
+    | inr small ↦ absurd (false≢true (rw small at he)) ]
+
+pub head_end-snoc-miss : (h : List ℕ) (x : ℕ) → head_end h ≡ None → length h < HEAD_MAX
+    → ends_head (h ++ [ x ]) (suc (length h)) ≡ false → head_end (h ++ [ x ]) ≡ None
+head_end-snoc-miss h x hn lt he =
+    let l = length-snoc h x in
+    let cases : (3 ≤ length h) ⊎ (length h < 3) = omega in
+    elim cases [
+      inl big ↦
+        let n1 : suc (min (length (h ++ [ x ])) HEAD_MAX) - 4 ≡ suc (suc (min (length h) HEAD_MAX) - 4) = omega in
+        let before : search_n (h ++ [ x ]) 4 (suc (min (length h) HEAD_MAX) - 4) ≡ None =
+            search_n-append h [ x ] 4 (suc (min (length h) HEAD_MAX) - 4) omega ∙ hn in
+        let at : 4 + (suc (min (length h) HEAD_MAX) - 4) ≡ suc (length h) = omega in
+        ap (λ k. search_n (h ++ [ x ]) 4 k) n1
+          ∙ search_n-snoc (h ++ [ x ]) 4 (suc (min (length h) HEAD_MAX) - 4) before
+          ∙ ap (λ j. cond (ends_head (h ++ [ x ]) j) (Some j) None) at
+          ∙ rw he refl
+    | inr small ↦
+        let n0 : suc (min (length (h ++ [ x ])) HEAD_MAX) - 4 ≡ 0 = omega in
+        ap (λ k. search_n (h ++ [ x ]) 4 k) n0 ]
+
+-- Where `absorb` stops, read from the whole stream.
+abbrev pub stop_at : List ℕ → Option ℕ → ℕ
+stop_at z None = min (length z) HEAD_MAX
+stop_at z (Some e) = e
+
+pub abs_len-stop : (h buf : List ℕ) → head_end h ≡ None → length h < HEAD_MAX
+    → abs_len h buf ≡ stop_at (h ++ buf) (head_end (h ++ buf))
+abs_len-stop h [] hn lt =
+    sym (ap (λ z. stop_at z (head_end z)) (append-nil h) ∙ ap (stop_at h) hn ∙ min-eq_left (omega))
+abs_len-stop h (x ∷ xs) hn lt =
+    let l = length-snoc h x in
+    let assoc : h ++ [ x ] ++ xs ≡ h ++ (x ∷ xs) = append_assoc h [ x ] xs in
+    let whole : (z : List ℕ) → z ≡ h ++ (x ∷ xs) → stop_at z (head_end z) ≡ stop_at (h ++ (x ∷ xs)) (head_end (h ++ (x ∷ xs))) =
+        λ z q. ap (λ w. stop_at w (head_end w)) q in
+    elim (bool-cases (ends_head (h ++ [ x ]) (suc (length h)))) [
+      inl eh ↦
+        let hit = head_end-append-some (h ++ [ x ]) xs (suc (length h)) (head_end-snoc-hit h x hn lt eh) in
+        rw eh (sym (ap (stop_at (h ++ [ x ] ++ xs)) hit) ∙ whole (h ++ [ x ] ++ xs) assoc)
+    | inr eh ↦
+        let miss = head_end-snoc-miss h x hn lt eh in
+        elim (bool-cases (leb HEAD_MAX (suc (length h)))) [
+          inl full ↦
+            let f : HEAD_MAX ≤ suc (length h) = (leb-eq-true_iff HEAD_MAX (suc (length h))).0 full in
+            let none = head_end-append-none (h ++ [ x ]) xs miss (omega) in
+            let la = length-append (h ++ [ x ]) xs in
+            rw (eh, full) (sym (sym (whole (h ++ [ x ] ++ xs) assoc) ∙ ap (stop_at (h ++ [ x ] ++ xs)) none ∙ omega))
+        | inr room ↦
+            let r : suc (length h) < HEAD_MAX = (leb-eq-false_iff HEAD_MAX (suc (length h))).0 room in
+            rw (eh, room) (abs_len-stop (h ++ [ x ]) xs miss (omega) ∙ whole (h ++ [ x ] ++ xs) assoc) ] ]

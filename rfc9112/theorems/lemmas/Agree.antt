@@ -1,0 +1,533 @@
+-- T-AGREE for the server (PLAN §5): however a stream x is cut into Input events, the server's
+-- final state, its actions other than NeedInput, its total consumption and the bytes it leaves
+-- are those that `parse_request auth x` determines.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, leb, length, ltb, min, take, drop, true, ℕ,
+    ◌&&◌, ◌||◌, ◌+◌, ◌-◌, ◌++◌, ◌∷◌, ◌<◌, ◌≤◌, ◌≡◌, ◌≢◌, ◌⊎◌, inl, inr
+from native.List use
+    drop-append, drop-append_of_le, drop-length, drop_of_length-le, length-append, length-drop,
+    length-take, length-take_of_le, take-append, take-append-drop, take-append_of_le, take-length,
+    take_of_length-le
+from native.Nat use min-eq_left, min-eq_right
+from native.Bool use eqb-eq-false_iff, eqb-eq-true_iff, leb-eq-false_iff, leb-eq-true_iff
+from std.List use append-nil, append_assoc
+from std.Bool use false≢true, true≢false
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌
+from Rattle.rfc9112.specs.Bytes use HEAD_MAX, ends_head, head_end, search_n, slice
+from Rattle.rfc9112.specs.Message use
+    Code, Field, FieldsTooLarge, HeadOk, HeadRefused, Method, ReqComplete, ReqHead, ReqIncomplete,
+    ReqOutcome, ReqTruncated, Refused, Request, decide_request, finish_request, head_prefix,
+    parse_request, request, request_head
+from Rattle.rfc9112.specs.Encode use error_response
+from Rattle.rfc9112.specs.Engine use
+    Action, Dispatch, Fail, NeedInput, Refusal, SBody, SDispatched, SFailed, SInput, SPhase, SRead,
+    Fed, Server, Step, Write, absorb, body_take, feed_server, fed_cons, refuse, server, server_body,
+    server_head, server_new, server_read, server_step, step
+from Rattle.rfc9112theorems.specs.Lemmas.Defs use act_of, acts_of, concat, decided
+from Rattle.rfc9112theorems.specs.Lemmas.Stability use
+    bool-cases, cond-cases, head_end-append-none, head_end-append-some, head_end-bounds,
+    head_end-hit, head_end-prefix, none-some, request-complete-le, request-stable, search_n-bounds,
+    ends_head-append, slice-append
+from Rattle.rfc9112theorems.specs.Lemmas.Absorb use
+    abs_len, abs_len-bounds, abs_len-stop, absorb-eq, mk, stop_at
+
+-- ---- What a stream determines.
+
+-- The server after consuming x: dispatched, failed with the error response queued, or still
+-- reading the head (all of x) or the body (the bytes after the head end e).
+abbrev pub body_state : List ℕ → List ℕ → List ℕ → ℕ → ReqHead → Server
+body_state auth date x e (HeadOk m t fs cl) = server auth date (SBody m t fs cl (drop e x)) []
+body_state auth date x e (HeadRefused c) = server auth date (SRead x) []
+
+abbrev pub pending_state : List ℕ → List ℕ → List ℕ → Option ℕ → Server
+pending_state auth date x None = server auth date (SRead x) []
+pending_state auth date x (Some e) = body_state auth date x e (request_head auth (take e x) e)
+
+abbrev pub server_state : List ℕ → List ℕ → List ℕ → ReqOutcome → Server
+server_state auth date x (ReqComplete r n) = server auth date (SDispatched r.method) []
+server_state auth date x (Refused c h) = server auth date (SFailed (Refusal c)) (error_response c h date)
+server_state auth date x ReqIncomplete = pending_state auth date x (head_end x)
+server_state auth date x ReqTruncated = server auth date (SRead x) []
+
+abbrev pub server_after : List ℕ → List ℕ → List ℕ → Server
+server_after auth date x = server_state auth date x (parse_request auth x)
+
+-- The actions other than NeedInput that the outcome calls for.
+abbrev pub server_acts : List ℕ → ReqOutcome → List Action
+server_acts date (ReqComplete r n) = [ Dispatch r ]
+server_acts date (Refused c h) = [ Fail (Refusal c), Write (length (error_response c h date)) ]
+server_acts date ReqIncomplete = []
+server_acts date ReqTruncated = []
+
+-- The bytes consumed: the request; the head read before a refusal (its end, or HEAD_MAX bytes
+-- when no end came); everything while incomplete.
+abbrev pub refused_len : Option ℕ → ℕ
+refused_len None = HEAD_MAX
+refused_len (Some e) = e
+
+abbrev pub server_consumed : List ℕ → ReqOutcome → ℕ
+server_consumed x (ReqComplete r n) = n
+server_consumed x (Refused c h) = refused_len (head_end x)
+server_consumed x ReqIncomplete = length x
+server_consumed x ReqTruncated = length x
+
+abbrev pub tag : ReqOutcome → ℕ
+tag ReqIncomplete = 0
+tag (ReqComplete _ _) = 1
+tag (Refused _ _) = 2
+tag ReqTruncated = 3
+
+-- ---- Facts about outcomes.
+
+finish-not-trunc : (x : List ℕ) (e : ℕ) (hd : ReqHead) → finish_request x e hd ≡ ReqTruncated → ⊥
+finish-not-trunc x e (HeadRefused c) h = let q : 2 ≡ 3 = ap tag h in absurd omega
+finish-not-trunc x e (HeadOk m t fs cl) h =
+    elim (cond-cases (leb (e + cl) (length x)) (ReqComplete (request m t fs (slice x e (e + cl))) (e + cl)) ReqIncomplete ReqTruncated h) [
+      inl k ↦ let q : 1 ≡ 3 = ap tag k.1 in absurd omega
+    | inr k ↦ let q : 0 ≡ 3 = ap tag k.1 in absurd omega ]
+
+decide-not-trunc : (auth x : List ℕ) (o : Option ℕ) → decide_request auth x o ≡ ReqTruncated → ⊥
+decide-not-trunc auth x None h =
+    elim (cond-cases (leb HEAD_MAX (length x)) (Refused FieldsTooLarge (head_prefix (take HEAD_MAX x))) ReqIncomplete ReqTruncated h) [
+      inl k ↦ let q : 2 ≡ 3 = ap tag k.1 in absurd omega
+    | inr k ↦ let q : 0 ≡ 3 = ap tag k.1 in absurd omega ]
+decide-not-trunc auth x (Some e) h = finish-not-trunc x e (request_head auth (take e x) e) h
+
+-- The request twin never answers Truncated: that is for EOF only.
+pub parse-not-trunc : (auth x : List ℕ) → parse_request auth x ≡ ReqTruncated → ⊥
+parse-not-trunc auth x h = decide-not-trunc auth x (head_end x) h
+
+-- A refusal: its head end (or HEAD_MAX) is within the bytes, and stays the head end.
+refused-facts-o : (auth x : List ℕ) (o : Option ℕ) (c : Code) (hp : Bool) → head_end x ≡ o
+    → decide_request auth x o ≡ Refused c hp
+    → (refused_len o ≤ length x) × ((z : List ℕ) → head_end (x ++ z) ≡ o)
+refused-facts-o auth x None c hp he h =
+    elim (cond-cases (leb HEAD_MAX (length x)) (Refused FieldsTooLarge (head_prefix (take HEAD_MAX x))) ReqIncomplete (Refused c hp) h) [
+      inl k ↦
+        let le : HEAD_MAX ≤ length x = (leb-eq-true_iff HEAD_MAX (length x)).0 k.0 in
+        (le, λ z. head_end-append-none x z he le)
+    | inr k ↦ let q : 0 ≡ 2 = ap tag k.1 in absurd omega ]
+refused-facts-o auth x (Some e) c hp he h = ((head_end-bounds x e he).1, λ z. head_end-append-some x z e he)
+
+pub refused-facts : (auth x : List ℕ) (c : Code) (hp : Bool) → parse_request auth x ≡ Refused c hp
+    → (refused_len (head_end x) ≤ length x) × ((z : List ℕ) → head_end (x ++ z) ≡ head_end x)
+refused-facts auth x c hp h = refused-facts-o auth x (head_end x) c hp refl h
+
+-- ---- One Input event.
+
+abbrev pub mkR : Server → Step → Server × Step
+mkR s st = (s, st)
+
+-- What one Input of c, presented as `inp`, must do after the stream y whose outcome is o.
+abbrev pub StepP : List ℕ → List ℕ → List ℕ → ReqOutcome → List ℕ → List ℕ → Server × Step → Type 0
+StepP auth date y o c inp R =
+    (R.0 ≡ server_after auth date (y ++ c))
+      × (server_consumed y o + R.1.consumed ≡ server_consumed (y ++ c) (parse_request auth (y ++ c)))
+      × (server_acts date o ++ acts_of R.1.actions ≡ server_acts date (parse_request auth (y ++ c)))
+      × (drop R.1.consumed inp ≡ drop (server_consumed (y ++ c) (parse_request auth (y ++ c))) (y ++ c))
+
+pub stepP-of : (auth date y : List ℕ) (o : ReqOutcome) (c inp : List ℕ) (R : Server × Step) (s' : Server) (k : ℕ) (acts : List Action)
+    → R ≡ mkR s' (step k acts)
+    → s' ≡ server_after auth date (y ++ c)
+    → server_consumed y o + k ≡ server_consumed (y ++ c) (parse_request auth (y ++ c))
+    → server_acts date o ++ acts_of acts ≡ server_acts date (parse_request auth (y ++ c))
+    → drop k inp ≡ drop (server_consumed (y ++ c) (parse_request auth (y ++ c))) (y ++ c)
+    → StepP auth date y o c inp R
+stepP-of auth date y o c inp R s' k acts E a b d f = subst (λ q. StepP auth date y o c inp q) (sym E) (a, b, d, f)
+
+-- After a completion, Input is ignored, and the outcome stays (T-STAB).
+step-complete : (auth date y c : List ℕ) (r : Request) (n : ℕ) → parse_request auth y ≡ ReqComplete r n
+    → StepP auth date y (ReqComplete r n) c (drop n y ++ c)
+        (server_step (server auth date (SDispatched r.method) []) (SInput (drop n y ++ c)))
+step-complete auth date y c r n h =
+    let st : parse_request auth (y ++ c) ≡ ReqComplete r n = request-stable auth y c (ap decided h) ∙ h in
+    let ny : n ≤ length y = request-complete-le auth y r n h in
+    let q : server_consumed (y ++ c) (parse_request auth (y ++ c)) ≡ n = ap (server_consumed (y ++ c)) st in
+    (sym (ap (server_state auth date (y ++ c)) st),
+     omega,
+     sym (ap (server_acts date) st),
+     sym (drop-append_of_le n y c ny) ∙ ap (λ k. drop k (y ++ c)) (sym q))
+
+step-refused : (auth date y c : List ℕ) (cd : Code) (hp : Bool) → parse_request auth y ≡ Refused cd hp
+    → StepP auth date y (Refused cd hp) c (drop (refused_len (head_end y)) y ++ c)
+        (server_step (server auth date (SFailed (Refusal cd)) (error_response cd hp date)) (SInput (drop (refused_len (head_end y)) y ++ c)))
+step-refused auth date y c cd hp h =
+    let st : parse_request auth (y ++ c) ≡ Refused cd hp = request-stable auth y c (ap decided h) ∙ h in
+    let rf = refused-facts auth y cd hp h in
+    let ry : refused_len (head_end y) ≤ length y = rf.0 in
+    let q : server_consumed (y ++ c) (parse_request auth (y ++ c)) ≡ refused_len (head_end y) =
+        ap (server_consumed (y ++ c)) st ∙ ap refused_len (rf.1 c) in
+    (sym (ap (server_state auth date (y ++ c)) st),
+     omega,
+     sym (ap (server_acts date) st),
+     sym (drop-append_of_le (refused_len (head_end y)) y c ry) ∙ ap (λ k. drop k (y ++ c)) (sym q))
+
+-- ---- Reading the head.
+
+pub search_n-none : (buf : List ℕ) (a n : ℕ) → search_n buf a n ≡ None → (i : ℕ) → a ≤ i → i < a + n → ends_head buf i ≡ false
+search_n-none buf a zero h i ai lt = absurd omega
+search_n-none buf a (suc n) h i ai lt =
+    elim (cond-cases (ends_head buf a) (Some a) (search_n buf (suc a) n) None h) [
+      inl k ↦ absurd (none-some (sym k.1))
+    | inr k ↦
+        let cases : (i ≤ a) ⊎ (suc a ≤ i) = omega in
+        elim cases [
+          inl ia ↦ let q : a ≡ i = omega in ap (ends_head buf) (sym q) ∙ k.0
+        | inr ia ↦ search_n-none buf (suc a) n k.1 i ia omega ] ]
+
+-- No head end: no candidate ends the head.
+pub head_end-miss : (z : List ℕ) (k : ℕ) → head_end z ≡ None → k ≤ min (length z) HEAD_MAX → ends_head z k ≡ false
+head_end-miss z k h le =
+    let cases : (4 ≤ k) ⊎ (k < 4) = omega in
+    elim cases [
+      inl big ↦ search_n-none z 4 (suc (min (length z) HEAD_MAX) - 4) h k big omega
+    | inr small ↦ rw ((leb-eq-false_iff 4 k).1 small) refl ]
+
+-- A head end of y ++ c when y had none lies past y.
+pub end-past : (y c : List ℕ) (e : ℕ) → head_end (y ++ c) ≡ Some e → head_end y ≡ None → length y < e
+end-past y c e h hn =
+    let cases : (e ≤ length y) ⊎ (length y < e) = omega in
+    elim cases [
+      inl le ↦ absurd (none-some (sym hn ∙ head_end-prefix y c e h le))
+    | inr lt ↦ lt ]
+
+pub ends_head-take : (z : List ℕ) (k : ℕ) → k ≤ length z → ends_head (take k z) k ≡ ends_head z k
+ends_head-take z k le =
+    let l : length (take k z) ≡ k = length-take_of_le k z le in
+    sym (ends_head-append (take k z) (drop k z) k (omega)) ∙ ap (λ w. ends_head w k) (take-append-drop k z)
+
+-- `server_read` with what `absorb` returned as an argument.
+abbrev pub read_with : Server → List ℕ → List ℕ × ℕ → Server × Step
+read_with s buf a =
+    cond (ends_head a.0 (length a.0))
+      (server_head s a.0 (drop a.1 buf) a.1 (request_head s.auth a.0 (length a.0)))
+      (cond (leb HEAD_MAX (length a.0))
+        (refuse s FieldsTooLarge (head_prefix a.0) a.1)
+        (server s.auth s.date (SRead a.0) s.out, step a.1 [ NeedInput ]))
+
+pub read-eq : (auth date y c : List ℕ) → head_end y ≡ None → length y < HEAD_MAX
+    → server_step (server auth date (SRead y) []) (SInput c)
+        ≡ read_with (server auth date (SRead y) []) c
+            (mk (take (stop_at (y ++ c) (head_end (y ++ c))) (y ++ c)) (stop_at (y ++ c) (head_end (y ++ c)) - length y))
+read-eq auth date y c hn lt =
+    ap (read_with (server auth date (SRead y) []) c) (absorb-eq y c)
+      ∙ ap (λ k. read_with (server auth date (SRead y) []) c (mk (take k (y ++ c)) (k - length y))) (abs_len-stop y c hn lt)
+
+-- No head end in y ++ c: refused at HEAD_MAX, or still reading.
+step-read-none : (auth date y c : List ℕ) → head_end (y ++ c) ≡ None → head_end y ≡ None → length y < HEAD_MAX
+    → StepP auth date y ReqIncomplete c c
+        (read_with (server auth date (SRead y) []) c
+          (mk (take (stop_at (y ++ c) None) (y ++ c)) (stop_at (y ++ c) None - length y)))
+step-read-none auth date y c hz hn lt =
+    let la : length (y ++ c) ≡ length y + length c = length-append y c in
+    let cases : (HEAD_MAX ≤ length (y ++ c)) ⊎ (length (y ++ c) < HEAD_MAX) = omega in
+    elim cases [
+      inl full ↦
+        let km : min (length (y ++ c)) HEAD_MAX ≡ HEAD_MAX = min-eq_right full in
+        let lk : length (take HEAD_MAX (y ++ c)) ≡ HEAD_MAX = length-take_of_le HEAD_MAX (y ++ c) full in
+        let eh : ends_head (take HEAD_MAX (y ++ c)) HEAD_MAX ≡ false =
+            ends_head-take (y ++ c) HEAD_MAX full ∙ head_end-miss (y ++ c) HEAD_MAX hz (omega) in
+        let pz : parse_request auth (y ++ c) ≡ Refused FieldsTooLarge (head_prefix (take HEAD_MAX (y ++ c))) =
+            ap (decide_request auth (y ++ c)) hz ∙ rw ((leb-eq-true_iff HEAD_MAX (length (y ++ c))).1 full) refl in
+        let q : server_consumed (y ++ c) (parse_request auth (y ++ c)) ≡ HEAD_MAX =
+            ap (server_consumed (y ++ c)) pz ∙ ap refused_len hz in
+        let E : read_with (server auth date (SRead y) []) c
+                  (mk (take (stop_at (y ++ c) None) (y ++ c)) (stop_at (y ++ c) None - length y))
+                ≡ mkR (server auth date (SFailed (Refusal FieldsTooLarge)) (error_response FieldsTooLarge (head_prefix (take HEAD_MAX (y ++ c))) date))
+                    (step (HEAD_MAX - length y)
+                      [ Fail (Refusal FieldsTooLarge), Write (length (error_response FieldsTooLarge (head_prefix (take HEAD_MAX (y ++ c))) date)) ]) =
+            ap (λ k. read_with (server auth date (SRead y) []) c (mk (take k (y ++ c)) (k - length y))) km
+              ∙ rw (lk, eh) refl in
+        stepP-of auth date y ReqIncomplete c c _ _ _ _ E
+          (sym (ap (server_state auth date (y ++ c)) pz))
+          (omega)
+          (sym (ap (server_acts date) pz))
+          (sym (drop-append HEAD_MAX y c ∙ ap (λ w. w ++ drop (HEAD_MAX - length y) c) (drop_of_length-le y {i = HEAD_MAX} (omega)))
+            ∙ ap (λ k. drop k (y ++ c)) (sym q))
+    | inr room ↦
+        let km : min (length (y ++ c)) HEAD_MAX ≡ length (y ++ c) = min-eq_left (omega) in
+        let eh : ends_head (y ++ c) (length (y ++ c)) ≡ false = head_end-miss (y ++ c) (length (y ++ c)) hz (omega) in
+        let lb : leb HEAD_MAX (length (y ++ c)) ≡ false = (leb-eq-false_iff HEAD_MAX (length (y ++ c))).1 room in
+        let pz : parse_request auth (y ++ c) ≡ ReqIncomplete = ap (decide_request auth (y ++ c)) hz ∙ rw lb refl in
+        let q : server_consumed (y ++ c) (parse_request auth (y ++ c)) ≡ length (y ++ c) = ap (server_consumed (y ++ c)) pz in
+        let E : read_with (server auth date (SRead y) []) c
+                  (mk (take (stop_at (y ++ c) None) (y ++ c)) (stop_at (y ++ c) None - length y))
+                ≡ mkR (server auth date (SRead (y ++ c)) []) (step (length (y ++ c) - length y) [ NeedInput ]) =
+            ap (λ k. read_with (server auth date (SRead y) []) c (mk (take k (y ++ c)) (k - length y))) km
+              ∙ ap (λ w. read_with (server auth date (SRead y) []) c (mk w (length (y ++ c) - length y))) (take-length (y ++ c))
+              ∙ rw (eh, lb) refl in
+        let d0 : length (y ++ c) - length y ≡ length c = omega in
+        stepP-of auth date y ReqIncomplete c c _ _ _ _ E
+          (sym (ap (server_state auth date (y ++ c)) pz ∙ ap (pending_state auth date (y ++ c)) hz))
+          (omega)
+          (sym (ap (server_acts date) pz))
+          (ap (λ k. drop k c) d0 ∙ drop-length c ∙ sym (drop-length (y ++ c)) ∙ ap (λ k. drop k (y ++ c)) (sym q)) ]
+
+-- The head ends at e in y ++ c: refused, or on to the body with the bytes after e.
+step-head : (auth date y c : List ℕ) (e : ℕ) (hd : ReqHead) → request_head auth (take e (y ++ c)) e ≡ hd
+    → head_end (y ++ c) ≡ Some e → length y < e → e ≤ length (y ++ c)
+    → StepP auth date y ReqIncomplete c c
+        (server_head (server auth date (SRead y) []) (take e (y ++ c)) (drop (e - length y) c) (e - length y) hd)
+step-head auth date y c e (HeadRefused cd) hh hz ye ez =
+    let la : length (y ++ c) ≡ length y + length c = length-append y c in
+    let pz : parse_request auth (y ++ c) ≡ Refused cd (head_prefix (take e (y ++ c))) =
+        ap (decide_request auth (y ++ c)) hz ∙ ap (finish_request (y ++ c) e) hh in
+    let q : server_consumed (y ++ c) (parse_request auth (y ++ c)) ≡ e = ap (server_consumed (y ++ c)) pz ∙ ap refused_len hz in
+    (sym (ap (server_state auth date (y ++ c)) pz),
+     omega,
+     sym (ap (server_acts date) pz),
+     sym (drop-append e y c ∙ ap (λ w. w ++ drop (e - length y) c) (drop_of_length-le y {i = e} (omega)))
+       ∙ ap (λ k. drop k (y ++ c)) (sym q))
+step-head auth date y c e (HeadOk m t fs cl) hh hz ye ez =
+    let la : length (y ++ c) ≡ length y + length c = length-append y c in
+    let lr : length (drop (e - length y) c) ≡ length c - (e - length y) = length-drop (e - length y) c in
+    let dz : drop e (y ++ c) ≡ drop (e - length y) c =
+        drop-append e y c ∙ ap (λ w. w ++ drop (e - length y) c) (drop_of_length-le y {i = e} (omega)) in
+    let pz0 : parse_request auth (y ++ c) ≡ finish_request (y ++ c) e (HeadOk m t fs cl) =
+        ap (decide_request auth (y ++ c)) hz ∙ ap (finish_request (y ++ c) e) hh in
+    let bt0 : body_take cl [] (drop (e - length y) c) ≡ min (cl - 0) (length (drop (e - length y) c)) = refl in
+    let cases : (e + cl ≤ length (y ++ c)) ⊎ (length (y ++ c) < e + cl) = omega in
+    elim cases [
+      inl fits ↦
+        let bt : body_take cl [] (drop (e - length y) c) ≡ cl = bt0 ∙ omega in
+        let lt : length (take (body_take cl [] (drop (e - length y) c)) (drop (e - length y) c)) ≡ cl =
+            length-take (body_take cl [] (drop (e - length y) c)) (drop (e - length y) c) ∙ omega in
+        let pz : parse_request auth (y ++ c) ≡ ReqComplete (request m t fs (slice (y ++ c) e (e + cl))) (e + cl) =
+            pz0 ∙ rw ((leb-eq-true_iff (e + cl) (length (y ++ c))).1 fits) refl in
+        let q : server_consumed (y ++ c) (parse_request auth (y ++ c)) ≡ e + cl = ap (server_consumed (y ++ c)) pz in
+        let ecl : e + cl - e ≡ body_take cl [] (drop (e - length y) c) = omega in
+        let body : take (body_take cl [] (drop (e - length y) c)) (drop (e - length y) c) ≡ slice (y ++ c) e (e + cl) =
+            sym (ap₂ (λ k w. take k w) ecl dz) in
+        let E : server_head (server auth date (SRead y) []) (take e (y ++ c)) (drop (e - length y) c) (e - length y) (HeadOk m t fs cl)
+                ≡ mkR (server auth date (SDispatched m) [])
+                    (step (e - length y + body_take cl [] (drop (e - length y) c))
+                      [ Dispatch (request m t fs (take (body_take cl [] (drop (e - length y) c)) (drop (e - length y) c))) ]) =
+            rw ((eqb-eq-true_iff (length (take (body_take cl [] (drop (e - length y) c)) (drop (e - length y) c))) cl).1 lt) refl in
+        stepP-of auth date y ReqIncomplete c c _ _ _ _ E
+          (sym (ap (server_state auth date (y ++ c)) pz))
+          (omega)
+          (ap (λ w. [ Dispatch (request m t fs w) ]) body ∙ sym (ap (server_acts date) pz))
+          (ap (λ k. drop k c) (omega)
+            ∙ sym (drop-append (e + cl) y c ∙ ap (λ w. w ++ drop (e + cl - length y) c) (drop_of_length-le y {i = e + cl} (omega)))
+            ∙ ap (λ k. drop k (y ++ c)) (sym q))
+    | inr short ↦
+        let bt : body_take cl [] (drop (e - length y) c) ≡ length (drop (e - length y) c) = bt0 ∙ omega in
+        let tk : take (body_take cl [] (drop (e - length y) c)) (drop (e - length y) c) ≡ drop (e - length y) c =
+            take_of_length-le (drop (e - length y) c) (omega) in
+        let lt : length (take (body_take cl [] (drop (e - length y) c)) (drop (e - length y) c)) ≡ length (drop (e - length y) c) =
+            ap length tk in
+        let pz : parse_request auth (y ++ c) ≡ ReqIncomplete =
+            pz0 ∙ rw ((leb-eq-false_iff (e + cl) (length (y ++ c))).1 short) refl in
+        let q : server_consumed (y ++ c) (parse_request auth (y ++ c)) ≡ length (y ++ c) = ap (server_consumed (y ++ c)) pz in
+        let E : server_head (server auth date (SRead y) []) (take e (y ++ c)) (drop (e - length y) c) (e - length y) (HeadOk m t fs cl)
+                ≡ mkR (server auth date (SBody m t fs cl (take (body_take cl [] (drop (e - length y) c)) (drop (e - length y) c))) [])
+                    (step (e - length y + body_take cl [] (drop (e - length y) c)) [ NeedInput ]) =
+            rw ((eqb-eq-false_iff (length (take (body_take cl [] (drop (e - length y) c)) (drop (e - length y) c))) cl).1 (omega)) refl in
+        stepP-of auth date y ReqIncomplete c c _ _ _ _ E
+          (ap (λ w. server auth date (SBody m t fs cl w) []) (tk ∙ sym dz)
+            ∙ sym (ap (server_state auth date (y ++ c)) pz ∙ ap (pending_state auth date (y ++ c)) hz
+                    ∙ ap (body_state auth date (y ++ c) e) hh))
+          (omega)
+          (sym (ap (server_acts date) pz))
+          (drop_of_length-le c {i = e - length y + body_take cl [] (drop (e - length y) c)} (omega)
+            ∙ sym (drop-length (y ++ c)) ∙ ap (λ k. drop k (y ++ c)) (sym q)) ]
+
+step-read-some : (auth date y c : List ℕ) (e : ℕ) → head_end (y ++ c) ≡ Some e → head_end y ≡ None
+    → StepP auth date y ReqIncomplete c c
+        (read_with (server auth date (SRead y) []) c
+          (mk (take (stop_at (y ++ c) (Some e)) (y ++ c)) (stop_at (y ++ c) (Some e) - length y)))
+step-read-some auth date y c e hz hn =
+    let ez : e ≤ length (y ++ c) = (head_end-bounds (y ++ c) e hz).1 in
+    let ye : length y < e = end-past y c e hz hn in
+    let lk : length (take e (y ++ c)) ≡ e = length-take_of_le e (y ++ c) ez in
+    let eh : ends_head (take e (y ++ c)) e ≡ true = ends_head-take (y ++ c) e ez ∙ head_end-hit (y ++ c) e hz in
+    let E0 : read_with (server auth date (SRead y) []) c (mk (take e (y ++ c)) (e - length y))
+             ≡ server_head (server auth date (SRead y) []) (take e (y ++ c)) (drop (e - length y) c) (e - length y)
+                 (request_head auth (take e (y ++ c)) e) =
+        rw (lk, eh) refl in
+    subst (λ q. StepP auth date y ReqIncomplete c c q) (sym E0)
+      (step-head auth date y c e (request_head auth (take e (y ++ c)) e) refl hz ye ez)
+
+step-read-o : (auth date y c : List ℕ) (o : Option ℕ) → head_end (y ++ c) ≡ o → head_end y ≡ None → length y < HEAD_MAX
+    → StepP auth date y ReqIncomplete c c
+        (read_with (server auth date (SRead y) []) c (mk (take (stop_at (y ++ c) o) (y ++ c)) (stop_at (y ++ c) o - length y)))
+step-read-o auth date y c None hz hn lt = step-read-none auth date y c hz hn lt
+step-read-o auth date y c (Some e) hz hn lt = step-read-some auth date y c e hz hn
+
+-- Still reading the head of y: one Input of c.
+pub step-read : (auth date y c : List ℕ) → head_end y ≡ None → length y < HEAD_MAX
+    → StepP auth date y ReqIncomplete c c (server_step (server auth date (SRead y) []) (SInput c))
+step-read auth date y c hn lt =
+    subst (λ q. StepP auth date y ReqIncomplete c c q) (sym (read-eq auth date y c hn lt))
+      (step-read-o auth date y c (head_end (y ++ c)) refl hn lt)
+
+-- ---- Reading the body.
+
+step-body : (auth date y c : List ℕ) (e : ℕ) (m : Method) (t : List ℕ) (fs : List Field) (cl : ℕ)
+    → head_end y ≡ Some e → request_head auth (take e y) e ≡ HeadOk m t fs cl → length y < e + cl
+    → StepP auth date y ReqIncomplete c c (server_step (server auth date (SBody m t fs cl (drop e y)) []) (SInput c))
+step-body auth date y c e m t fs cl he hh short0 =
+    let ey : e ≤ length y = (head_end-bounds y e he).1 in
+    let la : length (y ++ c) ≡ length y + length c = length-append y c in
+    let lb : length (drop e y) ≡ length y - e = length-drop e y in
+    let hz : head_end (y ++ c) ≡ Some e = head_end-append-some y c e he in
+    let pz0 : parse_request auth (y ++ c) ≡ finish_request (y ++ c) e (HeadOk m t fs cl) =
+        ap (decide_request auth (y ++ c)) hz
+          ∙ ap (λ w. finish_request (y ++ c) e (request_head auth w e)) (take-append_of_le e y c ey)
+          ∙ ap (finish_request (y ++ c) e) hh in
+    let dz : drop e (y ++ c) ≡ drop e y ++ c = drop-append_of_le e y c ey in
+    let bt0 : body_take cl (drop e y) c ≡ min (cl - length (drop e y)) (length c) = refl in
+    let cases : (e + cl ≤ length (y ++ c)) ⊎ (length (y ++ c) < e + cl) = omega in
+    elim cases [
+      inl fits ↦
+        let bt : body_take cl (drop e y) c ≡ cl - length (drop e y) = bt0 ∙ omega in
+        let lt : length (drop e y ++ take (body_take cl (drop e y) c) c) ≡ cl =
+            length-append (drop e y) (take (body_take cl (drop e y) c) c) ∙ ap (λ k. length (drop e y) + k) (length-take (body_take cl (drop e y) c) c) ∙ omega in
+        let pz : parse_request auth (y ++ c) ≡ ReqComplete (request m t fs (slice (y ++ c) e (e + cl))) (e + cl) =
+            pz0 ∙ rw ((leb-eq-true_iff (e + cl) (length (y ++ c))).1 fits) refl in
+        let q : server_consumed (y ++ c) (parse_request auth (y ++ c)) ≡ e + cl = ap (server_consumed (y ++ c)) pz in
+        let body : drop e y ++ take (body_take cl (drop e y) c) c ≡ slice (y ++ c) e (e + cl) =
+            sym (ap (λ k. take k (drop e (y ++ c))) (omega)
+                   ∙ ap (take cl) dz
+                   ∙ take-append cl (drop e y) c
+                   ∙ ap₂ (λ u v. u ++ take v c) (take_of_length-le (drop e y) {i = cl} (omega)) (omega)) in
+        let E : server_step (server auth date (SBody m t fs cl (drop e y)) []) (SInput c)
+                ≡ mkR (server auth date (SDispatched m) [])
+                    (step (0 + body_take cl (drop e y) c) [ Dispatch (request m t fs (drop e y ++ take (body_take cl (drop e y) c) c)) ]) =
+            rw ((eqb-eq-true_iff (length (drop e y ++ take (body_take cl (drop e y) c) c)) cl).1 lt) refl in
+        stepP-of auth date y ReqIncomplete c c _ _ _ _ E
+          (sym (ap (server_state auth date (y ++ c)) pz))
+          (omega)
+          (ap (λ w. [ Dispatch (request m t fs w) ]) body ∙ sym (ap (server_acts date) pz))
+          (ap (λ k. drop k c) (omega)
+            ∙ sym (drop-append (e + cl) y c ∙ ap (λ w. w ++ drop (e + cl - length y) c) (drop_of_length-le y {i = e + cl} (omega)))
+            ∙ ap (λ k. drop k (y ++ c)) (sym q))
+    | inr short ↦
+        let bt : body_take cl (drop e y) c ≡ length c = bt0 ∙ omega in
+        let tk : take (body_take cl (drop e y) c) c ≡ c = take_of_length-le c (omega) in
+        let lt : length (drop e y ++ take (body_take cl (drop e y) c) c) ≡ length (drop e y) + length c =
+            length-append (drop e y) (take (body_take cl (drop e y) c) c) ∙ ap (λ w. length (drop e y) + length w) tk in
+        let pz : parse_request auth (y ++ c) ≡ ReqIncomplete =
+            pz0 ∙ rw ((leb-eq-false_iff (e + cl) (length (y ++ c))).1 short) refl in
+        let q : server_consumed (y ++ c) (parse_request auth (y ++ c)) ≡ length (y ++ c) = ap (server_consumed (y ++ c)) pz in
+        let E : server_step (server auth date (SBody m t fs cl (drop e y)) []) (SInput c)
+                ≡ mkR (server auth date (SBody m t fs cl (drop e y ++ take (body_take cl (drop e y) c) c)) [])
+                    (step (0 + body_take cl (drop e y) c) [ NeedInput ]) =
+            rw ((eqb-eq-false_iff (length (drop e y ++ take (body_take cl (drop e y) c) c)) cl).1 (omega)) refl in
+        stepP-of auth date y ReqIncomplete c c _ _ _ _ E
+          (ap (λ w. server auth date (SBody m t fs cl (drop e y ++ w)) []) tk ∙ ap (λ w. server auth date (SBody m t fs cl w) []) (sym dz)
+            ∙ sym (ap (server_state auth date (y ++ c)) pz ∙ ap (pending_state auth date (y ++ c)) hz
+                    ∙ ap (λ w. body_state auth date (y ++ c) e (request_head auth w e)) (take-append_of_le e y c ey)
+                    ∙ ap (body_state auth date (y ++ c) e) hh))
+          (omega)
+          (sym (ap (server_acts date) pz))
+          (drop_of_length-le c {i = 0 + body_take cl (drop e y) c} (omega)
+            ∙ sym (drop-length (y ++ c)) ∙ ap (λ k. drop k (y ++ c)) (sym q)) ]
+
+-- ---- Any outcome: one Input event.
+
+step-head-pending : (auth date y c : List ℕ) (e : ℕ) (hd : ReqHead) → head_end y ≡ Some e
+    → request_head auth (take e y) e ≡ hd → finish_request y e hd ≡ ReqIncomplete
+    → StepP auth date y ReqIncomplete c c (server_step (body_state auth date y e hd) (SInput c))
+step-head-pending auth date y c e (HeadRefused cd) he hh h = let q : 2 ≡ 0 = ap tag h in absurd omega
+step-head-pending auth date y c e (HeadOk m t fs cl) he hh h =
+    elim (cond-cases (leb (e + cl) (length y)) (ReqComplete (request m t fs (slice y e (e + cl))) (e + cl)) ReqIncomplete ReqIncomplete h) [
+      inl k ↦ let q : 1 ≡ 0 = ap tag k.1 in absurd omega
+    | inr k ↦ step-body auth date y c e m t fs cl he hh ((leb-eq-false_iff (e + cl) (length y)).0 k.0) ]
+
+step-pending : (auth date y c : List ℕ) (o : Option ℕ) → head_end y ≡ o → decide_request auth y o ≡ ReqIncomplete
+    → StepP auth date y ReqIncomplete c c (server_step (pending_state auth date y o) (SInput c))
+step-pending auth date y c None he h =
+    elim (cond-cases (leb HEAD_MAX (length y)) (Refused FieldsTooLarge (head_prefix (take HEAD_MAX y))) ReqIncomplete ReqIncomplete h) [
+      inl k ↦ let q : 2 ≡ 0 = ap tag k.1 in absurd omega
+    | inr k ↦ step-read auth date y c he ((leb-eq-false_iff HEAD_MAX (length y)).0 k.0) ]
+step-pending auth date y c (Some e) he h =
+    step-head-pending auth date y c e (request_head auth (take e y) e) he refl h
+
+step-o : (auth date y c : List ℕ) (o : ReqOutcome) → parse_request auth y ≡ o
+    → StepP auth date y o c (drop (server_consumed y o) y ++ c)
+        (server_step (server_state auth date y o) (SInput (drop (server_consumed y o) y ++ c)))
+step-o auth date y c (ReqComplete r n) h = step-complete auth date y c r n h
+step-o auth date y c (Refused cd hp) h = step-refused auth date y c cd hp h
+step-o auth date y c ReqTruncated h = absurd (parse-not-trunc auth y h)
+step-o auth date y c ReqIncomplete h =
+    subst (λ inp. StepP auth date y ReqIncomplete c inp (server_step (server_state auth date y ReqIncomplete) (SInput inp)))
+      (sym (ap (λ w. w ++ c) (drop-length y)))
+      (step-pending auth date y c (head_end y) refl h)
+
+-- **One Input event.** After the stream y, with the bytes left unconsumed presented first, an
+-- Input of c moves the server to the state of y ++ c, with the consumption, actions and
+-- leftover bytes that y ++ c determines.
+pub server-step-agree : (auth date y c : List ℕ)
+    → StepP auth date y (parse_request auth y) c (drop (server_consumed y (parse_request auth y)) y ++ c)
+        (server_step (server_after auth date y) (SInput (drop (server_consumed y (parse_request auth y)) y ++ c)))
+server-step-agree auth date y c = step-o auth date y c (parse_request auth y) refl
+
+-- ---- Every partition into chunks.
+
+pub acts_of-append : (a b : List Action) → acts_of (a ++ b) ≡ acts_of a ++ acts_of b
+acts_of-append [] b = refl
+acts_of-append (x ∷ a) b = ap (λ w. act_of x ++ w) (acts_of-append a b) ∙ sym (append_assoc (act_of x) (acts_of a) (acts_of b))
+
+abbrev pub cons_of : List ℕ → List ℕ → ℕ
+cons_of auth x = server_consumed x (parse_request auth x)
+
+-- What the rest of a feed must do after the stream y.
+abbrev pub AgreeP : List ℕ → List ℕ → List ℕ → List (List ℕ) → Fed Server → Type 0
+AgreeP auth date y cs F =
+    (F.state ≡ server_after auth date (y ++ concat cs))
+      × (cons_of auth y + F.consumed ≡ cons_of auth (y ++ concat cs))
+      × (server_acts date (parse_request auth y) ++ acts_of F.actions ≡ server_acts date (parse_request auth (y ++ concat cs)))
+      × (F.left ≡ drop (cons_of auth (y ++ concat cs)) (y ++ concat cs))
+
+pub agree-from : (auth date : List ℕ) (cs : List (List ℕ)) (y : List ℕ)
+    → AgreeP auth date y cs (feed_server (server_after auth date y) (drop (cons_of auth y) y) cs)
+agree-from auth date [] y =
+    let an : y ++ [] ≡ y = append-nil y in
+    let q : cons_of auth (y ++ []) ≡ cons_of auth y = ap (cons_of auth) an in
+    (sym (ap (server_after auth date) an),
+     omega,
+     append-nil (server_acts date (parse_request auth y)) ∙ sym (ap (λ w. server_acts date (parse_request auth w)) an),
+     sym (ap (λ w. drop (cons_of auth w) w) an))
+agree-from auth date (c ∷ cs) y =
+    let st = server-step-agree auth date y c in
+    let ih = agree-from auth date cs (y ++ c) in
+    let ih1 = subst (λ s. AgreeP auth date (y ++ c) cs (feed_server s (drop (cons_of auth (y ++ c)) (y ++ c)) cs)) (sym st.0) ih in
+    let g = subst (λ p. AgreeP auth date (y ++ c) cs
+                         (feed_server (server_step (server_after auth date y) (SInput (drop (cons_of auth y) y ++ c))).0 p cs))
+              (sym st.3) ih1 in
+    let assoc : y ++ c ++ concat cs ≡ y ++ (c ++ concat cs) = append_assoc y c (concat cs) in
+    let s1 = st.1 in
+    let g1 = g.1 in
+    let q : cons_of auth (y ++ c ++ concat cs) ≡ cons_of auth (y ++ (c ++ concat cs)) = ap (cons_of auth) assoc in
+    (g.0 ∙ ap (server_after auth date) assoc,
+     omega,
+     ap (λ w. server_acts date (parse_request auth y) ++ w)
+        (acts_of-append (server_step (server_after auth date y) (SInput (drop (cons_of auth y) y ++ c))).1.actions
+           (feed_server (server_step (server_after auth date y) (SInput (drop (cons_of auth y) y ++ c))).0
+              (drop (server_step (server_after auth date y) (SInput (drop (cons_of auth y) y ++ c))).1.consumed (drop (cons_of auth y) y ++ c)) cs).actions)
+       ∙ sym (append_assoc (server_acts date (parse_request auth y))
+               (acts_of (server_step (server_after auth date y) (SInput (drop (cons_of auth y) y ++ c))).1.actions)
+               (acts_of (feed_server (server_step (server_after auth date y) (SInput (drop (cons_of auth y) y ++ c))).0
+                  (drop (server_step (server_after auth date y) (SInput (drop (cons_of auth y) y ++ c))).1.consumed (drop (cons_of auth y) y ++ c)) cs).actions))
+       ∙ ap (λ w. w ++ acts_of (feed_server (server_step (server_after auth date y) (SInput (drop (cons_of auth y) y ++ c))).0
+                  (drop (server_step (server_after auth date y) (SInput (drop (cons_of auth y) y ++ c))).1.consumed (drop (cons_of auth y) y ++ c)) cs).actions) st.2
+       ∙ g.2 ∙ ap (λ w. server_acts date (parse_request auth w)) assoc,
+     g.3 ∙ ap (λ w. drop (cons_of auth w) w) assoc)
+
+-- **T-AGREE (server).** For every list of chunks cs (empty chunks allowed) of the stream
+-- x = concat cs, fed to a new server as I3's adapter does: the final state, the actions other
+-- than NeedInput, the bytes consumed and the bytes left are those that `parse_request auth x`
+-- determines.
+pub server-agree : (auth date : List ℕ) (cs : List (List ℕ))
+    → ((feed_server (server_new auth date) [] cs).state ≡ server_after auth date (concat cs))
+      × (acts_of (feed_server (server_new auth date) [] cs).actions ≡ server_acts date (parse_request auth (concat cs)))
+      × ((feed_server (server_new auth date) [] cs).consumed ≡ server_consumed (concat cs) (parse_request auth (concat cs)))
+      × ((feed_server (server_new auth date) [] cs).left ≡ drop (feed_server (server_new auth date) [] cs).consumed (concat cs))
+server-agree auth date cs =
+    let g = agree-from auth date cs [] in
+    let g1 = g.1 in
+    let n : (feed_server (server_new auth date) [] cs).consumed ≡ server_consumed (concat cs) (parse_request auth (concat cs)) = omega in
+    (g.0, g.2, n, g.3 ∙ ap (λ k. drop k (concat cs)) (sym n))
