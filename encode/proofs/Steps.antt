@@ -1,0 +1,22 @@
+-- Facts about the twin's encoders (//rfc9112 specs/Encode.antt) that the loop answers of
+-- Lib.antt cite: by induction, since tactics do none. They cite no goal.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], cond, drop, eqb, false, inl, inr, leb, length,
+    ltb, min, not, refl, take, true, ℕ, ◌%◌, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌||◌, ◌∷◌, ◌≡◌,
+    ◌≢◌, ◌≤◌, ◌⊎◌
+from std.Path use ap, subst, sym, ◌∙◌
+from std.Bool use and-false
+from Rattle.rfc9112.specs.Message use Field
+from Rattle.rfc9112.specs.Bytes use same
+from Rattle.rfc9112.specs.Encode use fields_same
+
+pub fields_same-lengths : (fs gs : List Field) → length fs ≢ length gs → fields_same fs gs ≡ false
+fields_same-lengths [] [] ne = absurd (ne refl)
+fields_same-lengths [] (_ ∷ _) ne = refl
+fields_same-lengths (_ ∷ _) [] ne = refl
+fields_same-lengths (f ∷ fs) (g ∷ gs) ne =
+    let r : fields_same fs gs ≡ false = fields_same-lengths fs gs (λ e. ne (ap suc e)) in
+    ap (λ t. (same f.name g.name && same f.value g.value) && t) r
+      ∙ and-false (same f.name g.name && same f.value g.value)

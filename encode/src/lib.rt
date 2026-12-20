@@ -229,3 +229,151 @@ pub fn error_response(c: Code, head: bool, date: &[u8]) -> Vec<u8>
     let r = error_message(c, date);
     serialize_response(m, &r)
 }
+
+fn method_same(a: Method, b: Method) -> bool
+    ensures { result ≡ enc.method_same a b }
+{
+    match a {
+        Method::Get => match b {
+            Method::Get => true,
+            Method::Head => false,
+            Method::Post => false,
+        },
+        Method::Head => match b {
+            Method::Get => false,
+            Method::Head => true,
+            Method::Post => false,
+        },
+        Method::Post => match b {
+            Method::Get => false,
+            Method::Head => false,
+            Method::Post => true,
+        },
+    }
+}
+
+/// The two lists of field lines are equal, name by name and value by value.
+fn fields_same(fs: &[Field], gs: &[Field]) -> bool
+    ensures { result ≡ enc.fields_same fs.now gs.now }
+{
+    if fs.len() != gs.len() {
+        return false;
+    }
+    let mut j: usize = 0;
+    'scan: for f in fs {
+        let g = &gs[j];
+        if !(same(&f.name, &g.name) && same(&f.value, &g.value)) {
+            return false;
+        }
+        j += 1;
+    }
+    true
+}
+
+/// The two requests are equal, field by field.
+pub fn request_same(r: &Request, q: &Request) -> bool
+    ensures { result ≡ enc.request_same r.now q.now }
+{
+    method_same(r.method, q.method) && same(&r.target, &q.target) && fields_same(&r.fields, &q.fields)
+        && same(&r.body, &q.body)
+}
+
+/// The two responses are equal, field by field.
+pub fn response_same(r: &Response, q: &Response) -> bool
+    ensures { result ≡ enc.response_same r.now q.now }
+{
+    r.status == q.status && same(&r.reason, &q.reason) && fields_same(&r.fields, &q.fields)
+        && same(&r.body, &q.body)
+}
+
+/// What the send predicates need from the field lines (`enc.Outward`): how many lines are
+/// `Connection: close`, Date lines and the value of the last, Allow lines, Content-Length lines
+/// and the value of the last, and lines that this profile never sends.
+#[derive(Drop)]
+pub struct Outward {
+    pub closes: usize,
+    pub dates: usize,
+    pub date: Vec<u8>,
+    pub allows: usize,
+    pub lengths: usize,
+    pub length_value: Vec<u8>,
+    pub forbidden: usize,
+}
+
+impl Model for Outward {
+    ghost Value = { enc.Outward };
+    ghost Outward = {
+        λ closes dates date allows lengths length_value forbidden.
+            specs.outward_of closes dates date allows lengths length_value forbidden
+    };
+}
+
+/// Field names, lower case: connection, date, allow, content-length, transfer-encoding,
+/// upgrade, expect, trailer.
+const CONNECTION: [u8; 10] = [99, 111, 110, 110, 101, 99, 116, 105, 111, 110];
+const DATE: [u8; 4] = [100, 97, 116, 101];
+const ALLOW: [u8; 5] = [97, 108, 108, 111, 119];
+const CONTENT_LENGTH: [u8; 14] = [99, 111, 110, 116, 101, 110, 116, 45, 108, 101, 110, 103, 116, 104];
+const TRANSFER_ENCODING: [u8; 17] = [116, 114, 97, 110, 115, 102, 101, 114, 45, 101, 110, 99, 111, 100, 105, 110, 103];
+const UPGRADE: [u8; 7] = [117, 112, 103, 114, 97, 100, 101];
+const EXPECT: [u8; 6] = [101, 120, 112, 101, 99, 116];
+const TRAILER: [u8; 7] = [116, 114, 97, 105, 108, 101, 114];
+
+/// One more field line noted.
+fn outward_note(mut o: Outward, f: &Field) -> Outward
+    requires {
+        (o.closes < 2 ^ 64 - 1) × (o.dates < 2 ^ 64 - 1) × (o.allows < 2 ^ 64 - 1) × (o.lengths < 2 ^ 64 - 1)
+          × (o.forbidden < 2 ^ 64 - 1)
+    }
+    ensures { result ≡ enc.outward_note o f.now }
+    ensures bound {
+        (result.closes ≤ o.closes + 1) × (result.dates ≤ o.dates + 1) × (result.allows ≤ o.allows + 1)
+          × (result.lengths ≤ o.lengths + 1) × (result.forbidden ≤ o.forbidden + 1)
+    }
+{
+    if named(&f.name, &CONNECTION) {
+        if named(&f.value, &CLOSE) {
+            o.closes += 1;
+        }
+        return o;
+    }
+    if named(&f.name, &DATE) {
+        o.dates += 1;
+        o.date = copy(&f.value);
+        return o;
+    }
+    if named(&f.name, &ALLOW) {
+        o.allows += 1;
+        return o;
+    }
+    if named(&f.name, &CONTENT_LENGTH) {
+        o.lengths += 1;
+        o.length_value = copy(&f.value);
+        return o;
+    }
+    if named(&f.name, &TRANSFER_ENCODING) || named(&f.name, &UPGRADE) || named(&f.name, &EXPECT)
+        || named(&f.name, &TRAILER)
+    {
+        o.forbidden += 1;
+    }
+    o
+}
+
+/// What the send predicates need from the field lines `fs`, in order.
+pub fn outward(fs: &[Field]) -> Outward
+    ensures { result ≡ enc.outward fs.now }
+{
+    let mut o = Outward {
+        closes: 0,
+        dates: 0,
+        date: Vec::new(),
+        allows: 0,
+        lengths: 0,
+        length_value: Vec::new(),
+        forbidden: 0,
+    };
+    'each: for f in fs {
+        o = outward_note(o, f);
+    }
+    o
+}
