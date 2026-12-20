@@ -176,10 +176,10 @@ pub client-i2-deliver : (auth : List ℕ) (r : Request) (b ws : List ℕ) (cs : 
     → delivered (i2_actions auth r ws cs) ≡ [ q ]
 client-i2-deliver auth r b ws cs q n h le e = client-i2 auth r b ws cs h le ∙ ap outcome_deliver e
 
-nil-cons : {A : Type 0} {q : A} {qs : List A} → [] ≡ q ∷ qs → ⊥
+pub nil-cons : {A : Type 0} {q : A} {qs : List A} → [] ≡ q ∷ qs → ⊥
 nil-cons h = let k : 0 ≡ suc (length _) = ap length h in absurd omega
 
-only-o : (o : RespOutcome) (q : Response) (qs : List Response) → outcome_deliver o ≡ q ∷ qs
+pub only-o : (o : RespOutcome) (q : Response) (qs : List Response) → outcome_deliver o ≡ q ∷ qs
     → ((n : ℕ) × (o ≡ RespComplete q n)) × (qs ≡ [])
 only-o (RespComplete r n) q qs h = ((n, ap (λ w. RespComplete w n) (ap (head_or r) h)), sym (ap tail_of h))
 only-o RespIncomplete q qs h = absurd (nil-cons h)
