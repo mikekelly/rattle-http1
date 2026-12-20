@@ -72,7 +72,6 @@ INC = ("incomplete",)
 
 BINARY = bytes(range(256))
 JWS = acme_jws()
-PEM = pem_chain()
 
 # (name, message, expectation, suffix)
 REQUESTS = [
@@ -221,8 +220,15 @@ def FAIL(kind):
     return ("failed", kind)
 
 
-PEM_FIELDS = [(b"Date", DATE), (b"Content-Type", b"application/pem-certificate-chain"), CL(len(PEM)),
-              (b"Link", b'<https://example.test:8443/acme/cert/1/1>;rel="alternate"'), (b"Connection", b"close")]
+def pem_fields(n):
+    return [(b"Date", DATE), (b"Content-Type", b"application/pem-certificate-chain"), CL(n),
+            (b"Link", b'<https://example.test:8443/acme/cert/1/1>;rel="alternate"'), (b"Connection", b"close")]
+
+
+# The whole PEM response is 22,298 bytes: its head (with a five-digit Content-Length) and the chain.
+PEM = pem_chain(22298 - len(response(fields=pem_fields(10000))))
+PEM_FIELDS = pem_fields(len(PEM))
+assert len(response(fields=PEM_FIELDS, body=PEM)) == 22298
 
 # (name, outstanding method, message, expectation, suffix)
 RESPONSES = [
@@ -336,7 +342,7 @@ def main():
     for (label, line, want), g in zip(cases, got):
         t.check(label, want, g, line[:160])
     t.note(f"{len(REQUESTS)} request and {len(RESPONSES)} response fixtures, each with and without EOF; "
-           f"ACME JWS body {len(JWS)} bytes (seed {SEED_ACME}), PEM chain body {len(PEM)} bytes (seed {SEED_ACME + 1})")
+           f"ACME JWS body {len(JWS)} bytes (seed {SEED_ACME}), PEM chain response {len(response(fields=PEM_FIELDS, body=PEM))} bytes, body {len(PEM)} (seed {SEED_ACME + 1})")
     t.done()
 
 

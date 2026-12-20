@@ -108,6 +108,7 @@ def main():
          "0;fail.unencodable;close"),
         ("client HEAD: complete at the head", f"{C} {SUBH} in={hx(OK)} left",
          f"0;write.{len(QH)} {len(OK) - 5};deliver.200.4f4b.{fx([(b'Content-Length', b'5')])}.-;close {hx(b'hello')}"),
+        ("client Closed absorbs eof", f"{C} eof eof w=1 in=41", "0;close 0 0 0"),
         ("client open: upper case", f"client {hx(b'Example.test:8443')} eof", "unopened"),
         ("client open: no port", f"client {hx(b'example.test')} eof", "unopened"),
     ]
