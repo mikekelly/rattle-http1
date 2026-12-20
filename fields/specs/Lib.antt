@@ -1,0 +1,9 @@
+-- This crate's own spec: the options of one Connection value, as the twin's `options` takes
+-- them (//rfc9112 specs/Message.antt). Everything else is the twin's.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use List, length, ℕ
+from Rattle.rfc9112.specs.Message use options_n
+
+abbrev pub options_value : List ℕ → List (List ℕ)
+options_value v = options_n v 0 (suc (length v))

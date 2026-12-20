@@ -1,0 +1,162 @@
+//! RFC 9110 §7.6.1: the connection-specific fields of a message, kept apart from its end-to-end
+//! ones. Connection, the fields that its options nominate (ASCII case ignored), and the fixed
+//! names Keep-Alive, Proxy-Connection, TE, Transfer-Encoding and Upgrade are connection-specific;
+//! every other field is end-to-end. Each function is proved equal to the twin
+//! (`rfc9112/specs/Message.antt`: `options`, `connection_specific`, `end_to_end`,
+//! `connection_fields`).
+
+#![targets("x86_64-linux")]
+#![total]
+
+use http1_types::{Class, Field};
+use http1_wire::{find, named, rskip, skip, slice};
+
+ghost { use Rattle.rfc9112.specs.Message as msg };
+ghost { use Rattle.rfc9112.specs.Bytes as bytes };
+
+/// Field names, lower case: connection, keep-alive, proxy-connection, te, transfer-encoding,
+/// upgrade.
+const CONNECTION: [u8; 10] = [99, 111, 110, 110, 101, 99, 116, 105, 111, 110];
+const KEEP_ALIVE: [u8; 10] = [107, 101, 101, 112, 45, 97, 108, 105, 118, 101];
+const PROXY_CONNECTION: [u8; 16] = [112, 114, 111, 120, 121, 45, 99, 111, 110, 110, 101, 99, 116, 105, 111, 110];
+const TE: [u8; 2] = [116, 101];
+const TRANSFER_ENCODING: [u8; 17] = [116, 114, 97, 110, 115, 102, 101, 114, 45, 101, 110, 99, 111, 100, 105, 110, 103];
+const UPGRADE: [u8; 7] = [117, 112, 103, 114, 97, 100, 101];
+
+/// The non-empty list elements of one Connection value `v` (RFC 9110 §5.6.1, cut as the list
+/// scan of `http1_wire` cuts them), each without its OWS, added in order after `out`.
+fn options_of(out: &mut Vec<Vec<u8>>, v: &[u8])
+    ensures { out.new ≡ out.old ++ specs.options_value v.now }
+{
+    let n = v.len();
+    let mut a: usize = 0;
+    let mut fuel: usize = n;
+    'scan: loop {
+        let c = find(44, v, a, n);
+        if c < n {
+            let x = skip(Class::Ows, v, a, c);
+            let y = rskip(Class::Ows, v, x, c);
+            if x != y {
+                out.push(slice(v, x, y));
+            }
+            a = c + 1;
+            if fuel == 0 {
+                return;
+            }
+            fuel -= 1;
+        } else {
+            let x = skip(Class::Ows, v, a, n);
+            let y = rskip(Class::Ows, v, x, n);
+            if x != y {
+                out.push(slice(v, x, y));
+            }
+            return;
+        }
+    }
+}
+
+/// The options of every Connection line of `fs` (any case of the name), in order.
+pub fn options(fs: &[Field]) -> Vec<Vec<u8>>
+    ensures { result ≡ msg.options fs.now }
+{
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    'each: for f in fs {
+        if named(&f.name, &CONNECTION) {
+            options_of(&mut out, &f.value);
+        }
+    }
+    out
+}
+
+/// ASCII lower case of one byte.
+fn lower(c: u8) -> u8
+    ensures { result ≡ bytes.lower c }
+{
+    if 65 <= c && c <= 90 { c + 32 } else { c }
+}
+
+/// The two byte strings are equal, ignoring ASCII case.
+fn same_lower(x: &[u8], y: &[u8]) -> bool
+    ensures { result ≡ bytes.same (msg.lower_all x.now) (msg.lower_all y.now) }
+{
+    if x.len() != y.len() {
+        return false;
+    }
+    let mut j: usize = 0;
+    'scan: for &c in x {
+        if lower(c) != lower(y[j]) {
+            return false;
+        }
+        j += 1;
+    }
+    true
+}
+
+/// Some option of `opts` names `name`, ignoring ASCII case.
+fn nominated(opts: &[Vec<u8>], name: &[u8]) -> bool
+    ensures { result ≡ msg.nominated opts.now name.now }
+{
+    'each: for o in opts {
+        if same_lower(o, name) {
+            return true;
+        }
+    }
+    false
+}
+
+/// The field name `name` is connection-specific under the options `opts`: one of the fixed
+/// names, or one that an option nominates.
+pub fn connection_specific(opts: &[Vec<u8>], name: &[u8]) -> bool
+    ensures { result ≡ msg.connection_specific opts.now name.now }
+{
+    named(name, &CONNECTION)
+        || named(name, &KEEP_ALIVE)
+        || named(name, &PROXY_CONNECTION)
+        || named(name, &TE)
+        || named(name, &TRANSFER_ENCODING)
+        || named(name, &UPGRADE)
+        || nominated(opts, name)
+}
+
+/// A copy of `v`.
+fn copy(v: &[u8]) -> Vec<u8>
+    ensures { result ≡ v.now }
+{
+    let mut out: Vec<u8> = Vec::new();
+    'copy: for &x in v {
+        out.push(x);
+    }
+    out
+}
+
+/// Copies of the fields of `fs` that are connection-specific under `opts` (`keep`) or are not
+/// (`!keep`), in order.
+fn split(opts: &[Vec<u8>], keep: bool, fs: &[Field]) -> Vec<Field>
+    ensures { result ≡ msg.split_fields opts.now keep fs.now }
+{
+    let mut out: Vec<Field> = Vec::new();
+    'each: for f in fs {
+        let specific = connection_specific(opts, &f.name);
+        let wanted = if specific { keep } else { !keep };
+        if wanted {
+            out.push(Field { name: copy(&f.name), value: copy(&f.value) });
+        }
+    }
+    out
+}
+
+/// The end-to-end fields of `fs`, in received order.
+pub fn end_to_end(fs: &[Field]) -> Vec<Field>
+    ensures { result ≡ msg.end_to_end fs.now }
+{
+    let opts = options(fs);
+    split(&opts, false, fs)
+}
+
+/// The connection-specific fields of `fs`, in received order.
+pub fn connection_fields(fs: &[Field]) -> Vec<Field>
+    ensures { result ≡ msg.connection_fields fs.now }
+{
+    let opts = options(fs);
+    split(&opts, true, fs)
+}

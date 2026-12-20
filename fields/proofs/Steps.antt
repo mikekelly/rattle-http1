@@ -1,0 +1,80 @@
+-- One step of the twin's option scan and the lower-case comparison (//rfc9112
+-- specs/Message.antt), in the forms that the loops of src/lib.rt keep. They cite no goal.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from std.Path use ap, subst, sym, ◌∙◌
+from std.Bool use and-false
+from Rattle.rfc9112.specs.Message use options_n, opt, lower_all
+from Rattle.rfc9112.specs.Bytes use same, skip, rskip, find, Ows, slice, lower
+
+-- A comma at F < |v| and fuel left: the element before it, then the scan from F + 1.
+pub options-continue : (v : List ℕ) (a fuel : ℕ) →
+    find 44 v a (length v) < length v → 0 < fuel →
+    options_n v a (suc fuel)
+      ≡ opt v (skip Ows v a (find 44 v a (length v)))
+              (rskip Ows v (skip Ows v a (find 44 v a (length v))) (find 44 v a (length v)))
+          (options_n v (find 44 v a (length v) + 1) (suc (fuel - 1)))
+options-continue v a fuel lt nz =
+    let F : ℕ = find 44 v a (length v) in
+    let X : ℕ = skip Ows v a F in
+    let Y : ℕ = rskip Ows v X F in
+    let EX : ℕ = skip Ows v a (length v) in
+    let E : List (List ℕ) = opt v EX (rskip Ows v EX (length v)) [] in
+    let tb : ltb F (length v) ≡ true = grind in
+    let s : suc F ≡ F + 1 = omega in
+    let f : fuel ≡ suc (fuel - 1) = omega in
+    ap (λ t. cond t (opt v X Y (options_n v (suc F) fuel)) E) tb
+      ∙ ap (λ j. opt v X Y (options_n v j fuel)) s
+      ∙ ap (λ m. opt v X Y (options_n v (F + 1) m)) f
+
+-- A comma at F < |v| and no fuel left: the element before it, and no more.
+pub options-stop : (v : List ℕ) (a fuel : ℕ) →
+    find 44 v a (length v) < length v → fuel ≡ 0 →
+    options_n v a (suc fuel)
+      ≡ opt v (skip Ows v a (find 44 v a (length v)))
+              (rskip Ows v (skip Ows v a (find 44 v a (length v))) (find 44 v a (length v))) []
+options-stop v a fuel lt z =
+    let F : ℕ = find 44 v a (length v) in
+    let X : ℕ = skip Ows v a F in
+    let Y : ℕ = rskip Ows v X F in
+    let EX : ℕ = skip Ows v a (length v) in
+    let E : List (List ℕ) = opt v EX (rskip Ows v EX (length v)) [] in
+    let tb : ltb F (length v) ≡ true = grind in
+    ap (λ m. options_n v a (suc m)) z
+      ∙ ap (λ t. cond t (opt v X Y (options_n v (suc F) zero)) E) tb
+
+-- No comma left: the last element.
+pub options-end : (v : List ℕ) (a fuel : ℕ) →
+    length v ≤ find 44 v a (length v) →
+    options_n v a (suc fuel)
+      ≡ opt v (skip Ows v a (length v)) (rskip Ows v (skip Ows v a (length v)) (length v)) []
+options-end v a fuel ge =
+    let F : ℕ = find 44 v a (length v) in
+    let X : ℕ = skip Ows v a F in
+    let Y : ℕ = rskip Ows v X F in
+    let EX : ℕ = skip Ows v a (length v) in
+    let E : List (List ℕ) = opt v EX (rskip Ows v EX (length v)) [] in
+    let tb : ltb F (length v) ≡ false = grind in
+    ap (λ t. cond t (opt v X Y (options_n v (suc F) fuel)) E) tb
+
+pub opt-empty : (v : List ℕ) (x y : ℕ) (rest : List (List ℕ)) → x ≡ y → opt v x y rest ≡ rest
+opt-empty v x y rest e =
+    let t : eqb x y ≡ true = grind in
+    ap (λ b. cond b rest (slice v x y ∷ rest)) t
+
+pub opt-some : (v : List ℕ) (x y : ℕ) (rest : List (List ℕ)) → x ≢ y → opt v x y rest ≡ slice v x y ∷ rest
+opt-some v x y rest ne =
+    let t : eqb x y ≡ false = grind in
+    ap (λ b. cond b rest (slice v x y ∷ rest)) t
+
+pub same_lower-lengths : (x y : List ℕ) → length x ≢ length y → same (lower_all x) (lower_all y) ≡ false
+same_lower-lengths [] [] ne = absurd (ne refl)
+same_lower-lengths [] (_ ∷ _) ne = refl
+same_lower-lengths (_ ∷ _) [] ne = refl
+same_lower-lengths (a ∷ xs) (b ∷ ys) ne =
+    let r : same (lower_all xs) (lower_all ys) ≡ false = same_lower-lengths xs ys (λ e. ne (ap suc e)) in
+    ap (λ t. eqb (lower a) (lower b) && t) r ∙ and-false (eqb (lower a) (lower b))

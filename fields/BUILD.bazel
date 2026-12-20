@@ -1,0 +1,15 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+# RFC 9110 §7.6.1: the connection-specific fields of a message kept apart from its end-to-end
+# ones, each function proved equal to the twin (//rfc9112 specs/Message.antt: options,
+# connection_specific, end_to_end, connection_fields).
+rattle_library(
+    name = "http1_fields",
+    deps = [
+        "//rfc9112",
+        "//types:http1_types",
+        "//wire:http1_wire",
+        "@rattle//library/std",
+    ],
+    visibility = ["//visibility:public"],
+)

@@ -1,0 +1,48 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], cond, drop, eqb, false, leb, length, ltb, min, not,
+    take, true, ℕ, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from Rattle.http1_fields.crate.given use
+    options_of-given, options-given, same_lower-given, nominated-given, copy-given, split-given
+use Rattle.rfc9112.specs.Bytes as bytes
+use Rattle.rfc9112.specs.Message as msg
+from Rattle.http1_fields.specs use options_value
+
+abbrev pub options_of {𝓁} : options_of-given {𝓁, _}
+options_of = record {
+  scan = λ now. (now.out.old ++ msg.options_n now.v.now now.a (suc now.fuel)
+                   ≡ now.args.out.old ++ options_value now.v.now)
+    × (now.fuel ≤ now.n) × (now.n ≡ length now.v.now);
+  scan-measure = λ now. now.fuel;
+}
+
+abbrev pub options {𝓁} : options-given {𝓁, _}
+options = record {
+  each = λ now. now.out ++ msg.options now.each-iterator ≡ msg.options now.fs.now;
+}
+
+abbrev pub same_lower {𝓁} : same_lower-given {𝓁, _}
+same_lower = record {
+  scan = λ now. (bytes.same (msg.lower_all now.args.x.now) (msg.lower_all now.args.y.now)
+                   ≡ bytes.same (msg.lower_all now.scan-iterator) (msg.lower_all (drop now.j now.y.now)))
+    × (now.j + length now.scan-iterator ≡ length now.y.now);
+}
+
+abbrev pub nominated {𝓁} : nominated-given {𝓁, _}
+nominated = record {
+  each = λ now. msg.nominated now.args.opts.now now.name.now ≡ msg.nominated now.each-iterator now.name.now;
+}
+
+abbrev pub copy {𝓁} : copy-given {𝓁, _}
+copy = record {
+  copy = λ now. now.out ++ now.copy-iterator ≡ now.args.v.now;
+}
+
+abbrev pub split {𝓁} : split-given {𝓁, _}
+split = record {
+  each = λ now. now.out ++ msg.split_fields now.opts.now now.keep now.each-iterator
+                  ≡ msg.split_fields now.opts.now now.keep now.fs.now;
+}
