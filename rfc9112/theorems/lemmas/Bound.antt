@@ -544,6 +544,11 @@ pub server-reachable-bounded : (auth date : List ℕ) (evs : List SEvent) → le
     → server_bounded (server_run (server_new auth date) evs)
 server-reachable-bounded auth date evs dd = server-run-bounded (server_new auth date) evs (server-bounded-new auth date dd)
 
+-- Likewise from every connection that `server_open` admits.
+pub server-open-reachable-bounded : (auth date : List ℕ) (s : Server) (evs : List SEvent) → server_open auth date ≡ Some s
+    → server_bounded (server_run s evs)
+server-open-reachable-bounded auth date s evs h = server-run-bounded s evs (server-open-bounded auth date s h)
+
 -- So is every state that I3's adapter reaches by feeding chunks.
 pub feed_server-bounded : (s : Server) (pending : List ℕ) (cs : List (List ℕ)) → server_bounded s
     → server_bounded (feed_server s pending cs).state
