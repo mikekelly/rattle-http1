@@ -87,3 +87,22 @@ results are sound on review." **Disposition:** every blocking item fixed and pro
 | N3 | NeedInput placement not characterised | **Proved** (`NeedInput.antt`): exactly one `NeedInput` per Input step before the decision. |
 | N4 | The paper step's adapter invariant; early delivery | README states the invariant; `Mixed.antt` covers interleaved acknowledgements and states that delivery discards unsent request bytes (F should drain the request before relying on it). |
 | N5 | Evidence corrections | **Fixed**: a response with a 22,298-byte body; `%` tested in the URI classes; every E error response sendable for GET and HEAD (12 known answers), 204 and 405 witnesses. |
+
+## E-R2 re-review: Astra 6.3 (high), focused re-review of the dispositions at `3c13fa5`
+
+**The run:** `/home/ubuntu/code/rattle/logs/astra-http1-conformance-r2/` (`question.md`,
+`events.jsonl`, `verdict.md`), read-only `codex exec`, 20 Dec 18:31–18:35 UTC. Astra ran the
+existing driver's tests (all passed; loopback blocked by its sandbox) and no builds.
+
+**Verdict:** "Conformant with changes at `3c13fa5`. E-R2's four original blockers are resolved
+sufficiently for F to proceed against the published contracts and theorems." No blocking items.
+
+| # | Finding | Disposition |
+|---|---|---|
+| 1 | T-BOUND omits the retained authority; the field bound allows name and value 4,096 each | ITEM1 |
+| 2 | `client-i2-mixed` lacks the cumulative consumption equation | ITEM2 |
+| 3 | The README's description of client traces before the submit is wrong (an empty Input and `Written 0` are ignored in `CIdle`) | ITEM3 |
+| 4 | PLAN/HANDOFF said "exactly one" `Connection: close`; F's field-filtering obligation missing; 204 exception | **Fixed** (`8ef4dfb`): at least one, every line exactly `close`, repeats allowed; HANDOFF directs F to `http1_fields::end_to_end` before interpreting application fields; 204 and 205 rules stated |
+| 5 | E-CR4 (status-line generated maximum) unresolved | Awaiting the orchestrator (rattle-http `a70bb7c`) |
+| 6 | Claims and standards wording | **Fixed** (`8ef4dfb`): the cost row removed from the table (explained under "What is not claimed"); the partition row distinguishes EOF equality from the EOF rule's evidence; review attribution per review; the client's token-only coding grammar; GET/HEAD content at the sender; response Upgrade/Expect/Trailer; `error_response`'s date precondition documented (README, HANDOFF) |
+| Note | Two known-answer declarations repeat earlier equations | Recorded: 166 is a count of checked declarations, not of distinct cases |
