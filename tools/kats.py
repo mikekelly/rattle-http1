@@ -351,6 +351,23 @@ def engine_kats():
                f"    ≡ (server {L(AUTH)} {L(DATE)} (SFailed Misuse) [], step 0 [ Fail Misuse, Close ])\nkat-server-written-over = refl\n")
     out.append(f"pub kat-client-written-over : client_step (client {L(AUTH)} (CRead GET []) [ 1, 2, 3 ]) (CWritten 4)\n"
                f"    ≡ (client {L(AUTH)} (CFailed Misuse) [], step 0 [ Fail Misuse, Close ])\nkat-client-written-over = refl\n")
+    # Roadmap item 7 (21 Dec 2026): the plants R1, R2, L1 and D1 of docs/PROOFS.md escaped every
+    # known answer above; these four refuse them.
+    r = resp(200, b"OK", [(b"Date", DATE), (b"Content-Length", b"2"), (b"Connection", b"close")], b"ok")
+    rb = b"HTTP/1.1 200 OK\r\nDate: " + DATE + b"\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+    out.append("-- Respond after a dispatch: exactly the response's bytes queued, all of them announced.")
+    out.append(f"pub kat-server-respond : server_step (server {L(AUTH)} {L(DATE)} (SDispatched GET) []) (SRespond {r})\n"
+               f"    ≡ (server {L(AUTH)} {L(DATE)} SResponding {L(rb)}, step 0 [ Write {len(rb)} ])\nkat-server-respond = refl\n")
+    out.append("-- Acknowledgements while responding: the rest announced, then Close exactly when all is sent.")
+    out.append(f"pub kat-server-written-part : server_step (server {L(AUTH)} {L(DATE)} SResponding [ 1, 2, 3 ]) (SWritten 2)\n"
+               f"    ≡ (server {L(AUTH)} {L(DATE)} SResponding [ 3 ], step 0 [ Write 1 ])\nkat-server-written-part = refl\n")
+    out.append(f"pub kat-server-written-all : server_step (server {L(AUTH)} {L(DATE)} SResponding [ 1, 2, 3 ]) (SWritten 3)\n"
+               f"    ≡ (server {L(AUTH)} {L(DATE)} SClosed [], step 0 [ Close ])\nkat-server-written-all = refl\n")
+    out.append("-- The client: an acknowledgement drops what was sent; a delivery discards the unsent rest.")
+    out.append(f"pub kat-client-written-part : client_step (client {L(AUTH)} (CRead GET []) [ 1, 2, 3 ]) (CWritten 2)\n"
+               f"    ≡ (client {L(AUTH)} (CRead GET []) [ 3 ], step 0 [ Write 1 ])\nkat-client-written-part = refl\n")
+    out.append(f"pub kat-client-deliver-discards : client_step (client {L(AUTH)} (CRead GET []) [ 1, 2, 3 ]) (CInput {L(ok)})\n"
+               f"    ≡ (client {L(AUTH)} CDone [], step {len(ok)} [ Deliver {resp(200, b'OK', okf, b'hello')}, Close ])\nkat-client-deliver-discards = refl\n")
     out.append("-- Opening: a well-formed authority and date; anything else is refused.")
     out.append(f"pub kat-open : server_open {L(AUTH)} {L(DATE)} ≡ Some {srv}\nkat-open = refl\n")
     out.append(f"pub kat-open-upper : server_open {L(b'Example.test:8443')} {L(DATE)} ≡ None\nkat-open-upper = refl\n")
