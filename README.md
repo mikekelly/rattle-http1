@@ -190,6 +190,10 @@ sha256sum ../rattle/rattle/build/rattle      # f33002fbf311d44a0c1d4df229dbcbed5
 printf 'build --repository_cache=%s\nbuild --jobs=8\n' "$(cd .. && pwd)/rattle/downloads/bazel-repo-cache" > user.bazelrc
 ```
 
+**Elsewhere.** `tools/b` is the shared build host's wrapper; it needs `rattle-http`'s `tools/slice-lock`. On
+another machine only the `rattle` sibling is needed: run `bazel build //...` directly, then the same
+tests. The verdict is the build's exit status.
+
 **Reproduce** (on the shared host, through the slice lock; `SLICE=8-15 tools/b …` for another
 slice, after `bazel shutdown`):
 
