@@ -144,13 +144,16 @@ two) was added to `tools/kats.py` and `rfc9112/kats/lemmas/` in the commit that 
 record; the crate now has 119 `refl` equations and builds green. W6 checked each one in a scratch
 edit against its plant before they were added; all 37 twin plants were rerun at `05737e9`
 (section "Rerun of the 37 twin plants", at the end): every one is refused by a known answer.
-F1's functions still have no implementation (PLAN M7, Open); their two known answers now check
-the twin's definitions.
+F1's functions had no implementation when this was recorded; they were implemented afterwards in
+`http1_fields` (W7, `8904909`; E-R2 S3) and proved equal to the twin (`docs/CLAIMS.md`, the
+Connection-specific row), and their two known answers check the twin's definitions.
 
-**F1 (neither).** `options`, `connection_specific`, `end_to_end` and `connection_fields`
-(Message.antt; REVIEWS B3 "Fixed in the twin") have no implementation, no known answer and no
-theorem: X16 and X17 build green everywhere. Until M7 implements them, a bug there reaches every
-consumer that uses the twin's definitions. Suggested KATs (`Requests.antt`; the header needs
+**F1 (neither), as found.** `options`, `connection_specific`, `end_to_end` and
+`connection_fields` (Message.antt; REVIEWS B3 "Fixed in the twin") had no implementation, no
+known answer and no theorem: X16 and X17 built green everywhere, so a bug there would have reached
+every consumer that used the twin's definitions. (Since fixed: `http1_fields` implements all four,
+proved equal to the twin, and the known answers below were added; the rerun at the end shows X16
+and X17 refused by them.) Suggested KATs (`Requests.antt`; the header needs
 `end_to_end, connection_fields` imported):
 
 ```python

@@ -1,7 +1,10 @@
 # The twin against RFC 9110 and RFC 9112
 
 20 December 2026. A review of `rfc9112/specs/` (the twin) against RFC 9110 (HTTP Semantics) and
-RFC 9112 (HTTP/1.1), for rattle-http PROFILE.md revision 5, "HTTP/1.1 profile". Each row is a
+RFC 9112 (HTTP/1.1), for rattle-http PROFILE.md revision 5, "HTTP/1.1 profile", rechecked against
+revision 7 on 21 December 2026: revision 6 (CR-9) extended D-H2 to name `Upgrade` (a request
+carrying it gets 501) and D-H4 to declare the 2,100-octet request line, both exactly as the twin
+already does; revision 7 changed only D-T9. Each row is a
 choice the twin makes where the RFCs leave one, or where the profile narrows them; deviations
 from a MUST or SHOULD carry PROFILE's identifier (D-H1–D-H5, CR-1). Reviewer: the E lead, by
 reading each definition against the cited section. Astra 6.3 reviewed the plan revision 1 (E-R1),
@@ -21,7 +24,7 @@ re-review); `docs/REVIEWS.md` has each finding. The known answers (`rfc9112/kats
 | 9112 §2.3 | a recipient processes a higher 1.x minor as the highest it supports | Server: any version other than 1.1 is 501 (D-H4); client: Unsupported (D-H3) | `http10` (both) |
 | 9112 §3 | request-line = method SP request-target SP HTTP-version; exactly single SP | `request_line_ok`: first SP, next SP, the version 8 bytes with no SP | `get`, `line-over` |
 | 9112 §3 | a server that receives a request-target longer than it wishes to parse MUST respond 414 | 2,048 bytes (PROFILE), 414, checked after the line's structure | `target-max`, `target-over`, `target-and-line-over` |
-| 9112 §3 | RECOMMENDED: support request-lines of at least 8,000 octets | **Not taken**: 2,100 (PROFILE), 400 | `line-max`, `line-over` |
+| 9112 §3 | RECOMMENDED: support request-lines of at least 8,000 octets | **Not taken** (D-H4 since PROFILE revision 6): 2,100 (PROFILE), 400 | `line-max`, `line-over` |
 | 9110 §9.1 | methods are case-sensitive tokens | `method_of` by exact bytes; other tokens 501 | `lowercase-method`, `put` |
 | 9112 §3.2 | request-target forms by method: origin; absolute; authority (CONNECT only); asterisk (OPTIONS only) | `target_form` by method; percent triplets validated (RFC 3986 §2.1), never decoded; no fragment | `pct-bad`, `pct-short`, `pct-ok`, `get-star`, `options-star`, `connect`, `connect-path`, `connect-no-port`, `absolute`, `absolute-fragment` |
 | 9112 §3.2.2 | a server MUST accept absolute-form | **Deviation D-H1**: 501 | `absolute`, `absolute-cl-big` |
@@ -54,7 +57,7 @@ re-review); `docs/REVIEWS.md` has each finding. The known answers (`rfc9112/kats
 | 9110 §7.8, §10.1.1, §6.6.2 | Upgrade, Expect and Trailer in a response | received by the client as ordinary fields (no framing effect; a 101 is refused as 1xx); never sent by E | `tests/fixtures.py` |
 | 9112 §6.3 rule 8 | a response with neither is close-delimited | **Deviation D-H3**: Unsupported | `no-cl` |
 | 9112 §8 | incomplete messages | `eof_request`, `eof_response`: an incomplete outcome is Truncated at EOF, never complete | `get-cut-eof`, `post-short-eof`, `200-cut-eof` |
-| 9110 §10.1.1, §7.8, §7.6.1 | Expect, Upgrade, Connection lists | elements must be tokens (Upgrade `token ["/" token]`) else 400; Expect and Upgrade present → 501 (D-H2); parameterised expectations 400 (D-H5) | `expect`, `expect-bad`, `upgrade`, `upgrade-bad`, `connection-bad` |
+| 9110 §10.1.1, §7.8, §7.6.1 | Expect, Upgrade, Connection lists | elements must be tokens (Upgrade `token ["/" token]`) else 400; Expect and Upgrade present → 501 (D-H2, which names `Upgrade` since PROFILE revision 6, where RFC 9110 §7.8 lets a server ignore it); parameterised expectations 400 (D-H5) | `expect`, `expect-bad`, `upgrade`, `upgrade-bad`, `connection-bad` |
 | 9110 §7.6.1 | connection-specific fields: Connection, the fields it nominates, and the fixed set | `connection_specific`, `end_to_end`, `connection_fields`, implemented and proved equal in `http1_fields` | `end-to-end`, `connection-fields`, `tests/connection.py` |
 
 ## What E sends (RFC 9110 §6.6.1, §9.3.2, §15)

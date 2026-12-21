@@ -6,7 +6,9 @@ What rattle-http1 proves, what it only tests, and what it does not claim. The
 `docs/PLAN.md` and `wire/src/lib.rt` are paths from the repository root.
 
 A bounded HTTP/1.1 for one profile, in [Rattle](https://github.com/anthropics/rattle): the
-request and response framing of rattle-http's `PROFILE.md` (revision 5, "HTTP/1.1 profile"), as an
+request and response framing of rattle-http's `PROFILE.md` (revision 7, "HTTP/1.1 profile"; the
+twin was written from revision 5, and revisions 6 and 7 changed nothing E implements: revision 6
+named `Upgrade` in D-H2 and the 2,100-byte request line in D-H4, both as built), as an
 independent AnTT twin written from RFC 9110 and RFC 9112, proved Rattle parsers and serializers,
 and the sans-IO client and server engines of `INTERFACES.md` I3. It is workstream E of the
 rattle-cat / rattle-http programme: the HTTP engines that CAT's ACME and health traffic run

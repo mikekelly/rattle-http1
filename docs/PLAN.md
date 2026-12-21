@@ -16,6 +16,12 @@ coding", "Proof order and source map" steps 1–3, the HTTP library map); Astra'
 DECISIONS); RFC 9110 and RFC 9112. Nothing in this plan is claimed as built: the claims
 table (`docs/CLAIMS.md`) is the record of what is.
 
+**Names as built** (amended 21 December 2026, roadmap item 7). The plan's working names differ
+from the built API in four places, now marked in the text: `Server::new` / `Client::new` are
+built as `Server::open` / `Client::open`; `write_completed(k)` as `written(k)`; the actions
+`Request r` and `Response resp` as `Dispatch r` and `Deliver resp` (`engine/src/lib.rt`,
+`rfc9112/specs/Engine.antt`).
+
 **Scope cuts (frozen by PROFILE, restated).** Origin-form only; GET, HEAD, POST; no chunked
 coding, trailers, `Expect`, `Upgrade`, persistence or pipelining; one request per connection and
 one outstanding request; the client refuses 1xx and close-delimited bodies. No sockets, TLS,
@@ -36,7 +42,8 @@ Rattle 3237c1496 by `local_path_override(path = "../rattle/rattle")` (compiler S
 rattle-http's `tools/slice-lock` (one build at a time on a fixed set of CPUs); one output base for the main checkout, at most
 one more for a worker worktree, expunged at handoff.
 
-**Configuration.** `Server::new(auth, date)` and `Client::new(auth)` take the authority bytes
+**Configuration.** `Server::new(auth, date)` and `Client::new(auth)` (built as `Server::open` and
+`Client::open`) take the authority bytes
 that `Host` must equal and (server) the connection's IMF-fixdate. F builds `auth` from its
 `DnsName` and port, so E needs no `rattle_http_shared` dependency (no I0 change). `new` refuses
 (returns `None`) unless `auth` is `host ":" port` over lower-case letters, digits, `-` and `.`,
@@ -215,7 +222,7 @@ the **exact byte stream the engine consumed**, whatever the caller does: no hist
 precondition, no ghost state. The head end is found by appending one byte at a time and testing
 only the last four (no rescan); the head is parsed once; each body byte is copied once.
 
-Spellings are per event: `input(&mut self, buf)`, `eof`, `write_completed(k)`, `respond(&Response)`
+Spellings are per event: `input(&mut self, buf)`, `eof`, `write_completed(k)` (built as `written(k)`), `respond(&Response)`
 (server), `submit(&Request)` (client); each returns `Step { consumed, actions }` and is an
 **exact equation with the twin's step**, `(self.new, result) ≡ spec.server_step self.old (Input buf.now)`,
 the twin's `server_step` taking an I3 `Event`. `output(&self)` exposes the whole queue: the
@@ -228,7 +235,7 @@ satisfy k ≤ n.
 | Phase \ event | `Input buf` | `Eof` | `Respond r` | `Written k` |
 |---|---|---|---|---|
 | `Read h` | append bytes until the head ends or reaches 8,192; then as `Body`, or refuse (queue `error_response`, `[Fail (Refusal c), Write n]`, `Failed`), or `[NeedInput]`; consumed = bytes appended | h = [] → `Closed`, `[Close]`; else `Failed Truncated`, `[Fail Truncated, Close]` | ignored | k = 0 ignored; k > 0 → `Failed Misuse`, `[Fail Misuse, Close]` |
-| `Body …` | take min(cl − |b|, |buf|); complete → `Dispatched m`, `[Request r]`; else `[NeedInput]` | `Failed Truncated`, `[Fail Truncated, Close]` | ignored | as `Read` |
+| `Body …` | take min(cl − |b|, |buf|); complete → `Dispatched m`, `[Request r]` (built: `[Dispatch r]`); else `[NeedInput]` | `Failed Truncated`, `[Fail Truncated, Close]` | ignored | as `Read` |
 | `Dispatched m` | ignored (consumed 0) | ignored (half-close; the response is still sent) | `encode_response m r OUTPUT_MAX` → queue it, else queue the 500; `Responding`, `[Write n]` | as `Read` |
 | `Responding` | ignored | ignored | ignored (one response) | k ≤ |q|: drop k; queue now empty → `Closed`, `[Close]`, else `[Write (remaining)]`; k > |q| → `Failed Misuse`, queue discarded, `[Fail Misuse, Close]` |
 | `Failed f` (absorbing) | ignored | ignored | ignored | drop min(k, |q|) of the error response; `[Close]` when this empties a non-empty queue, `[Write (remaining)]` while bytes remain |
@@ -240,7 +247,7 @@ satisfy k ≤ n.
 | Phase \ event | `Submit r` | `Input buf` | `Eof` | `Written k` |
 |---|---|---|---|---|
 | `Idle` | `encode_request auth r OUTPUT_MAX` → queue, `Read r.method []`, `[Write n]`; else `Failed Unencodable`, `[Fail Unencodable, Close]`, nothing queued | buf = [] ignored; else (bytes before any request) `Failed Malformed`, `[Fail Malformed, Close]` | `Closed`, `[Close]` | k = 0 ignored; else `Failed Misuse` |
-| `Read m h`, `Body …` | ignored (one outstanding request) | as the server with `parse_response m`; complete → `Done`, queue discarded, `[Response resp, Close]`; failure → `Failed f`, queue discarded, `[Fail f, Close]` | `Failed Truncated`, `[Fail Truncated, Close]` | k ≤ |q| drop k (`[Write (remaining)]` while bytes remain); else `Failed Misuse`, queue discarded |
+| `Read m h`, `Body …` | ignored (one outstanding request) | as the server with `parse_response m`; complete → `Done`, queue discarded, `[Response resp, Close]` (built: `[Deliver resp, Close]`); failure → `Failed f`, queue discarded, `[Fail f, Close]` | `Failed Truncated`, `[Fail Truncated, Close]` | k ≤ |q| drop k (`[Write (remaining)]` while bytes remain); else `Failed Misuse`, queue discarded |
 | `Done`, `Failed f`, `Closed` (absorbing) | ignored | ignored | ignored | ignored |
 
 **Theorems over the step twin (AnTT, `lemmas/`).** `feed s cs` runs `Input` events, each

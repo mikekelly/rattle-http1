@@ -9,8 +9,8 @@ independent AnTT model of the RFCs (the "twin"), and theorems about that twin gi
 properties a caller relies on. No socket, TLS, clock or entropy is in any crate here.
 
 No code is ported: the twin was written from RFC 9110, RFC 9112 and the programme's
-[`PROFILE.md`](https://github.com/mikekelly/rattle-http/blob/main/docs/PROFILE.md) (revision 5,
-"HTTP/1.1 profile"), and every implementation was written against the twin
+[`PROFILE.md`](https://github.com/mikekelly/rattle-http/blob/main/docs/PROFILE.md) (written
+from revision 5, "HTTP/1.1 profile"; the claims are checked against revision 7), and every implementation was written against the twin
 ([docs/PORTING.md](docs/PORTING.md)). This is workstream E of the rattle-cat / rattle-http
 programme: the HTTP engines that its ACME and health traffic run through, between proved
 processes, over TLS and sockets that other repositories supply.
