@@ -1,0 +1,594 @@
+-- Which messages are sendable, characterised syntactically (PLAN M7; HANDOFF's first open
+-- obligation; CLAIMS' one Open row). `request_send_ok` and `response_send_ok` are defined by
+-- reading the serialization back (`parse_request auth (serialize_request r)`, `parse_response m
+-- (serialize_response m r)`). Here are predicates on the message's parts alone (byte classes of
+-- names, values, target and reason, field counts, and the encoded head's size) that imply them,
+-- so that a caller can show from the message it builds that E sends it as itself, and that the
+-- server never takes the 500 fallback (`response_sendable-queue`).
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], cond, drop, eqb, false, leb, length, ltb, min, not,
+    take, true, ℕ, ◌&&◌, ◌||◌, ◌+◌, ◌-◌, ◌++◌, ◌∷◌, ◌<◌, ◌≤◌, ◌≡◌, ◌≢◌, ◌⊎◌, inl, inr
+from native.Bool use eqb-eq-false_iff, eqb-eq-true_iff, leb-eq-false_iff, leb-eq-true_iff, ltb-eq-false_iff, ltb-eq-true_iff
+from native.Nat use min-eq_left
+from native.List use
+    drop-append, drop_left, drop_of_length-le, get_or-append_right, length-append, take_left
+from std.Bool use false≢true
+from std.List use append_assoc
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌
+from Rattle.rfc9112.specs.Bytes use
+    CRLF, Class, FieldChar, FIELD_LINE_MAX, HEAD_MAX, ends_head, head_end, search, search_n, Ows, Tchar, all_in, all_in_n, byte_at, crlf_at, find, find_crlf,
+    find_crlf_n, find_n, in_class, is_field_char, is_ows, is_tchar, rskip, rskip_n, skip, skip_n, slice
+from Rattle.rfc9112.specs.Message use
+    Fault, Field, Invalid, Oversize, field, field_at, field_line, fields_n, value_end, value_start, with_line
+from Rattle.rfc9112.specs.Encode use field_bytes, fields_bytes
+from Rattle.rfc9112theorems.specs.Lemmas.Stability use bool-cases, byte_at-append, head_end-append-some
+from Rattle.rfc9112theorems.specs.Lemmas.RoundTrip use and-true, field-ext
+from Rattle.rfc9112theorems.specs.Lemmas.Association use cond-true
+from Rattle.rfc9112theorems.specs.Lemmas.Idle use cond-false
+
+-- ---- Bytes of appended lists.
+
+pub byte_at-off : (a b : List ℕ) (i : ℕ) → byte_at (a ++ b) (length a + i) ≡ byte_at b i
+byte_at-off a b i =
+    let e : length a + i - length a ≡ i = omega in
+    get_or-append_right a b 0 (length a + i) (omega) ∙ ap (λ j. byte_at b j) e
+
+pub byte_at-at : (a b : List ℕ) (i j : ℕ) → j ≡ length a + i → byte_at (a ++ b) j ≡ byte_at b i
+byte_at-at a b i j e = ap (byte_at (a ++ b)) e ∙ byte_at-off a b i
+
+pub drop-off : (a b : List ℕ) (k : ℕ) → drop (length a + k) (a ++ b) ≡ drop k b
+drop-off a b k =
+    let e : length a + k - length a ≡ k = omega in
+    drop-append (length a + k) a b
+      ∙ ap (λ w. w ++ drop (length a + k - length a) b) (drop_of_length-le a {i = length a + k} (omega))
+      ∙ ap (λ j. drop j b) e
+
+-- ---- Byte classes, position by position.
+
+pub pw-of : (k : Class) (buf : List ℕ) (a n : ℕ)
+    → ((i : ℕ) → a ≤ i → i < a + n → in_class k (byte_at buf i) ≡ true) → all_in_n k buf a n ≡ true
+pw-of k buf a zero h = refl
+pw-of k buf a (suc n) h =
+    let h0 : in_class k (byte_at buf a) ≡ true = h a (omega) (omega) in
+    let ih : all_in_n k buf (suc a) n ≡ true = pw-of k buf (suc a) n (λ i l u. h i (omega) (omega)) in
+    ap₂ (λ x y. x && y) h0 ih
+
+pub pw-at : (k : Class) (buf : List ℕ) (a n : ℕ) → all_in_n k buf a n ≡ true
+    → (i : ℕ) → a ≤ i → i < a + n → in_class k (byte_at buf i) ≡ true
+pw-at k buf a zero h i l u = absurd (omega)
+pw-at k buf a (suc n) h i l u =
+    let parts = and-true (in_class k (byte_at buf a)) (all_in_n k buf (suc a) n) h in
+    let cases : (i ≡ a) ⊎ (suc a ≤ i) = omega in
+    elim cases [
+      inl e ↦ ap (λ j. in_class k (byte_at buf j)) e ∙ parts.0
+    | inr g ↦ pw-at k buf (suc a) n parts.1 i g (omega) ]
+
+-- Every byte of a whole list.
+pub all-at : (k : Class) (x : List ℕ) → all_in k x 0 (length x) ≡ true → (i : ℕ) → i < length x → in_class k (byte_at x i) ≡ true
+all-at k x h i u = pw-at k x 0 (length x - 0) h i (omega) (omega)
+
+pub tchar-fc : (c : ℕ) → is_tchar c ≡ true → is_field_char c ≡ true
+tchar-fc c h = grind
+
+pub tchar-not-ows : (c : ℕ) → is_tchar c ≡ true → is_ows c ≡ false
+tchar-not-ows c h = grind
+
+pub tchar-not-colon : (c : ℕ) → is_tchar c ≡ true → c ≢ 58
+tchar-not-colon c h e = grind
+
+pub fc-not-cr : (c : ℕ) → is_field_char c ≡ true → c ≢ 13
+fc-not-cr c h e = grind
+
+pub fc-not-lf : (c : ℕ) → is_field_char c ≡ true → c ≢ 10
+fc-not-lf c h e = grind
+
+-- ---- Scans that stop where they should.
+
+pub find_n-hit : (x : ℕ) (buf : List ℕ) (a n j : ℕ) → j < n → ((i : ℕ) → i < j → byte_at buf (a + i) ≢ x)
+    → byte_at buf (a + j) ≡ x → find_n x buf a n ≡ a + j
+find_n-hit x buf a zero j lt nh h = absurd (omega)
+find_n-hit x buf a (suc n) zero lt nh h =
+    let z : a + 0 ≡ a = omega in
+    let h0 : byte_at buf a ≡ x = ap (byte_at buf) (sym z) ∙ h in
+    cond-true (eqb (byte_at buf a) x) a (find_n x buf (suc a) n) ((eqb-eq-true_iff (byte_at buf a) x).1 h0) ∙ sym z
+find_n-hit x buf a (suc n) (suc j) lt nh h =
+    let z : a + 0 ≡ a = omega in
+    let n0 : byte_at buf a ≢ x = λ e. nh 0 (omega) (ap (byte_at buf) z ∙ e) in
+    let sh : (i : ℕ) → a + suc i ≡ suc a + i = λ i. omega in
+    let ih : find_n x buf (suc a) n ≡ suc a + j =
+        find_n-hit x buf (suc a) n j (omega) (λ i l e. nh (suc i) (omega) (ap (byte_at buf) (sh i) ∙ e))
+          (ap (byte_at buf) (sym (sh j)) ∙ h) in
+    cond-false (eqb (byte_at buf a) x) a (find_n x buf (suc a) n) ((eqb-eq-false_iff (byte_at buf a) x).1 n0)
+      ∙ ih ∙ sym (sh j)
+
+pub find_crlf_n-hit : (buf : List ℕ) (a n j : ℕ) → j < n → ((i : ℕ) → i < j → crlf_at buf (a + i) ≡ false)
+    → crlf_at buf (a + j) ≡ true → find_crlf_n buf a n ≡ a + j
+find_crlf_n-hit buf a zero j lt nh h = absurd (omega)
+find_crlf_n-hit buf a (suc n) zero lt nh h =
+    let z : a + 0 ≡ a = omega in
+    cond-true (crlf_at buf a) a (find_crlf_n buf (suc a) n) (ap (crlf_at buf) (sym z) ∙ h) ∙ sym z
+find_crlf_n-hit buf a (suc n) (suc j) lt nh h =
+    let z : a + 0 ≡ a = omega in
+    let sh : (i : ℕ) → a + suc i ≡ suc a + i = λ i. omega in
+    let ih : find_crlf_n buf (suc a) n ≡ suc a + j =
+        find_crlf_n-hit buf (suc a) n j (omega) (λ i l. ap (crlf_at buf) (sym (sh i)) ∙ nh (suc i) (omega))
+          (ap (crlf_at buf) (sym (sh j)) ∙ h) in
+    cond-false (crlf_at buf a) a (find_crlf_n buf (suc a) n) (ap (crlf_at buf) (sym z) ∙ nh 0 (omega))
+      ∙ ih ∙ sym (sh j)
+
+-- No CRLF begins at a byte other than CR.
+pub crlf-no : (buf : List ℕ) (i : ℕ) → byte_at buf i ≢ 13 → crlf_at buf i ≡ false
+crlf-no buf i h =
+    let e : eqb (byte_at buf i) 13 ≡ false = (eqb-eq-false_iff (byte_at buf i) 13).1 h in
+    ap (λ v. v && eqb (byte_at buf (suc i)) 10) e
+
+pub crlf-yes : (buf : List ℕ) (i : ℕ) → byte_at buf i ≡ 13 → byte_at buf (suc i) ≡ 10 → crlf_at buf i ≡ true
+crlf-yes buf i h1 h2 = ap₂ (λ x y. eqb x 13 && eqb y 10) h1 h2
+
+pub skip-stop : (buf : List ℕ) (a m : ℕ) → is_ows (byte_at buf a) ≡ false → skip_n Ows buf a m ≡ a
+skip-stop buf a zero h = refl
+skip-stop buf a (suc m) h = cond-false (in_class Ows (byte_at buf a)) (skip_n Ows buf (suc a) m) a h
+
+-- Skipping the one SP after a colon, before a value that does not start with OWS.
+pub skip-sp : (buf : List ℕ) (c m : ℕ) → byte_at buf (suc c) ≡ 32
+    → (m ≡ 0) ⊎ (is_ows (byte_at buf (suc (suc c))) ≡ false)
+    → skip_n Ows buf (suc c) (suc m) ≡ suc (suc c)
+skip-sp buf c m h v =
+    let s0 : in_class Ows (byte_at buf (suc c)) ≡ true = ap (in_class Ows) h in
+    let step : skip_n Ows buf (suc c) (suc m) ≡ skip_n Ows buf (suc (suc c)) m =
+        cond-true (in_class Ows (byte_at buf (suc c))) (skip_n Ows buf (suc (suc c)) m) (suc c) s0 in
+    elim v [
+      inl z ↦ step ∙ ap (skip_n Ows buf (suc (suc c))) z
+    | inr nw ↦ step ∙ skip-stop buf (suc (suc c)) m nw ]
+
+-- Dropping no trailing OWS: an empty range, or one whose last byte is not OWS.
+pub rskip-stop : (buf : List ℕ) (b n : ℕ) → (n ≡ 0) ⊎ (is_ows (byte_at buf (b - 1)) ≡ false) → rskip_n Ows buf b n ≡ b
+rskip-stop buf b zero v = refl
+rskip-stop buf b (suc n) v =
+    elim v [
+      inl z ↦ absurd (omega)
+    | inr nw ↦ cond-false (in_class Ows (byte_at buf (b - 1))) (rskip_n Ows buf (b - 1) n) b nw ]
+
+-- ---- One field line.
+
+-- A value with no OWS at either end (RFC 9112 §5.1: the parser drops it).
+abbrev pub edges_ok : List ℕ → Bool
+edges_ok v = cond (eqb (length v) 0) true (not (is_ows (byte_at v 0)) && not (is_ows (byte_at v (length v - 1))))
+
+-- **A field that reads back as itself**: a non-empty token name, a value of field characters
+-- (RFC 9110 §5.5) with no OWS at either end, and the line `name: value` within FIELD_LINE_MAX.
+abbrev pub field_ok : Field → Bool
+field_ok f =
+    ltb 0 (length f.name) && all_in Tchar f.name 0 (length f.name) && all_in FieldChar f.value 0 (length f.value)
+      && edges_ok f.value && leb (length f.name + 2 + length f.value) FIELD_LINE_MAX
+
+abbrev pub fields_ok : List Field → Bool
+fields_ok [] = true
+fields_ok (f ∷ fs) = field_ok f && fields_ok fs
+
+pub not-false-is : (b : Bool) → not b ≡ true → b ≡ false
+not-false-is true h = absurd (false≢true h)
+not-false-is false h = refl
+
+pub edges-facts : (v : List ℕ) → edges_ok v ≡ true
+    → (length v ≡ 0) ⊎ ((0 < length v) × (is_ows (byte_at v 0) ≡ false) × (is_ows (byte_at v (length v - 1)) ≡ false))
+edges-facts v h =
+    elim (bool-cases (eqb (length v) 0)) [
+      inl z ↦ inl ((eqb-eq-true_iff (length v) 0).0 z)
+    | inr z ↦
+        let k : (not (is_ows (byte_at v 0)) && not (is_ows (byte_at v (length v - 1)))) ≡ true =
+            sym (cond-false (eqb (length v) 0) true (not (is_ows (byte_at v 0)) && not (is_ows (byte_at v (length v - 1)))) z) ∙ h in
+        let a = and-true (not (is_ows (byte_at v 0))) (not (is_ows (byte_at v (length v - 1)))) k in
+        let nz : length v ≢ 0 = (eqb-eq-false_iff (length v) 0).0 z in
+        inr (omega, not-false-is (is_ows (byte_at v 0)) a.0, not-false-is (is_ows (byte_at v (length v - 1))) a.1) ]
+
+pub field-facts : (f : Field) → field_ok f ≡ true
+    → (0 < length f.name)
+      × ((i : ℕ) → i < length f.name → is_tchar (byte_at f.name i) ≡ true)
+      × ((i : ℕ) → i < length f.value → is_field_char (byte_at f.value i) ≡ true)
+      × ((length f.value ≡ 0) ⊎ ((0 < length f.value) × (is_ows (byte_at f.value 0) ≡ false)
+           × (is_ows (byte_at f.value (length f.value - 1)) ≡ false)))
+      × (length f.name + 2 + length f.value ≤ FIELD_LINE_MAX)
+field-facts f h =
+    let a4 = and-true _ (leb (length f.name + 2 + length f.value) FIELD_LINE_MAX) h in
+    let a3 = and-true _ (edges_ok f.value) a4.0 in
+    let a2 = and-true _ (all_in FieldChar f.value 0 (length f.value)) a3.0 in
+    let a1 = and-true (ltb 0 (length f.name)) (all_in Tchar f.name 0 (length f.name)) a2.0 in
+    ((ltb-eq-true_iff 0 (length f.name)).0 a1.0,
+     all-at Tchar f.name a1.1,
+     all-at FieldChar f.value a2.1,
+     edges-facts f.value a3.1,
+     (leb-eq-true_iff (length f.name + 2 + length f.value) FIELD_LINE_MAX).0 a4.1)
+
+-- The bytes of a field line `name: value` CRLF at position |P| of a buffer.
+abbrev pub line_len : Field → ℕ
+line_len f = length f.name + 2 + length f.value
+
+pub line-bytes : (P R : List ℕ) (f : Field)
+    → ((i : ℕ) → i < length f.name
+         → byte_at (P ++ (f.name ++ (58 ∷ 32 ∷ (f.value ++ (13 ∷ 10 ∷ R))))) (length P + i) ≡ byte_at f.name i)
+      × (byte_at (P ++ (f.name ++ (58 ∷ 32 ∷ (f.value ++ (13 ∷ 10 ∷ R))))) (length P + length f.name) ≡ 58)
+      × (byte_at (P ++ (f.name ++ (58 ∷ 32 ∷ (f.value ++ (13 ∷ 10 ∷ R))))) (suc (length P + length f.name)) ≡ 32)
+      × ((i : ℕ) → i < length f.value
+           → byte_at (P ++ (f.name ++ (58 ∷ 32 ∷ (f.value ++ (13 ∷ 10 ∷ R))))) (length P + length f.name + 2 + i) ≡ byte_at f.value i)
+      × (byte_at (P ++ (f.name ++ (58 ∷ 32 ∷ (f.value ++ (13 ∷ 10 ∷ R))))) (length P + line_len f) ≡ 13)
+      × (byte_at (P ++ (f.name ++ (58 ∷ 32 ∷ (f.value ++ (13 ∷ 10 ∷ R))))) (suc (length P + line_len f)) ≡ 10)
+line-bytes P R f =
+    let ll : line_len f ≡ length f.name + 2 + length f.value = refl in
+    let X = f.name ++ (58 ∷ 32 ∷ (f.value ++ (13 ∷ 10 ∷ R))) in
+    let Y = 58 ∷ 32 ∷ (f.value ++ (13 ∷ 10 ∷ R)) in
+    let W = f.value ++ (13 ∷ 10 ∷ R) in
+    (λ i u. byte_at-off P X i ∙ byte_at-append f.name Y i u,
+     byte_at-off P X (length f.name) ∙ byte_at-at f.name Y 0 (length f.name) (omega),
+     byte_at-at P X (suc (length f.name)) (suc (length P + length f.name)) (omega)
+       ∙ byte_at-at f.name Y 1 (suc (length f.name)) (omega),
+     λ i u. byte_at-at P X (length f.name + 2 + i) (length P + length f.name + 2 + i) (omega)
+       ∙ byte_at-at f.name Y (suc (suc i)) (length f.name + 2 + i) (omega)
+       ∙ byte_at-append f.value (13 ∷ 10 ∷ R) i u,
+     byte_at-at P X (length f.name + 2 + length f.value) (length P + line_len f) (omega)
+       ∙ byte_at-at f.name Y (suc (suc (length f.value))) (length f.name + 2 + length f.value) (omega)
+       ∙ byte_at-at f.value (13 ∷ 10 ∷ R) 0 (length f.value) (omega),
+     byte_at-at P X (suc (length f.name + 2 + length f.value)) (suc (length P + line_len f)) (omega)
+       ∙ byte_at-at f.name Y (suc (suc (suc (length f.value)))) (suc (length f.name + 2 + length f.value)) (omega)
+       ∙ byte_at-at f.value (13 ∷ 10 ∷ R) 1 (suc (length f.value)) (omega))
+
+-- `field_at` with its value's ends given (they are `value_start` and `value_end`).
+abbrev pub fa_with : List ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Result Field Fault
+fa_with buf p q c a b =
+    cond (ltb FIELD_LINE_MAX (q - p)) (Err Oversize)
+      (cond (is_ows (byte_at buf p)) (Err Invalid)
+        (cond (((eqb c q || eqb c p) || not (all_in Tchar buf p c)) || not (all_in FieldChar buf a b))
+          (Err Invalid)
+          (Ok (field (slice buf p c) (slice buf a b)))))
+
+abbrev pub ok_field : List ℕ → List ℕ → Result Field Fault
+ok_field n v = Ok (field n v)
+
+-- **One field line, read back.** A field that `field_ok` admits, written `name: value` CRLF at
+-- position |P| of a buffer, is read back by `field_line` as exactly that field; its CRLF is the
+-- first one from |P|.
+pub field-line-at : (P R : List ℕ) (f : Field) → field_ok f ≡ true
+    → (field_line (P ++ (f.name ++ (58 ∷ 32 ∷ (f.value ++ (13 ∷ 10 ∷ R))))) (length P) (length P + line_len f) ≡ Ok f)
+      × ((e : ℕ) → length P + line_len f < e
+           → find_crlf (P ++ (f.name ++ (58 ∷ 32 ∷ (f.value ++ (13 ∷ 10 ∷ R))))) (length P) e ≡ length P + line_len f)
+field-line-at P R f ok =
+    let ll : line_len f ≡ length f.name + 2 + length f.value = refl in
+    let buf = P ++ (f.name ++ (58 ∷ 32 ∷ (f.value ++ (13 ∷ 10 ∷ R)))) in
+    let ff = field-facts f ok in
+    let lb = line-bytes P R f in
+    let p = length P in
+    let c0 = length P + length f.name in
+    let q = length P + line_len f in
+    let ep : p ≡ length P = refl in
+    let ec : c0 ≡ length P + length f.name = refl in
+    let eq : q ≡ length P + line_len f = refl in
+    -- Every byte of the line before its CRLF is a field character, so no CRLF begins there.
+    let line-fc : (i : ℕ) → i < line_len f → is_field_char (byte_at buf (length P + i)) ≡ true =
+        λ i u.
+          let cs : (i < length f.name) ⊎ ((i ≡ length f.name) ⊎ ((i ≡ suc (length f.name)) ⊎ (suc (suc (length f.name)) ≤ i))) = omega in
+          elim cs [
+            inl a ↦ ap is_field_char (lb.0 i a) ∙ tchar-fc (byte_at f.name i) (ff.1 i a)
+          | inr (inl a) ↦ ap (λ j. is_field_char (byte_at buf j)) (ap (λ j. length P + j) a) ∙ ap is_field_char lb.1
+          | inr (inr (inl a)) ↦
+              let e : length P + i ≡ suc (length P + length f.name) = omega in
+              ap (λ j. is_field_char (byte_at buf j)) e ∙ ap is_field_char lb.2
+          | inr (inr (inr a)) ↦
+              let e : length P + i ≡ length P + length f.name + 2 + (i - suc (suc (length f.name))) = omega in
+              ap (λ j. is_field_char (byte_at buf j)) e
+                ∙ ap is_field_char (lb.3 (i - suc (suc (length f.name))) (omega))
+                ∙ ff.2 (i - suc (suc (length f.name))) (omega) ] in
+    let crlf-at : (e : ℕ) → length P + line_len f < e → find_crlf buf (length P) e ≡ length P + line_len f =
+        λ e u. find_crlf_n-hit buf (length P) (e - length P) (line_len f) (omega)
+                 (λ i l. crlf-no buf (length P + i) (fc-not-cr (byte_at buf (length P + i)) (line-fc i l)))
+                 (crlf-yes buf (length P + line_len f) lb.4 lb.5) in
+    -- The colon.
+    let fc : find 58 buf p q ≡ c0 =
+        find_n-hit 58 buf p (q - p) (length f.name) (omega)
+          (λ i l e. tchar-not-colon (byte_at f.name i) (ff.1 i l) (sym (lb.0 i l) ∙ e)) lb.1 in
+    -- The value's ends.
+    let vs : value_start buf c0 q ≡ suc (suc c0) =
+        let m : q - suc c0 ≡ suc (length f.value) = omega in
+        ap (skip_n Ows buf (suc c0)) m
+          ∙ skip-sp buf c0 (length f.value) lb.2
+              (elim ff.3 [
+                 inl z ↦ inl z
+               | inr nz ↦
+                   let e : suc (suc c0) ≡ length P + length f.name + 2 + 0 = omega in
+                   let pos = nz.0 in
+                   inr (ap (λ j. is_ows (byte_at buf j)) e ∙ ap is_ows (lb.3 0 (omega)) ∙ nz.1) ]) in
+    let re : rskip Ows buf (suc (suc c0)) q ≡ q =
+        rskip-stop buf q (q - suc (suc c0))
+          (elim ff.3 [
+             inl z ↦ inl (omega)
+           | inr nz ↦
+               let pos = nz.0 in
+               let e : q - 1 ≡ length P + length f.name + 2 + (length f.value - 1) = omega in
+               inr (ap (λ j. is_ows (byte_at buf j)) e ∙ ap is_ows (lb.3 (length f.value - 1) (omega)) ∙ nz.2) ]) in
+    let ve : value_end buf c0 q ≡ q = ap (λ a. rskip Ows buf a q) vs ∙ re in
+    -- The checks of `field_at`.
+    let e1 : ltb FIELD_LINE_MAX (q - p) ≡ false = (ltb-eq-false_iff FIELD_LINE_MAX (q - p)).1 (omega) in
+    let e2 : is_ows (byte_at buf p) ≡ false =
+        let z : length P ≡ length P + 0 = omega in
+        ap (λ j. is_ows (byte_at buf j)) z ∙ ap is_ows (lb.0 0 ff.0) ∙ tchar-not-ows (byte_at f.name 0) (ff.1 0 ff.0) in
+    let eA : eqb c0 q ≡ false = (eqb-eq-false_iff c0 q).1 (λ z. absurd (omega)) in
+    let eB : eqb c0 p ≡ false = (eqb-eq-false_iff c0 p).1 (λ z. absurd (omega)) in
+    let eC : all_in Tchar buf p c0 ≡ true =
+        pw-of Tchar buf p (c0 - p) (λ i l u.
+          let e : i ≡ length P + (i - length P) = omega in
+          ap (λ j. is_tchar (byte_at buf j)) e ∙ ap is_tchar (lb.0 (i - length P) (omega)) ∙ ff.1 (i - length P) (omega)) in
+    let eD : all_in FieldChar buf (suc (suc c0)) q ≡ true =
+        pw-of FieldChar buf (suc (suc c0)) (q - suc (suc c0)) (λ i l u.
+          let e : i ≡ length P + length f.name + 2 + (i - suc (suc c0)) = omega in
+          ap (λ j. is_field_char (byte_at buf j)) e ∙ ap is_field_char (lb.3 (i - suc (suc c0)) (omega)) ∙ ff.2 (i - suc (suc c0)) (omega)) in
+    let sl1 : slice buf p c0 ≡ f.name =
+        let e : c0 - p ≡ length f.name = omega in
+        ap (λ j. take j (drop p buf)) e
+          ∙ ap (take (length f.name)) (drop_left P (f.name ++ (58 ∷ 32 ∷ (f.value ++ (13 ∷ 10 ∷ R)))))
+          ∙ take_left f.name (58 ∷ 32 ∷ (f.value ++ (13 ∷ 10 ∷ R))) in
+    let sl2 : slice buf (suc (suc c0)) q ≡ f.value =
+        let e : q - suc (suc c0) ≡ length f.value = omega in
+        let d : drop (suc (suc c0)) buf ≡ f.value ++ (13 ∷ 10 ∷ R) =
+            let e2 : suc (suc c0) ≡ length P + (length f.name + 2) = omega in
+            ap (λ j. drop j buf) e2
+              ∙ drop-off P (f.name ++ (58 ∷ 32 ∷ (f.value ++ (13 ∷ 10 ∷ R)))) (length f.name + 2)
+              ∙ drop-off f.name (58 ∷ 32 ∷ (f.value ++ (13 ∷ 10 ∷ R))) 2 in
+        ap (λ j. take j (drop (suc (suc c0)) buf)) e ∙ ap (take (length f.value)) d ∙ take_left f.value (13 ∷ 10 ∷ R) in
+    let checks : (((eqb c0 q || eqb c0 p) || not (all_in Tchar buf p c0)) || not (all_in FieldChar buf (suc (suc c0)) q)) ≡ false =
+        rw (eA, eB, eC, eD) refl in
+    let CHK : Bool = ((eqb c0 q || eqb c0 p) || not (all_in Tchar buf p c0)) || not (all_in FieldChar buf (suc (suc c0)) q) in
+    let T3 : Result Field Fault = Ok (field (slice buf p c0) (slice buf (suc (suc c0)) q)) in
+    let T2 : Result Field Fault = cond CHK (Err Invalid) T3 in
+    let T1 : Result Field Fault = cond (is_ows (byte_at buf p)) (Err Invalid) T2 in
+    let fa : field_at buf p q c0 ≡ Ok f =
+        ap₂ (fa_with buf p q c0) vs ve
+          ∙ cond-false (ltb FIELD_LINE_MAX (q - p)) (Err Oversize) T1 e1
+          ∙ cond-false (is_ows (byte_at buf p)) (Err Invalid) T2 e2
+          ∙ cond-false CHK (Err Invalid) T3 checks
+          ∙ ap₂ (λ x y. ok_field x y) sl1 sl2
+          ∙ ap Ok (field-ext (field f.name f.value) f refl refl) in
+    (ap (field_at buf p q) fc ∙ fa, crlf-at)
+
+-- ---- The field lines of a head.
+
+pub line-after : (P R : List ℕ) (f : Field) (j : ℕ)
+    → byte_at (P ++ (f.name ++ (58 ∷ 32 ∷ (f.value ++ (13 ∷ 10 ∷ R))))) (length P + line_len f + j) ≡ byte_at (13 ∷ 10 ∷ R) j
+line-after P R f j =
+    let ll : line_len f ≡ length f.name + 2 + length f.value = refl in
+    byte_at-at P (f.name ++ (58 ∷ 32 ∷ (f.value ++ (13 ∷ 10 ∷ R)))) (length f.name + 2 + length f.value + j) (length P + line_len f + j) (omega)
+      ∙ byte_at-at f.name (58 ∷ 32 ∷ (f.value ++ (13 ∷ 10 ∷ R))) (suc (suc (length f.value + j))) (length f.name + 2 + length f.value + j) (omega)
+      ∙ byte_at-at f.value (13 ∷ 10 ∷ R) j (length f.value + j) refl
+
+pub line-length : (P T : List ℕ) (f : Field)
+    → length (P ++ (f.name ++ (58 ∷ 32 ∷ (f.value ++ T)))) ≡ length P + line_len f + length T
+line-length P T f =
+    let a = length-append P (f.name ++ (58 ∷ 32 ∷ (f.value ++ T))) in
+    let b = length-append f.name (58 ∷ 32 ∷ (f.value ++ T)) in
+    let c : length (58 ∷ 32 ∷ (f.value ++ T)) ≡ suc (suc (length (f.value ++ T))) = refl in
+    let d = length-append f.value T in
+    let ll : line_len f ≡ length f.name + 2 + length f.value = refl in
+    omega
+
+-- Every byte of a field line before its CRLF is a field character (so neither CR nor LF).
+pub line-fc : (P R : List ℕ) (f : Field) → field_ok f ≡ true → (i : ℕ) → i < line_len f
+    → is_field_char (byte_at (P ++ (f.name ++ (58 ∷ 32 ∷ (f.value ++ (13 ∷ 10 ∷ R))))) (length P + i)) ≡ true
+line-fc P R f ok i u =
+    let ll : line_len f ≡ length f.name + 2 + length f.value = refl in
+    let buf = P ++ (f.name ++ (58 ∷ 32 ∷ (f.value ++ (13 ∷ 10 ∷ R)))) in
+    let ff = field-facts f ok in
+    let lb = line-bytes P R f in
+    let cs : (i < length f.name) ⊎ ((i ≡ length f.name) ⊎ ((i ≡ suc (length f.name)) ⊎ (suc (suc (length f.name)) ≤ i))) = omega in
+    elim cs [
+      inl a ↦ ap is_field_char (lb.0 i a) ∙ tchar-fc (byte_at f.name i) (ff.1 i a)
+    | inr (inl a) ↦ ap (λ j. is_field_char (byte_at buf j)) (ap (λ j. length P + j) a) ∙ ap is_field_char lb.1
+    | inr (inr (inl a)) ↦
+        let e : length P + i ≡ suc (length P + length f.name) = omega in
+        ap (λ j. is_field_char (byte_at buf j)) e ∙ ap is_field_char lb.2
+    | inr (inr (inr a)) ↦
+        let e : length P + i ≡ length P + length f.name + 2 + (i - suc (suc (length f.name))) = omega in
+        ap (λ j. is_field_char (byte_at buf j)) e
+          ∙ ap is_field_char (lb.3 (i - suc (suc (length f.name))) (omega))
+          ∙ ff.2 (i - suc (suc (length f.name))) (omega) ]
+
+-- The bytes of the field lines, with what follows, as one field line then the rest.
+pub fields-shape : (P : List ℕ) (f : Field) (fs : List Field)
+    → P ++ (fields_bytes (f ∷ fs) ++ CRLF) ≡ P ++ (f.name ++ (58 ∷ 32 ∷ (f.value ++ (13 ∷ 10 ∷ (fields_bytes fs ++ CRLF)))))
+fields-shape P f fs =
+    ap (λ x. P ++ x)
+      (append_assoc (field_bytes f) (fields_bytes fs) CRLF
+        ∙ append_assoc f.name (58 ∷ 32 ∷ (f.value ++ CRLF)) (fields_bytes fs ++ CRLF)
+        ∙ ap (λ w. f.name ++ (58 ∷ 32 ∷ w)) (append_assoc f.value CRLF (fields_bytes fs ++ CRLF)))
+
+pub field_bytes-length : (f : Field) → length (field_bytes f) ≡ line_len f + 2
+field_bytes-length f =
+    let a = length-append f.name (58 ∷ 32 ∷ (f.value ++ CRLF)) in
+    let c : length (58 ∷ 32 ∷ (f.value ++ CRLF)) ≡ suc (suc (length (f.value ++ CRLF))) = refl in
+    let d = length-append f.value CRLF in
+    let ll : line_len f ≡ length f.name + 2 + length f.value = refl in
+    omega
+
+pub fields-end : (buf : List ℕ) (e p room : ℕ) → e ≤ p + 2 → fields_n buf e p room ≡ Ok []
+fields-end buf e p zero h = cond-false (ltb (p + 2) e) (Err Oversize) (Ok []) ((ltb-eq-false_iff (p + 2) e).1 h)
+fields-end buf e p (suc room) h =
+    cond-false (ltb (p + 2) e)
+      (with_line (field_line buf p (find_crlf buf p e)) (fields_n buf e (find_crlf buf p e + 2) room)) (Ok [])
+      ((ltb-eq-false_iff (p + 2) e).1 h)
+
+-- **The field lines, read back.** Fields that `fields_ok` admits, at most `room` of them, written
+-- at position |P| and followed by the final CRLF, are read back by `fields_n` as exactly they.
+pub fields-at : (fs : List Field) (P : List ℕ) (room : ℕ) (buf : List ℕ) (e : ℕ)
+    → fields_ok fs ≡ true → length fs ≤ room
+    → buf ≡ P ++ (fields_bytes fs ++ CRLF) → e ≡ length P + length (fields_bytes fs) + 2
+    → fields_n buf e (length P) room ≡ Ok fs
+fields-at [] P room buf e ok le hb he = fields-end buf e (length P) room (omega)
+fields-at (f ∷ fs) P zero buf e ok le hb he = absurd (omega)
+fields-at (f ∷ fs) P (suc room) buf e ok le hb he =
+    let a = and-true (field_ok f) (fields_ok fs) ok in
+    let lfb = field_bytes-length f in
+    let la = length-append (field_bytes f) (fields_bytes fs) in
+    let ll : line_len f ≡ length f.name + 2 + length f.value = refl in
+    let sh : buf ≡ P ++ (f.name ++ (58 ∷ 32 ∷ (f.value ++ (13 ∷ 10 ∷ (fields_bytes fs ++ CRLF))))) = hb ∙ fields-shape P f fs in
+    let fl = field-line-at P (fields_bytes fs ++ CRLF) f a.0 in
+    let cr : find_crlf buf (length P) e ≡ length P + line_len f =
+        ap (λ b. find_crlf b (length P) e) sh ∙ fl.1 e (omega) in
+    let ln : field_line buf (length P) (length P + line_len f) ≡ Ok f = ap (λ b. field_line b (length P) (length P + line_len f)) sh ∙ fl.0 in
+    let P2 = P ++ field_bytes f in
+    let lp2 = length-append P (field_bytes f) in
+    let hb2 : buf ≡ P2 ++ (fields_bytes fs ++ CRLF) =
+        hb ∙ ap (λ x. P ++ x) (append_assoc (field_bytes f) (fields_bytes fs) CRLF)
+          ∙ sym (append_assoc P (field_bytes f) (fields_bytes fs ++ CRLF)) in
+    let pos : length P + line_len f + 2 ≡ length P2 = omega in
+    let ih : fields_n buf e (length P2) room ≡ Ok fs = fields-at fs P2 room buf e a.1 (omega) hb2 (omega) in
+    let rest : fields_n buf e (length P + line_len f + 2) room ≡ Ok fs = ap (λ j. fields_n buf e j room) pos ∙ ih in
+    let goes : ltb (length P + 2) e ≡ true = (ltb-eq-true_iff (length P + 2) e).1 (omega) in
+    cond-true (ltb (length P + 2) e)
+        (with_line (field_line buf (length P) (find_crlf buf (length P) e)) (fields_n buf e (find_crlf buf (length P) e + 2) room))
+        (Ok []) goes
+      ∙ ap (λ j. with_line (field_line buf (length P) j) (fields_n buf e (j + 2) room)) cr
+      ∙ ap₂ with_line ln rest
+
+-- ---- Where the head ends.
+
+pub search_n-first : (buf : List ℕ) (a n e : ℕ) → a ≤ e → e < a + n → ends_head buf e ≡ true
+    → ((i : ℕ) → a ≤ i → i < e → ends_head buf i ≡ false) → search_n buf a n ≡ Some e
+search_n-first buf a zero e l u h nh = absurd (omega)
+search_n-first buf a (suc n) e l u h nh =
+    let cases : (a ≡ e) ⊎ (a < e) = omega in
+    elim cases [
+      inl z ↦ cond-true (ends_head buf a) (Some a) (search_n buf (suc a) n) (ap (ends_head buf) z ∙ h) ∙ ap Some z
+    | inr lt ↦
+        cond-false (ends_head buf a) (Some a) (search_n buf (suc a) n) (nh a (omega) lt)
+          ∙ search_n-first buf (suc a) n e lt (omega) h (λ i l2 u2. nh i (omega) u2) ]
+
+pub head_end-is : (H : List ℕ) → 4 ≤ length H → length H ≤ HEAD_MAX → ends_head H (length H) ≡ true
+    → ((i : ℕ) → 4 ≤ i → i < length H → ends_head H i ≡ false) → head_end H ≡ Some (length H)
+head_end-is H l4 lm h nh =
+    let mn : min (length H) HEAD_MAX ≡ length H = min-eq_left lm in
+    ap (λ k. search_n H 4 (suc k - 4)) mn ∙ search_n-first H 4 (suc (length H) - 4) (length H) l4 (omega) h nh
+
+pub and-f : (x : Bool) → (x && false) ≡ false
+and-f true = refl
+and-f false = refl
+
+pub and5 : (a b c d e : Bool) → a ≡ true → b ≡ true → c ≡ true → d ≡ true → e ≡ true → ((((a && b) && c) && d) && e) ≡ true
+and5 a b c d e ha hb hc hd he = rw (ha, hb, hc, hd, he) refl
+
+-- A head cannot end at e unless LF CR stands at e − 3, e − 2.
+pub ends-false : (buf : List ℕ) (e : ℕ) → (byte_at buf (e - 3) ≡ 10 → byte_at buf (e - 2) ≡ 13 → ⊥) → ends_head buf e ≡ false
+ends-false buf e h =
+    let X : Bool = leb 4 e && eqb (byte_at buf (e - 4)) 13 in
+    let D : Bool = eqb (byte_at buf (e - 1)) 10 in
+    elim (bool-cases (eqb (byte_at buf (e - 3)) 10)) [
+      inl t3 ↦
+        elim (bool-cases (eqb (byte_at buf (e - 2)) 13)) [
+          inl t2 ↦ absurd (h ((eqb-eq-true_iff (byte_at buf (e - 3)) 10).0 t3) ((eqb-eq-true_iff (byte_at buf (e - 2)) 13).0 t2))
+        | inr f2 ↦
+            ap (λ v. ((X && eqb (byte_at buf (e - 3)) 10) && v) && D) f2
+              ∙ ap (λ v. v && D) (and-f (X && eqb (byte_at buf (e - 3)) 10)) ]
+    | inr f3 ↦
+        ap (λ v. ((X && v) && eqb (byte_at buf (e - 2)) 13) && D) f3
+          ∙ ap (λ v. (v && eqb (byte_at buf (e - 2)) 13) && D) (and-f X) ]
+
+pub ends-at : (A : List ℕ) → ends_head (A ++ (13 ∷ 10 ∷ 13 ∷ 10 ∷ [])) (length A + 4) ≡ true
+ends-at A =
+    let T : List ℕ = 13 ∷ 10 ∷ 13 ∷ 10 ∷ [] in
+    let l : leb 4 (length A + 4) ≡ true = (leb-eq-true_iff 4 (length A + 4)).1 (omega) in
+    let b0 : eqb (byte_at (A ++ T) (length A + 4 - 4)) 13 ≡ true = ap (λ v. eqb v 13) (byte_at-at A T 0 (length A + 4 - 4) (omega)) in
+    let b1 : eqb (byte_at (A ++ T) (length A + 4 - 3)) 10 ≡ true = ap (λ v. eqb v 10) (byte_at-at A T 1 (length A + 4 - 3) (omega)) in
+    let b2 : eqb (byte_at (A ++ T) (length A + 4 - 2)) 13 ≡ true = ap (λ v. eqb v 13) (byte_at-at A T 2 (length A + 4 - 2) (omega)) in
+    let b3 : eqb (byte_at (A ++ T) (length A + 4 - 1)) 10 ≡ true = ap (λ v. eqb v 10) (byte_at-at A T 3 (length A + 4 - 1) (omega)) in
+    and5 _ _ _ _ _ l b0 b1 b2 b3
+
+pub crlf-pre : (fs : List Field) → (Z : List ℕ) × (CRLF ++ fields_bytes fs ≡ Z ++ CRLF)
+crlf-pre [] = ([], refl)
+crlf-pre (f ∷ fs) =
+    let ih = crlf-pre fs in
+    let fb : field_bytes f ≡ (f.name ++ (58 ∷ 32 ∷ f.value)) ++ CRLF = sym (append_assoc f.name (58 ∷ 32 ∷ f.value) CRLF) in
+    ((CRLF ++ (f.name ++ (58 ∷ 32 ∷ f.value))) ++ ih.0,
+     ap (λ x. CRLF ++ (x ++ fields_bytes fs)) fb
+       ∙ ap (λ x. CRLF ++ x) (append_assoc (f.name ++ (58 ∷ 32 ∷ f.value)) CRLF (fields_bytes fs))
+       ∙ sym (append_assoc CRLF (f.name ++ (58 ∷ 32 ∷ f.value)) (CRLF ++ fields_bytes fs))
+       ∙ ap (λ x. (CRLF ++ (f.name ++ (58 ∷ 32 ∷ f.value))) ++ x) ih.1
+       ∙ sym (append_assoc (CRLF ++ (f.name ++ (58 ∷ 32 ∷ f.value))) ih.0 CRLF))
+
+-- Of `CRLF` then field lines then `CRLF`: an LF followed by a CR is the last but one CRLF's.
+pub lfcr : (fs : List Field) → fields_ok fs ≡ true → (j : ℕ)
+    → byte_at (CRLF ++ (fields_bytes fs ++ CRLF)) j ≡ 10 → byte_at (CRLF ++ (fields_bytes fs ++ CRLF)) (suc j) ≡ 13
+    → j + 3 ≡ length (CRLF ++ (fields_bytes fs ++ CRLF))
+lfcr [] ok zero h1 h2 = let k : 13 ≡ 10 = h1 in absurd omega
+lfcr [] ok (suc zero) h1 h2 = refl
+lfcr [] ok (suc (suc zero)) h1 h2 = let k : 13 ≡ 10 = h1 in absurd omega
+lfcr [] ok (suc (suc (suc zero))) h1 h2 = let k : 0 ≡ 13 = h2 in absurd omega
+lfcr [] ok (suc (suc (suc (suc j)))) h1 h2 = let k : 0 ≡ 10 = h1 in absurd omega
+lfcr (f ∷ fs) ok j h1 h2 =
+    let a = and-true (field_ok f) (fields_ok fs) ok in
+    let ff = field-facts f a.0 in
+    let ll : line_len f ≡ length f.name + 2 + length f.value = refl in
+    let sh = fields-shape CRLF f fs in
+    let Y2 = CRLF ++ (f.name ++ (58 ∷ 32 ∷ (f.value ++ (13 ∷ 10 ∷ (fields_bytes fs ++ CRLF))))) in
+    let g1 : byte_at Y2 j ≡ 10 = ap (λ b. byte_at b j) (sym sh) ∙ h1 in
+    let g2 : byte_at Y2 (suc j) ≡ 13 = ap (λ b. byte_at b (suc j)) (sym sh) ∙ h2 in
+    let len : length (CRLF ++ (fields_bytes (f ∷ fs) ++ CRLF)) ≡ 2 + line_len f + length (CRLF ++ (fields_bytes fs ++ CRLF)) =
+        ap length sh ∙ line-length CRLF (13 ∷ 10 ∷ (fields_bytes fs ++ CRLF)) f in
+    let lb = line-bytes CRLF (fields_bytes fs ++ CRLF) f in
+    let cs : (j ≡ 0) ⊎ ((j ≡ 1) ⊎ ((2 ≤ j × j < 2 + line_len f) ⊎ (2 + line_len f ≤ j))) = omega in
+    elim cs [
+      inl z ↦ let k : byte_at Y2 j ≡ 13 = ap (byte_at Y2) z in absurd omega
+    | inr (inl o) ↦
+        let k : byte_at Y2 (suc j) ≡ byte_at f.name 0 =
+            ap (byte_at Y2) (ap suc o) ∙ lb.0 0 ff.0 in
+        let t : is_field_char (byte_at f.name 0) ≡ true = tchar-fc (byte_at f.name 0) (ff.1 0 ff.0) in
+        absurd (fc-not-cr (byte_at f.name 0) t (sym k ∙ g2))
+    | inr (inr (inl m)) ↦
+        let e : j ≡ 2 + (j - 2) = omega in
+        let t = line-fc CRLF (fields_bytes fs ++ CRLF) f a.0 (j - 2) (omega) in
+        absurd (fc-not-lf (byte_at Y2 (2 + (j - 2))) t (sym (ap (byte_at Y2) e) ∙ g1))
+    | inr (inr (inr g)) ↦
+        let j2 = j - (2 + line_len f) in
+        let ej : j2 ≡ j - (2 + line_len f) = refl in
+        let lc : length CRLF ≡ 2 = refl in
+        let q1 : length CRLF + line_len f + j2 ≡ j = omega in
+        let q2 : length CRLF + line_len f + suc j2 ≡ suc j = omega in
+        let e1 : byte_at (CRLF ++ (fields_bytes fs ++ CRLF)) j2 ≡ 10 =
+            sym (line-after CRLF (fields_bytes fs ++ CRLF) f j2) ∙ ap (byte_at Y2) q1 ∙ g1 in
+        let e2 : byte_at (CRLF ++ (fields_bytes fs ++ CRLF)) (suc j2) ≡ 13 =
+            sym (line-after CRLF (fields_bytes fs ++ CRLF) f (suc j2)) ∙ ap (byte_at Y2) q2 ∙ g2 in
+        let ih = lfcr fs a.1 j2 e1 e2 in
+        omega ]
+
+-- **Where a head ends.** A start line of field characters, then CRLF, field lines that
+-- `fields_ok` admits and the final CRLF, within HEAD_MAX: whatever follows, the head ends exactly
+-- after its final CRLF.
+pub head-of : (L0 : List ℕ) (fs : List Field) (B : List ℕ) → fields_ok fs ≡ true
+    → ((i : ℕ) → i < length L0 → is_field_char (byte_at L0 i) ≡ true)
+    → length (L0 ++ (CRLF ++ (fields_bytes fs ++ CRLF))) ≤ HEAD_MAX
+    → head_end ((L0 ++ (CRLF ++ (fields_bytes fs ++ CRLF))) ++ B) ≡ Some (length (L0 ++ (CRLF ++ (fields_bytes fs ++ CRLF))))
+head-of L0 fs B ok fc lm =
+    let Y = CRLF ++ (fields_bytes fs ++ CRLF) in
+    let H = L0 ++ Y in
+    let lh = length-append L0 Y in
+    let cp = crlf-pre fs in
+    let tail : H ≡ (L0 ++ cp.0) ++ (13 ∷ 10 ∷ 13 ∷ 10 ∷ []) =
+        ap (λ x. L0 ++ x) (sym (append_assoc CRLF (fields_bytes fs) CRLF))
+          ∙ ap (λ x. L0 ++ (x ++ CRLF)) cp.1
+          ∙ ap (λ x. L0 ++ x) (append_assoc cp.0 CRLF CRLF)
+          ∙ sym (append_assoc L0 cp.0 (CRLF ++ CRLF)) in
+    let lt = length-append (L0 ++ cp.0) (13 ∷ 10 ∷ 13 ∷ 10 ∷ []) in
+    let lH : length H ≡ length (L0 ++ cp.0) + 4 = ap length tail ∙ lt in
+    let at : ends_head H (length H) ≡ true =
+        ap₂ ends_head tail lH ∙ ends-at (L0 ++ cp.0) in
+    let none : (i : ℕ) → 4 ≤ i → i < length H → ends_head H i ≡ false =
+        λ i l u. ends-false H i (λ a b.
+          let cs : (i - 3 < length L0) ⊎ (length L0 ≤ i - 3) = omega in
+          elim cs [
+            inl c ↦
+              let t : is_field_char (byte_at L0 (i - 3)) ≡ true = fc (i - 3) c in
+              fc-not-lf (byte_at L0 (i - 3)) t (sym (byte_at-append L0 Y (i - 3) c) ∙ a)
+          | inr c ↦
+              let k = i - 3 - length L0 in
+              let y1 : byte_at Y k ≡ 10 = sym (byte_at-at L0 Y k (i - 3) (omega)) ∙ a in
+              let y2 : byte_at Y (suc k) ≡ 13 = sym (byte_at-at L0 Y (suc k) (i - 2) (omega)) ∙ b in
+              let w = lfcr fs ok k y1 y2 in
+              absurd (omega) ]) in
+    head_end-append-some H B (length H) (head_end-is H (omega) lm at none)
