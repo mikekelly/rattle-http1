@@ -9,24 +9,32 @@
 from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use
     Bool, Err, List, None, Ok, Option, Result, Some, [], cond, drop, eqb, false, leb, length, ltb, min, not,
-    take, true, ℕ, ◌&&◌, ◌||◌, ◌+◌, ◌-◌, ◌++◌, ◌∷◌, ◌<◌, ◌≤◌, ◌≡◌, ◌≢◌, ◌⊎◌, inl, inr
+    take, true, ℕ, ◌&&◌, ◌||◌, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌, ◌++◌, ◌∷◌, ◌<◌, ◌≤◌, ◌≡◌, ◌≢◌, ◌⊎◌, inl, inr
 from native.Bool use eqb-eq-false_iff, eqb-eq-true_iff, leb-eq-false_iff, leb-eq-true_iff, ltb-eq-false_iff, ltb-eq-true_iff
 from native.Nat use min-eq_left
 from native.List use
-    drop-append, drop_left, drop_of_length-le, get_or-append_right, length-append, take_left
+    drop-append, drop-append_of_le, drop_left, drop_of_length-le, get_or-append_right, length-append, take-length,
+    take_left
 from std.Bool use false≢true
 from std.List use append_assoc
 from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌
 from Rattle.rfc9112.specs.Bytes use
-    CRLF, Class, FieldChar, FIELD_LINE_MAX, HEAD_MAX, ends_head, head_end, search, search_n, Ows, Tchar, all_in, all_in_n, byte_at, crlf_at, find, find_crlf,
+    BODY_MAX, CRLF, Class, STATUS_LINE_MAX, FIELD_COUNT_MAX, FieldChar, HTTP11, OUTPUT_MAX, decimal, imf_shape, is_digit, same, FIELD_LINE_MAX, HEAD_MAX, ends_head, head_end, search, search_n, Ows, Tchar, all_in, all_in_n, byte_at, crlf_at, find, find_crlf,
     find_crlf_n, find_n, in_class, is_field_char, is_ows, is_tchar, rskip, rskip_n, skip, skip_n, slice
 from Rattle.rfc9112.specs.Message use
+    GET, HEAD, POST, HeadFailed, Malformed, Method, RespComplete, RespHead, RespHeadOk, Response, Summary, TooLarge,
+    Unsupported, body_length, decide_response, fields, finish_response, framing_invalid, is_head, parse_response, response,
+    response_checks, response_fields, response_head, status_at, status_line, status_line_ok, summarize, version_11,
+    version_ok,
     Fault, Field, Invalid, Oversize, field, field_at, field_line, fields_n, value_end, value_start, with_line
-from Rattle.rfc9112.specs.Encode use field_bytes, fields_bytes
+from Rattle.rfc9112.specs.Encode use
+    field_bytes, fields_bytes, fields_same, head_view, outward, response_as, response_same, response_send_ok,
+    serialize_response, status_digits
 from Rattle.rfc9112theorems.specs.Lemmas.Stability use bool-cases, byte_at-append, head_end-append-some
 from Rattle.rfc9112theorems.specs.Lemmas.RoundTrip use and-true, field-ext
 from Rattle.rfc9112theorems.specs.Lemmas.Association use cond-true
 from Rattle.rfc9112theorems.specs.Lemmas.Idle use cond-false
+from Rattle.rfc9112theorems.specs.Lemmas.Respond use respond-sent-as-is, respond_queue, response_ok
 
 -- ---- Bytes of appended lists.
 
@@ -592,3 +600,403 @@ head-of L0 fs B ok fc lm =
               let w = lfcr fs ok k y1 y2 in
               absurd (omega) ]) in
     head_end-append-some H B (length H) (head_end-is H (omega) lm at none)
+
+-- ---- Responses.
+
+pub and-i : (a b : Bool) → a ≡ true → b ≡ true → (a && b) ≡ true
+and-i a b ha hb = rw (ha, hb) refl
+
+pub same-refl : (a : List ℕ) → same a a ≡ true
+same-refl [] = refl
+same-refl (x ∷ xs) = and-i (eqb x x) (same xs xs) ((eqb-eq-true_iff x x).1 refl) (same-refl xs)
+
+pub digit-is : (x : ℕ) → x < 10 → is_digit (48 + x) ≡ true
+digit-is x h = grind
+
+pub digit-fc : (x : ℕ) → x < 10 → is_field_char (48 + x) ≡ true
+digit-fc x h = grind
+
+pub mod10 : (x : ℕ) → x % 10 < 10
+mod10 x = grind
+
+pub status-at-is : (s : ℕ) → s < 1000 → (48 + s / 100 % 10 - 48) * 100 + (48 + s / 10 % 10 - 48) * 10 + (48 + s % 10 - 48) ≡ s
+status-at-is s h = grind
+
+-- The first 13 bytes of a response: `HTTP/1.1`, SP, the three digits of the status, SP.
+abbrev pub status_part : Response → List ℕ
+status_part r = HTTP11 ++ (32 ∷ (status_digits r.status ++ (32 ∷ [])))
+
+-- The head of a response: the status line, CRLF, the field lines and the final CRLF.
+abbrev pub resp_head : Response → List ℕ
+resp_head r = (status_part r ++ r.reason) ++ (CRLF ++ (fields_bytes r.fields ++ CRLF))
+
+-- `++` associates to the left: the serializer's `r.reason ++ CRLF ++ fields ++ CRLF ++ body`.
+pub reassoc : (R C F B : List ℕ) → R ++ ((C ++ (F ++ C)) ++ B) ≡ (((R ++ C) ++ F) ++ C) ++ B
+reassoc R C F B =
+    ap (λ x. R ++ x) (append_assoc C (F ++ C) B)
+      ∙ ap (λ x. R ++ (C ++ x)) (append_assoc F C B)
+      ∙ sym (append_assoc R C (F ++ (C ++ B)))
+      ∙ sym (append_assoc (R ++ C) F (C ++ B))
+      ∙ sym (append_assoc ((R ++ C) ++ F) C B)
+
+pub serialize_response-shape : (m : Method) (r : Response)
+    → serialize_response m r ≡ resp_head r ++ cond (is_head m) [] r.body
+serialize_response-shape m r =
+    let D = status_digits r.status in
+    let F = fields_bytes r.fields in
+    let B = cond (is_head m) [] r.body in
+    let Y = CRLF ++ (F ++ CRLF) in
+    sym (append_assoc (status_part r ++ r.reason) Y B
+           ∙ append_assoc (status_part r) r.reason (Y ++ B)
+           ∙ append_assoc HTTP11 (32 ∷ (D ++ (32 ∷ []))) (r.reason ++ (Y ++ B))
+           ∙ ap (λ x. HTTP11 ++ (32 ∷ x)) (append_assoc D (32 ∷ []) (r.reason ++ (Y ++ B)))
+           ∙ ap (λ x. HTTP11 ++ (32 ∷ (D ++ (32 ∷ x)))) (reassoc r.reason CRLF F B))
+
+-- What `response_checks` needs of the field list's summary (a function of the fields alone):
+-- valid framing fields and Connection lists, no Transfer-Encoding, and for 204 no
+-- Content-Length; otherwise exactly one, whose value is the body's length, within BODY_MAX.
+abbrev pub resp_summary_ok : Response → Bool
+resp_summary_ok r =
+    not (framing_invalid (summarize r.fields) || not (summarize r.fields).conn_ok)
+      && eqb (summarize r.fields).codings 0
+      && cond (eqb r.status 204) (eqb (summarize r.fields).lengths 0)
+           ((eqb (summarize r.fields).lengths 1 && leb (body_length (summarize r.fields)) BODY_MAX)
+              && eqb (body_length (summarize r.fields)) (length r.body))
+
+-- `response_send_ok`'s conditions after its read-back, verbatim (Encode.antt).
+abbrev pub resp_outward_ok : Response → Bool
+resp_outward_ok r =
+    not (eqb r.status 304)
+      && eqb (outward r.fields).dates 1 && imf_shape (outward r.fields).date
+      && ltb 0 (outward r.fields).closes
+      && eqb (outward r.fields).connections (outward r.fields).closes
+      && (not (eqb r.status 405) || ltb 0 (outward r.fields).allows)
+      && eqb (outward r.fields).forbidden 0
+      && cond (eqb r.status 204) (eqb (length r.body) 0)
+           ((not (eqb r.status 205) || eqb (length r.body) 0)
+             && eqb (outward r.fields).lengths 1 && leb (length r.body) BODY_MAX
+             && eqb (decimal (outward r.fields).length_value) (length r.body))
+
+-- **A sendable response, syntactically.** A status from 200 to 599; a reason phrase of field
+-- characters with a status line within STATUS_LINE_MAX; at most FIELD_COUNT_MAX fields that
+-- `fields_ok` admits; a head within HEAD_MAX; the field summary that `resp_summary_ok` asks; and
+-- `response_send_ok`'s own conditions on the fields (`resp_outward_ok`). Nothing here parses the
+-- serialization.
+abbrev pub response_sendable : Response → Bool
+response_sendable r =
+    leb 200 r.status && ltb r.status 600
+      && all_in FieldChar r.reason 0 (length r.reason) && leb (length r.reason) 499
+      && fields_ok r.fields && leb (length r.fields) FIELD_COUNT_MAX
+      && leb (length (resp_head r)) HEAD_MAX
+      && resp_summary_ok r && resp_outward_ok r
+
+-- Each of the 13 bytes before the reason phrase is a field character.
+pub status_part-fc : (r : Response) (i : ℕ) → i < 13 → is_field_char (byte_at (status_part r) i) ≡ true
+status_part-fc r zero h = refl
+status_part-fc r (suc zero) h = refl
+status_part-fc r (suc (suc zero)) h = refl
+status_part-fc r (suc (suc (suc zero))) h = refl
+status_part-fc r (suc (suc (suc (suc zero)))) h = refl
+status_part-fc r (suc (suc (suc (suc (suc zero))))) h = refl
+status_part-fc r (suc (suc (suc (suc (suc (suc zero)))))) h = refl
+status_part-fc r (suc (suc (suc (suc (suc (suc (suc zero))))))) h = refl
+status_part-fc r (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))) h = refl
+status_part-fc r (suc (suc (suc (suc (suc (suc (suc (suc (suc zero))))))))) h = digit-fc (r.status / 100 % 10) (mod10 (r.status / 100))
+status_part-fc r (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))))) h = digit-fc (r.status / 10 % 10) (mod10 (r.status / 10))
+status_part-fc r (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero))))))))))) h = digit-fc (r.status % 10) (mod10 r.status)
+status_part-fc r (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))))))) h = refl
+status_part-fc r (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc i))))))))))))) h = absurd (omega)
+
+pub status_part-length : (r : Response) → length (status_part r) ≡ 13
+status_part-length r = refl
+
+-- The status line, read: `status_line` with the tests it makes as arguments.
+abbrev pub sl_with : Method → Bool → Bool → Bool → ℕ → List ℕ → Result (List Field) Fault → RespHead
+sl_with m ok big v11 st reason fr =
+    cond (not ok) (HeadFailed Malformed)
+      (cond big (HeadFailed TooLarge)
+        (cond (not v11) (HeadFailed Unsupported)
+          (cond (ltb st 100 || ltb 599 st) (HeadFailed Malformed)
+            (cond (ltb st 200) (HeadFailed Unsupported)
+              (response_fields m st reason fr)))))
+
+pub sl-eval : (m : Method) (ok big v11 : Bool) (st : ℕ) (reason : List ℕ) (fr : Result (List Field) Fault)
+    → ok ≡ true → big ≡ false → v11 ≡ true → 200 ≤ st → st < 600
+    → sl_with m ok big v11 st reason fr ≡ response_fields m st reason fr
+sl-eval m ok big v11 st reason fr h1 h2 h3 l u =
+    rw (h1, h2, h3, (ltb-eq-false_iff st 100).1 (omega), (ltb-eq-false_iff 599 st).1 (omega), (ltb-eq-false_iff st 200).1 (omega)) refl
+
+-- `response_checks` with the summary's parts as arguments.
+abbrev pub rc_with : Method → ℕ → List ℕ → List Field → Bool → ℕ → ℕ → ℕ → RespHead
+rc_with m st reason fs bad lengths codings bl =
+    cond bad (HeadFailed Malformed)
+      (cond (eqb st 204 && (ltb 0 lengths || ltb 0 codings)) (HeadFailed Malformed)
+        (cond (ltb 0 codings) (HeadFailed Unsupported)
+          (cond (is_head m || eqb st 204 || eqb st 304) (RespHeadOk st reason fs 0)
+            (cond (eqb lengths 0) (HeadFailed Unsupported)
+              (cond (ltb BODY_MAX bl) (HeadFailed TooLarge)
+                (RespHeadOk st reason fs bl))))))
+
+pub rc-bodiless : (m : Method) (st : ℕ) (reason : List ℕ) (fs : List Field) (bad : Bool) (lengths codings bl : ℕ)
+    → bad ≡ false → codings ≡ 0 → (eqb st 204 ≡ true → lengths ≡ 0) → ((is_head m || eqb st 204) || eqb st 304) ≡ true
+    → rc_with m st reason fs bad lengths codings bl ≡ RespHeadOk st reason fs 0
+rc-bodiless m st reason fs bad lengths codings bl hb hc h204 hh =
+    elim (bool-cases (eqb st 204)) [
+      inl t ↦ rw (hb, hc, hh, t, h204 t) refl
+    | inr f ↦ rw (hb, hc, hh, f) refl ]
+
+pub rc-body : (m : Method) (st : ℕ) (reason : List ℕ) (fs : List Field) (bad : Bool) (lengths codings bl : ℕ)
+    → bad ≡ false → codings ≡ 0 → eqb st 204 ≡ false → ((is_head m || eqb st 204) || eqb st 304) ≡ false
+    → lengths ≡ 1 → bl ≤ BODY_MAX
+    → rc_with m st reason fs bad lengths codings bl ≡ RespHeadOk st reason fs bl
+rc-body m st reason fs bad lengths codings bl hb hc h204 hh hl hbl =
+    rw (hb, hc, hh, h204, hl, (ltb-eq-false_iff BODY_MAX bl).1 hbl) refl
+
+pub sendable-facts : (r : Response) → response_sendable r ≡ true
+    → (200 ≤ r.status) × (r.status < 600)
+      × ((i : ℕ) → i < length r.reason → is_field_char (byte_at r.reason i) ≡ true)
+      × (length r.reason ≤ 499) × (fields_ok r.fields ≡ true) × (length r.fields ≤ FIELD_COUNT_MAX)
+      × (length (resp_head r) ≤ HEAD_MAX) × (resp_summary_ok r ≡ true) × (resp_outward_ok r ≡ true)
+sendable-facts r h =
+    let x8 = and-true _ (resp_outward_ok r) h in
+    let x7 = and-true _ (resp_summary_ok r) x8.0 in
+    let x6 = and-true _ (leb (length (resp_head r)) HEAD_MAX) x7.0 in
+    let x5 = and-true _ (leb (length r.fields) FIELD_COUNT_MAX) x6.0 in
+    let x4 = and-true _ (fields_ok r.fields) x5.0 in
+    let x3 = and-true _ (leb (length r.reason) 499) x4.0 in
+    let x2 = and-true _ (all_in FieldChar r.reason 0 (length r.reason)) x3.0 in
+    let x1 = and-true (leb 200 r.status) (ltb r.status 600) x2.0 in
+    ((leb-eq-true_iff 200 r.status).0 x1.0, (ltb-eq-true_iff r.status 600).0 x1.1,
+     all-at FieldChar r.reason x2.1,
+     (leb-eq-true_iff (length r.reason) 499).0 x3.1, x4.1, (leb-eq-true_iff (length r.fields) FIELD_COUNT_MAX).0 x5.1,
+     (leb-eq-true_iff (length (resp_head r)) HEAD_MAX).0 x6.1, x7.1, x8.1)
+
+-- The status line's bytes are field characters.
+pub resp-l0-fc : (r : Response) → ((i : ℕ) → i < length r.reason → is_field_char (byte_at r.reason i) ≡ true)
+    → (i : ℕ) → i < length (status_part r ++ r.reason) → is_field_char (byte_at (status_part r ++ r.reason) i) ≡ true
+resp-l0-fc r fr i u =
+    let la = length-append (status_part r) r.reason in
+    let l13 = status_part-length r in
+    let cs : (i < 13) ⊎ (13 ≤ i) = omega in
+    elim cs [
+      inl a ↦ ap is_field_char (byte_at-append (status_part r) r.reason i (omega)) ∙ status_part-fc r i a
+    | inr a ↦ ap is_field_char (byte_at-at (status_part r) r.reason (i - 13) i (omega)) ∙ fr (i - 13) (omega) ]
+
+-- **The status line and fields, read back.** For a sendable response, the response head that
+-- the client reads from its serialization's head is decided by `response_checks` on exactly
+-- r's status, reason phrase and fields.
+pub resp-status-line : (m : Method) (r : Response) → response_sendable r ≡ true
+    → response_head m (resp_head r) (length (resp_head r)) ≡ response_checks m r.status r.reason r.fields (summarize r.fields)
+resp-status-line m r h =
+    let k = sendable-facts r h in
+    let L0 = status_part r ++ r.reason in
+    let Y = CRLF ++ (fields_bytes r.fields ++ CRLF) in
+    let H = resp_head r in
+    let la = length-append (status_part r) r.reason in
+    let l13 = status_part-length r in
+    let lh = length-append L0 Y in
+    let ly = length-append CRLF (fields_bytes r.fields ++ CRLF) in
+    let lc : length CRLF ≡ 2 = refl in
+    let ly2 = length-append (fields_bytes r.fields) CRLF in
+    let fcl : find_crlf H 0 (length H) ≡ length L0 =
+        let z : 0 + length L0 ≡ length L0 = omega in
+        find_crlf_n-hit H 0 (length H - 0) (length L0) (omega)
+          (λ i l.
+             let zi : 0 + i ≡ i = omega in
+             crlf-no H (0 + i)
+               (fc-not-cr (byte_at H (0 + i))
+                  (ap is_field_char (ap (byte_at H) zi ∙ byte_at-append L0 Y i l) ∙ resp-l0-fc r k.2 i l)))
+          (crlf-yes H (0 + length L0) (byte_at-at L0 Y 0 (0 + length L0) (omega)) (byte_at-at L0 Y 1 (suc (0 + length L0)) (omega)))
+        ∙ z in
+    let ok : status_line_ok H (length L0) ≡ true =
+        and-i _ _
+          (and-i _ _
+            (and-i _ _
+              (and-i _ _
+                (and-i _ _
+                  (and-i _ _
+                    (and-i _ _ ((leb-eq-true_iff 13 (length L0)).1 (omega)) refl)
+                    refl)
+                  (digit-is (r.status / 100 % 10) (mod10 (r.status / 100))))
+                (digit-is (r.status / 10 % 10) (mod10 (r.status / 10))))
+              (digit-is (r.status % 10) (mod10 r.status)))
+            refl)
+          (pw-of FieldChar H 13 (length L0 - 13) (λ i l u.
+             ap is_field_char (byte_at-append L0 Y i (omega) ∙ byte_at-at (status_part r) r.reason (i - 13) i (omega))
+               ∙ k.2 (i - 13) (omega))) in
+    let big : ltb STATUS_LINE_MAX (length L0) ≡ false = (ltb-eq-false_iff STATUS_LINE_MAX (length L0)).1 (omega) in
+    let sa : status_at H ≡ r.status = status-at-is r.status (omega) in
+    let sl : slice H 13 (length L0) ≡ r.reason =
+        let e : length L0 - 13 ≡ length r.reason = omega in
+        ap (λ j. take j (drop 13 H)) e
+          ∙ ap (take (length r.reason)) (drop-append_of_le 13 L0 Y (omega) ∙ ap (λ w. w ++ Y) (drop_left (status_part r) r.reason))
+          ∙ take_left r.reason Y in
+    let fsok : fields H (length L0) (length H) ≡ Ok r.fields =
+        let lp = length-append L0 CRLF in
+        let hb : H ≡ (L0 ++ CRLF) ++ (fields_bytes r.fields ++ CRLF) = sym (append_assoc L0 CRLF (fields_bytes r.fields ++ CRLF)) in
+        let e : length L0 + 2 ≡ length (L0 ++ CRLF) = omega in
+        ap (λ j. fields_n H (length H) j FIELD_COUNT_MAX) e
+          ∙ fields-at r.fields (L0 ++ CRLF) FIELD_COUNT_MAX H (length H) k.4 k.5 hb (omega) in
+    ap (status_line m H (length H)) fcl
+      ∙ sl-eval m (status_line_ok H (length L0)) (ltb STATUS_LINE_MAX (length L0)) (version_11 H 0) (status_at H)
+          (slice H 13 (length L0)) (fields H (length L0) (length H)) ok big refl (omega) (omega)
+      ∙ ap₂ (λ x y. response_fields m x y (fields H (length L0) (length H))) sa sl
+      ∙ ap (response_fields m r.status r.reason) fsok
+
+pub outward-facts : (r : Response) → resp_outward_ok r ≡ true
+    → (eqb r.status 304 ≡ false) × (length r.body ≤ BODY_MAX) × (eqb r.status 204 ≡ true → length r.body ≡ 0)
+outward-facts r h =
+    let a7 = and-true _ _ h in
+    let a6 = and-true _ _ a7.0 in
+    let a5 = and-true _ _ a6.0 in
+    let a4 = and-true _ _ a5.0 in
+    let a3 = and-true _ _ a4.0 in
+    let a2 = and-true _ _ a3.0 in
+    let a1 = and-true _ _ a2.0 in
+    let n304 : eqb r.status 304 ≡ false = not-false-is (eqb r.status 304) a1.0 in
+    elim (bool-cases (eqb r.status 204)) [
+      inl t ↦
+        let z : length r.body ≡ 0 =
+            (eqb-eq-true_iff (length r.body) 0).0 (sym (cond-true (eqb r.status 204) _ _ t) ∙ a7.1) in
+        (n304, omega, λ _. z)
+    | inr f ↦
+        let c : (((not (eqb r.status 205) || eqb (length r.body) 0) && eqb (outward r.fields).lengths 1)
+                   && leb (length r.body) BODY_MAX) && eqb (decimal (outward r.fields).length_value) (length r.body) ≡ true =
+            sym (cond-false (eqb r.status 204) _ _ f) ∙ a7.1 in
+        let c1 = and-true _ _ c in
+        let c2 = and-true _ _ c1.0 in
+        (n304, (leb-eq-true_iff (length r.body) BODY_MAX).0 c2.1, λ t. absurd (false≢true (sym f ∙ t))) ]
+
+resp-checks-nh : (m : Method) (r : Response) → is_head m ≡ false → response_sendable r ≡ true
+    → response_checks m r.status r.reason r.fields (summarize r.fields) ≡ RespHeadOk r.status r.reason r.fields (length r.body)
+resp-checks-nh m r nh h =
+    let k = sendable-facts r h in
+    let o = outward-facts r k.8 in
+    let y = and-true _ _ k.7 in
+    let y0 = and-true _ _ y.0 in
+    let bad = not-false-is _ y0.0 in
+    let cod : (summarize r.fields).codings ≡ 0 = (eqb-eq-true_iff (summarize r.fields).codings 0).0 y0.1 in
+    elim (bool-cases (eqb r.status 204)) [
+      inl t ↦
+        let l0 : eqb r.status 204 ≡ true → (summarize r.fields).lengths ≡ 0 =
+            λ t2. (eqb-eq-true_iff (summarize r.fields).lengths 0).0 (sym (cond-true (eqb r.status 204) _ _ t2) ∙ y.1) in
+        let hh : ((is_head m || eqb r.status 204) || eqb r.status 304) ≡ true = rw (nh, t) refl in
+        rc-bodiless m r.status r.reason r.fields _ (summarize r.fields).lengths (summarize r.fields).codings
+            (body_length (summarize r.fields)) bad cod l0 hh
+          ∙ ap (RespHeadOk r.status r.reason r.fields) (sym (o.2 t))
+    | inr f ↦
+        let b3 : ((eqb (summarize r.fields).lengths 1 && leb (body_length (summarize r.fields)) BODY_MAX)
+                    && eqb (body_length (summarize r.fields)) (length r.body)) ≡ true =
+            sym (cond-false (eqb r.status 204) _ _ f) ∙ y.1 in
+        let b31 = and-true _ _ b3 in
+        let b32 = and-true _ _ b31.0 in
+        let hh : ((is_head m || eqb r.status 204) || eqb r.status 304) ≡ false = rw (nh, f, o.0) refl in
+        rc-body m r.status r.reason r.fields _ (summarize r.fields).lengths (summarize r.fields).codings
+            (body_length (summarize r.fields)) bad cod f hh
+            ((eqb-eq-true_iff (summarize r.fields).lengths 1).0 b32.0)
+            ((leb-eq-true_iff (body_length (summarize r.fields)) BODY_MAX).0 b32.1)
+          ∙ ap (RespHeadOk r.status r.reason r.fields)
+              ((eqb-eq-true_iff (body_length (summarize r.fields)) (length r.body)).0 b31.1) ]
+
+pub resp-checks : (m : Method) (r : Response) → response_sendable r ≡ true
+    → response_checks m r.status r.reason r.fields (summarize r.fields)
+        ≡ RespHeadOk r.status r.reason r.fields (length (cond (is_head m) [] r.body))
+resp-checks GET r h = resp-checks-nh GET r refl h
+resp-checks POST r h = resp-checks-nh POST r refl h
+resp-checks HEAD r h =
+    let k = sendable-facts r h in
+    let y = and-true _ _ k.7 in
+    let y0 = and-true _ _ y.0 in
+    let bad = not-false-is _ y0.0 in
+    let cod : (summarize r.fields).codings ≡ 0 = (eqb-eq-true_iff (summarize r.fields).codings 0).0 y0.1 in
+    let l0 : eqb r.status 204 ≡ true → (summarize r.fields).lengths ≡ 0 =
+        λ t2. (eqb-eq-true_iff (summarize r.fields).lengths 0).0 (sym (cond-true (eqb r.status 204) _ _ t2) ∙ y.1) in
+    rc-bodiless HEAD r.status r.reason r.fields _ (summarize r.fields).lengths (summarize r.fields).codings
+      (body_length (summarize r.fields)) bad cod l0 refl
+
+pub view-eq : (m : Method) (r : Response) → response r.status r.reason r.fields (cond (is_head m) [] r.body) ≡ head_view m r
+view-eq GET r = refl
+view-eq HEAD r = refl
+view-eq POST r = refl
+
+pub slice-tail : (H B : List ℕ) → slice (H ++ B) (length H) (length H + length B) ≡ B
+slice-tail H B =
+    let e : length H + length B - length H ≡ length B = omega in
+    ap (λ j. take j (drop (length H) (H ++ B))) e ∙ ap (take (length B)) (drop_left H B) ∙ take-length B
+
+-- **A sendable response reads back as itself.** For every response that `response_sendable`
+-- admits and every request method m, the client twin reads exactly `head_view m r` from
+-- `serialize_response m r`, taking all of it.
+pub response_sendable-parse : (m : Method) (r : Response) → response_sendable r ≡ true
+    → parse_response m (serialize_response m r) ≡ RespComplete (head_view m r) (length (serialize_response m r))
+response_sendable-parse m r h =
+    let k = sendable-facts r h in
+    let H = resp_head r in
+    let B = cond (is_head m) [] r.body in
+    let sh = serialize_response-shape m r in
+    let he : head_end (H ++ B) ≡ Some (length H) =
+        head-of (status_part r ++ r.reason) r.fields B k.4 (resp-l0-fc r k.2) k.6 in
+    let rh : response_head m (take (length H) (H ++ B)) (length H) ≡ RespHeadOk r.status r.reason r.fields (length B) =
+        ap (λ w. response_head m w (length H)) (take_left H B) ∙ resp-status-line m r h ∙ resp-checks m r h in
+    let lhb : length (H ++ B) ≡ length H + length B = length-append H B in
+    let fin : finish_response (H ++ B) (length H) (RespHeadOk r.status r.reason r.fields (length B))
+              ≡ RespComplete (response r.status r.reason r.fields B) (length H + length B) =
+        cond-true (leb (length H + length B) (length (H ++ B))) _ _ ((leb-eq-true_iff (length H + length B) (length (H ++ B))).1 (omega))
+          ∙ ap (λ w. RespComplete (response r.status r.reason r.fields w) (length H + length B)) (slice-tail H B) in
+    ap (parse_response m) sh
+      ∙ ap (decide_response m (H ++ B)) he
+      ∙ ap (finish_response (H ++ B) (length H)) rh
+      ∙ fin
+      ∙ ap₂ RespComplete (view-eq m r) (sym lhb)
+      ∙ ap (λ w. RespComplete (head_view m r) (length w)) (sym sh)
+
+pub fields_same-refl : (fs : List Field) → fields_same fs fs ≡ true
+fields_same-refl [] = refl
+fields_same-refl (f ∷ fs) =
+    and-i _ _ (and-i _ _ (same-refl f.name) (same-refl f.value)) (fields_same-refl fs)
+
+pub response_same-refl : (q : Response) → response_same q q ≡ true
+response_same-refl q =
+    and-i _ _ (and-i _ _ (and-i _ _ ((eqb-eq-true_iff q.status q.status).1 refl) (same-refl q.reason)) (fields_same-refl q.fields))
+      (same-refl q.body)
+
+pub and-front : (P c1 c2 c3 c4 c5 c6 c7 c8 : Bool) → P ≡ true
+    → (((((((c1 && c2) && c3) && c4) && c5) && c6) && c7) && c8) ≡ true
+    → ((((((((P && c1) && c2) && c3) && c4) && c5) && c6) && c7) && c8) ≡ true
+and-front P c1 c2 c3 c4 c5 c6 c7 c8 hp h = rw hp h
+
+-- **Syntactic sendability implies `response_send_ok`** (the Open row's goal, for responses).
+pub response_sendable-ok : (m : Method) (r : Response) → response_sendable r ≡ true → response_send_ok m r ≡ true
+response_sendable-ok m r h =
+    let k = sendable-facts r h in
+    let back : response_as (parse_response m (serialize_response m r)) (head_view m r) (length (serialize_response m r)) ≡ true =
+        ap (λ o. response_as o (head_view m r) (length (serialize_response m r))) (response_sendable-parse m r h)
+          ∙ and-i _ _ (response_same-refl (head_view m r))
+              ((eqb-eq-true_iff (length (serialize_response m r)) (length (serialize_response m r))).1 refl) in
+    and-front _ _ _ _ _ _ _ _ _ back k.8
+
+pub body-le : (b : Bool) (x : List ℕ) → length (cond b [] x) ≤ length x
+body-le true x = let z : length (cond true [] x) ≡ 0 = refl in omega
+body-le false x = let z : length (cond false [] x) ≡ length x = refl in omega
+
+-- The serialization of a sendable response fits the output queue: a head within HEAD_MAX and a
+-- body within BODY_MAX make at most OUTPUT_MAX bytes.
+pub response_sendable-fits : (m : Method) (r : Response) → response_sendable r ≡ true
+    → length (serialize_response m r) ≤ OUTPUT_MAX
+response_sendable-fits m r h =
+    let k = sendable-facts r h in
+    let o = outward-facts r k.8 in
+    let l = ap length (serialize_response-shape m r) ∙ length-append (resp_head r) (cond (is_head m) [] r.body) in
+    let lb : length (cond (is_head m) [] r.body) ≤ length r.body = body-le (is_head m) r.body in
+    omega
+
+-- **Never the 500.** The server answers a request of method m with a sendable response r
+-- exactly as r's serialization: `Respond r` queues `serialize_response m r`, not E's 500.
+pub response_sendable-ok-queue : (m : Method) (r : Response) → response_sendable r ≡ true → response_ok m r ≡ true
+response_sendable-ok-queue m r h =
+    and-i _ _ ((leb-eq-true_iff (length (serialize_response m r)) OUTPUT_MAX).1 (response_sendable-fits m r h))
+      (response_sendable-ok m r h)
+
+pub response_sendable-queue : (m : Method) (r : Response) (d : List ℕ) → response_sendable r ≡ true
+    → respond_queue m r d ≡ serialize_response m r
+response_sendable-queue m r d h = respond-sent-as-is m r d (response_sendable-ok-queue m r h)
