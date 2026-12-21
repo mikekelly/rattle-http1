@@ -1,0 +1,84 @@
+-- I-2 with the request drained (rattle-cat HANDOFF obligation 8; the E-R2 review's N4, which
+-- left "drain the request before relying on a delivery" as integrator advice): Mixed.antt shows
+-- that a response completed early is delivered and the request's unacknowledged rest discarded.
+-- Here is what holds when the whole request was acknowledged before anything was decided: the
+-- acknowledged bytes are exactly r's serialization, nothing was delivered or discarded up to
+-- then, the client holds no request bytes, and the exchange delivers exactly the response that
+-- the whole stream completes for r's method. Loop.antt's `client-reads-deliver` and
+-- `client-reads-drained` say the same one step at a time, for an adapter's loop.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    List, Ok, [], drop, length, take, ℕ, ◌+◌, ◌++◌, ◌∷◌, ◌≤◌, ◌≡◌
+from native.List use drop-length, take-length
+from std.List use append_assoc
+from std.Path use ap, refl, sym, ◌∙◌
+from Rattle.rfc9112.specs.Bytes use OUTPUT_MAX
+from Rattle.rfc9112.specs.Message use RespComplete, RespIncomplete, Request, Response, parse_response
+from Rattle.rfc9112.specs.Encode use encode_request, serialize_request
+from Rattle.rfc9112.specs.Engine use CSubmit, client_new, client_step
+from Rattle.rfc9112theorems.specs.Lemmas.AgreeClient use client_after
+from Rattle.rfc9112theorems.specs.Lemmas.NoDispatch use delivered, outcome_deliver
+from Rattle.rfc9112theorems.specs.Lemmas.Events use cpre-form
+from Rattle.rfc9112theorems.specs.Lemmas.Association use encode-request-ok
+from Rattle.rfc9112theorems.specs.Lemmas.Mixed use
+    Ack, Chunk, Ev, acked, chunks, client-i2-mixed, client-i2-mixed-feed, client-i2-mixed-only, feed_mixed
+
+pub chunks-append : (pre post : List Ev) → chunks (pre ++ post) ≡ chunks pre ++ chunks post
+chunks-append [] post = refl
+chunks-append (Chunk x ∷ pre) post = ap (λ w. x ++ w) (chunks-append pre post) ∙ sym (append_assoc x (chunks pre) (chunks post))
+chunks-append (Ack k ∷ pre) post = chunks-append pre post
+
+pub acked-append : (pre post : List Ev) → acked (pre ++ post) ≡ acked pre + acked post
+acked-append [] post = omega
+acked-append (Chunk x ∷ pre) post = acked-append pre post
+acked-append (Ack k ∷ pre) post = let ih = acked-append pre post in omega
+
+-- **I-2, drained.** A new client submits r (encoded as b); the events pre acknowledge all of b and
+-- leave the response undecided; the events post acknowledge nothing more. Then: the bytes
+-- acknowledged are exactly r's serialization; after pre nothing was delivered and the client
+-- holds no request bytes (so nothing can be discarded); and the whole exchange delivers exactly
+-- the response that the stream `chunks pre ++ chunks post` completes for r's method, and nothing
+-- otherwise.
+pub client-i2-drained : (auth : List ℕ) (r : Request) (b : List ℕ) (pre post : List Ev)
+    → encode_request auth r OUTPUT_MAX ≡ Ok b
+    → acked pre ≡ length b → acked post ≡ 0
+    → parse_response r.method (chunks pre) ≡ RespIncomplete
+    → (take (acked pre) b ≡ serialize_request r)
+      × ((feed_mixed (client_step (client_new auth) (CSubmit r)).0 [] pre).state ≡ client_after auth r.method [] (chunks pre))
+      × ((feed_mixed (client_step (client_new auth) (CSubmit r)).0 [] pre).state.out ≡ [])
+      × (delivered ((client_step (client_new auth) (CSubmit r)).1.actions
+                     ++ (feed_mixed (client_step (client_new auth) (CSubmit r)).0 [] pre).actions) ≡ [])
+      × (delivered ((client_step (client_new auth) (CSubmit r)).1.actions
+                     ++ (feed_mixed (client_step (client_new auth) (CSubmit r)).0 [] (pre ++ post)).actions)
+           ≡ outcome_deliver (parse_response r.method (chunks pre ++ chunks post)))
+client-i2-drained auth r b pre post h hp hq u =
+    let enc = encode-request-ok auth r OUTPUT_MAX b h in
+    let le : acked pre ≤ length b = omega in
+    let la : acked (pre ++ post) ≡ acked pre + acked post = acked-append pre post in
+    let le2 : acked (pre ++ post) ≤ length b = omega in
+    let f = client-i2-mixed-feed auth r b pre h le in
+    let st : (feed_mixed (client_step (client_new auth) (CSubmit r)).0 [] pre).state ≡ client_after auth r.method [] (chunks pre) =
+        f.3 ∙ ap (λ w. client_after auth r.method w (chunks pre)) (ap (λ j. drop j b) hp ∙ drop-length b) in
+    (ap (λ j. take j b) hp ∙ take-length b ∙ enc.0,
+     st,
+     ap (λ c. c.out) (st ∙ (cpre-form auth r.method [] (chunks pre) u).0),
+     client-i2-mixed auth r b pre h le ∙ ap outcome_deliver u,
+     client-i2-mixed auth r b (pre ++ post) h le2 ∙ ap (λ w. outcome_deliver (parse_response r.method w)) (chunks-append pre post))
+
+-- **I-2, drained, exactly.** In that exchange, a delivery of q is the only one, and the stream
+-- completes q; by then every byte of r's serialization was acknowledged.
+pub client-i2-drained-exact : (auth : List ℕ) (r : Request) (b : List ℕ) (pre post : List Ev) (q : Response) (qs : List Response)
+    → encode_request auth r OUTPUT_MAX ≡ Ok b
+    → acked pre ≡ length b → acked post ≡ 0
+    → parse_response r.method (chunks pre) ≡ RespIncomplete
+    → delivered ((client_step (client_new auth) (CSubmit r)).1.actions
+                  ++ (feed_mixed (client_step (client_new auth) (CSubmit r)).0 [] (pre ++ post)).actions) ≡ q ∷ qs
+    → (take (acked pre) b ≡ serialize_request r) × (qs ≡ [])
+      × ((n : ℕ) × (parse_response r.method (chunks pre ++ chunks post) ≡ RespComplete q n))
+client-i2-drained-exact auth r b pre post q qs h hp hq u d =
+    let la : acked (pre ++ post) ≡ acked pre + acked post = acked-append pre post in
+    let le2 : acked (pre ++ post) ≤ length b = omega in
+    let k = client-i2-drained auth r b pre post h hp hq u in
+    let o = client-i2-mixed-only auth r b (pre ++ post) q qs h le2 d in
+    (k.0, o.1, (o.0.0, ap (parse_response r.method) (sym (chunks-append pre post)) ∙ o.0.1))
