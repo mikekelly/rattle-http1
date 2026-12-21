@@ -42,12 +42,21 @@ The status words are those of the [claims table](docs/CLAIMS.md#claims-table).
   one** delivery, of the response that the bytes consumed after the submit parse to. **Exactly
   one** delivery is proved only under its conditions: the request encodes, the acknowledgements
   stay within the queue, and the Input chunks complete a response.
-- **Proved** by kernel evaluation: 166 known answers for the twin, written by hand from the plan
+- **Proved** (server response completion): `Respond r` after a dispatch queues exactly r's
+  encoding when r fits and passes the send predicate, and E's 500 exactly otherwise;
+  acknowledgements drop exactly what was sent; `Close` comes exactly when the queue empties.
+- **Proved** (sendability, syntactically): predicates on a message's parts (byte classes,
+  counts, head size, its field summary) that imply the send predicates, so that a caller can
+  show its response is sent as itself and never as the 500. They are sufficient conditions,
+  not a characterisation.
+- **Proved** (for integrators): the adapter's loop invariants with one lemma per engine call,
+  what a dispatch, a delivery and the engines' phase mean under them, and I-2 when the request
+  was fully acknowledged before the response was decided.
+- **Proved** by kernel evaluation: 171 known answers for the twin, written by hand from the plan
   and the RFCs. That the twin states the RFCs' subset is **Reviewed**, not proved.
 - **Tested only**, on the executable: each limit on both sides of its boundary; every split and
   EOF position of every fixture; and compatibility with Python's `http.client` and
   `http.server`, as compatibility evidence.
-- **Open**: a syntactic characterisation of which messages are sendable.
 
 [What is not claimed](docs/CLAIMS.md#what-is-not-claimed) lists the rest, including HTTP/1.1
 conformance beyond the profile and exactly-once behaviour over arbitrary traces.
@@ -99,6 +108,7 @@ server.input(buf) / server.eof() / server.respond(&response) / server.written(k)
 Client::open(auth: &[u8]) -> Option<Client>
 client.submit(&request) / client.input(buf) / client.eof() / client.written(k) -> Step
 server.output(), client.output() -> &[u8]                  // the bytes queued to send
+server.phase() -> &SPhase, client.phase() -> &CPhase       // the engine's phase, read only
 ```
 
 [docs/HANDOFF.md](docs/HANDOFF.md#for-integrators) says what a caller must do around these

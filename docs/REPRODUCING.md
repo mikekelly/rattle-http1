@@ -2,7 +2,7 @@
 
 How to rebuild rattle-http1, rerun its tests, and compare the result with the recorded hashes.
 The verdict is the build's exit status: `bazel build //...` exits 0 only if every crate passes
-Rattle's proof check, the 166 known answers and the theorems are checked, and the driver's
+Rattle's proof check, the 171 known answers and the theorems are checked, and the driver's
 verdict holds. File names are paths from the repository root.
 
 ## What a checkout needs
@@ -25,8 +25,8 @@ for settings such as `--jobs` or `--repository_cache`.
 ```sh
 cd rattle-http1
 sha256sum ../rattle/rattle/build/rattle      # f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0
-bazel build //...                      # exit 0: every crate, the 166 known answers, the theorems, the driver verdict
-sha256sum bazel-bin/cli/http1cli       # the final-pin hash below
+bazel build //...                      # exit 0: every crate, the 171 known answers, the theorems, the driver verdict
+sha256sum bazel-bin/cli/http1cli       # the roadmap-branch hash below
 python3 -I tests/run_all.py            # 7 of 7 test files on that executable, about 3 s (HTTP1CLI=… for another binary)
 python3 -I tools/kats.py && git diff --exit-code rfc9112/kats   # the known answers regenerate unchanged
 ```
@@ -52,21 +52,22 @@ equivalent.
 
 | | SHA-256 | Revisions |
 |---|---|---|
-| **Final pin** | `fa092195c4c65910d6105080df20e148584ed5af82e18cb33cff3f5b6ca1cd30` | `d407c14` onwards (the last change to code the driver links), from clean builds at `3c13fa5` and `11b6a2f`; later commits change theorems, documents and scripts only; rebuilt with the same hash in the CR-9 round (`docs/REVIEWS.md`) |
+| **Roadmap branch** | `adf434a4c4cbbc18aaa14fbae690b290bcf1ad2b3e8ae334c1074af6947af837` | `d607f4d` onwards (`Server::phase` / `Client::phase` and the driver's `phase` event); later commits change theorems, known answers and documents only; rebuilt with the same hash at `f80c2f4` |
+| **Final pin** (published) | `fa092195c4c65910d6105080df20e148584ed5af82e18cb33cff3f5b6ca1cd30` | `d407c14` to `a2e101b` (the last change to code the driver links before the accessors), from clean builds at `3c13fa5` and `11b6a2f`; rebuilt with the same hash in the CR-9 round (`docs/REVIEWS.md`) |
 | Historical | `2afc29ac1f8dd431af6d6dbee63f326c9b35ad409391552e91a330e492cacff4` | `9281c84`–`3110edb` (E-R2 fixes before the response Connection rule) |
 | Historical | `bf280e20f8e95bff884eb7e2a635508ee840177a8a9a6655ce58be36b6a7a05e` | `1c03c6e`–`8e7166b` (with `http1_fields`, before the E-R2 fixes) |
 | Historical | `5f72893262e7bb5d1e3e653e63e45d4cfb32d2ef2a99b1be776dd170173e5e5a` | `5c517ab`–`f9e240f` (the first driver; reviewed in E-R2) |
 
 ## Test counts
 
-The test counts below are the final pin's (20 Dec 2026):
+The test counts below are the roadmap branch's (21 Dec 2026); the final pin's are the same but `engine.py`'s 53:
 
 | Test file | Checks | What |
 |---|---|---|
 | `fixtures.py` | 356 | 117 request and 61 response fixtures, with and without EOF: GET /health, HEAD, POST with all 256 byte values, a 14,800-byte JWS POST (seed 9112), a 22,298-byte PEM response and a response whose body is 22,298 bytes (seed 9113), every row of PLAN §3's tables, mixed faults, percent triplets, target forms by method, Connection nominations, transfer codings, 204/205/304/HEAD |
 | `framing.py` | 3,804 | 117,612 two-way splits (every fixture), 282,610 three-way splits, 2,136 random partitions with empty fragments (seed 20261220), EOF at 117,612 positions, concatenated requests and responses with the suffix checked, a truncated body at real EOF apart |
 | `limits.py` | 67 | each limit on both sides (seed 65536), the production output limit 73,728 / 73,729 both ways, HEAD representations at 65,536 / 65,537 |
-| `engine.py` | 53 | the transition tables event by event; `open`'s configuration checks |
+| `engine.py` | 60 | the transition tables event by event; `open`'s configuration checks; `phase` in every phase of both engines (7, roadmap item 7) |
 | `scans.py` | 2,502 | the byte classes against RFC 9110/3986 for all 256 bytes, every scan, date names, the authority bound, encoders, error responses |
 | `connection.py` | 430 | RFC 9110 §7.6.1: 30 hand-written cases and 400 seeded random lists against a model written from the RFC |
 | `differential.py` | 158 | `http.client` and `http.server` (HTTP/1.1) on their shared domain, 25 + 84 deliberate differences listed exactly, loopback on 127.0.0.1 both ways |

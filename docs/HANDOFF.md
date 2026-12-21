@@ -4,8 +4,8 @@
 [REPRODUCING.md](REPRODUCING.md)):
 
 ```sh
-bazel build //...                      # exit 0: every crate, 166 known answers, the theorems, the driver verdict
-sha256sum bazel-bin/cli/http1cli       # fa092195c4c65910d6105080df20e148584ed5af82e18cb33cff3f5b6ca1cd30 (the final pin; REPRODUCING.md lists the historical hashes)
+bazel build //...                      # exit 0: every crate, 171 known answers, the theorems, the driver verdict
+sha256sum bazel-bin/cli/http1cli       # adf434a4c4cbbc18aaa14fbae690b290bcf1ad2b3e8ae334c1074af6947af837 (roadmap branch; REPRODUCING.md lists the earlier hashes)
 python3 -I tests/run_all.py            # 7 of 7 test files pass
 ```
 
@@ -13,19 +13,26 @@ python3 -I tests/run_all.py            # 7 of 7 test files pass
 is dispositioned in `docs/REVIEWS.md`, all four blocking items fixed and proved; its focused
 re-review at `3c13fa5` found no blocking item, and findings 1–4 and 6 are fixed since):
 
-1. Which messages are sendable, characterised syntactically (PLAN M7, request and response): a
-   predicate on the fields and encoded size implying `request_send_ok` / `response_send_ok`, in a
-   new `rfc9112/theorems/lemmas/Sendable.antt`.
-2. A mechanised cost model (each byte appended once, the head parsed once), if wanted.
+1. **Sendability, the other direction.** `Sendable.antt` proves sufficient syntactic conditions
+   (`response_sendable`, `request_sendable` imply the send predicates). Not proved: that they are
+   necessary, and sendability of targets with percent triplets (outside `request_sendable`).
+2. **`error_response`'s date as a contract.** It is still a documented precondition (call it with
+   a date that `Server::open` accepted). The route: `response_sendable (error_message c d) ≡ true`
+   for every d with `imf_shape d ≡ true`, which needs d taken apart into its 29 bytes (every other
+   part of the error message is concrete), then an `ensures` on `error_response` from
+   `response_sendable-ok`. Not done in roadmap item 7: not cheap.
+3. A mechanised cost model (each byte appended once, the head parsed once), if wanted.
 
 **Profile change requests.** None open. E-CR1–E-CR3 were approved as built in CR-1 (D-H3
 extended, D-H4, D-H5; I3's `error_response e head date`). E-CR4 was approved as CR-4 (rattle-http
 `cd78255`): PROFILE's generated maximum for the status line is now "< 48", and E's 431 keeps the
 standard reason phrase (44 bytes without CRLF).
 
-**Next smallest useful claim.** F's adapter loop with a contract that its sequence of `input`
-calls is the twin's `feed` (`feed_mixed` on the client), which mechanises the one paper step in
-the partition row of the [claims table](CLAIMS.md#claims-table); the `*-step-agree` lemmas are its loop invariant.
+**Next smallest useful claim.** rattle-cat's HTTPS observations (its HANDOFF obligation 8),
+computed in `cat_https` from E's state with the lemmas of `Loop.antt`, `Respond.antt`,
+`Drained.antt` and `Sendable.antt` (below, "For F"). The paper step's induction is now lemmas
+(`server-reads-feed`, `client-reads-feed_mixed`); rattle-cat's `ServerRead` / `ClientRead` keep
+the invariant already.
 
 ## For integrators
 
@@ -42,8 +49,36 @@ Content-Length (except 204: no Content-Length, no content; 205: `Content-Length:
 **Before interpreting application fields** (`Content-Type`, `Location`, `Replay-Nonce`, …) use
 `http1_fields::end_to_end` (proved equal to the twin); keep the original ordered list for
 framing and evidence. Do not send content in a GET or HEAD. Call `error_response` only with a
-date that `Server::open` accepted (or leave it to the engine). Drain the request (acknowledge all of it) before relying on a delivery as proof
-that it was sent: an early response discards unsent request bytes (`Mixed.antt`).
+date that `Server::open` accepted (or leave it to the engine). A delivery shows that the request
+was sent only when every byte of it was acknowledged first: then `client-reads-drained` (per step)
+and `client-i2-drained` (per run) say that the acknowledged bytes are exactly
+`serialize_request r` and nothing was discarded; an earlier delivery discards exactly the
+unacknowledged rest (`client-reads-deliver`).
+
+**For F: how the adapter uses roadmap item 7's lemmas** (`Rattle.rfc9112theorems.specs.Lemmas.*`).
+
+- *Read loop (both roles).* Keep `server_reads auth date h x p` (`Loop.antt`) as the read
+  invariant: `server-reads-open` starts it; after each `h.input(&(p ++ c))`, apply
+  `server-reads-input` to the method's `ensures` equation and keep `drop consumed (p ++ c)`. The
+  client keeps `client_reads auth m b a h x p`: `client-reads-submit` (or `-open-submit`) after the
+  submit, `client-reads-input` per Input, `client-reads-ack` per acknowledgement of k with
+  a + k ≤ |b|. rattle-cat's `SAgree` / `CAgree` are these with its `ADMIT_MAX` bound added.
+- *Observations.* A step whose actions dispatch q: `server-reads-dispatch` (q only, completed by
+  the admitted stream, the server `Dispatched q.method` with nothing queued). A step that delivers
+  q: `client-reads-deliver` (q only, completed by the stream; what was discarded is exactly the
+  unacknowledged request rest), and with a = |b| `client-reads-drained`. Or read the phase:
+  `Server::phase()` / `Client::phase()` (proved projections) with `server-reads-dispatched`,
+  `client-reads-done`.
+- *Write loop (server).* From `Dispatched m`, `server-writes-respond` gives
+  `server_writes auth date m r h 0` after `respond(r)`; each accepted send of k bytes with
+  t + k ≤ |q| applies `server-writes-ack` (the step's actions are `ack_acts |q| t k`, so `Close`
+  exactly when t + k = |q|); keep the sent witness as `take t q` with `sent-grow`; at `Closed`
+  (`server-writes-closed`) t = |q| and `sent-all` gives sent ≡ q. q is `respond_queue m r date`:
+  `respond_queue-is` says when it is r's serialization and when E's 500.
+- *Never the 500.* If the response the adapter builds satisfies `response_sendable r`
+  (`Sendable.antt`; evaluable on the parts it builds), `response_sendable-queue` gives
+  `respond_queue m r date ≡ serialize_response m r`; likewise `request_sendable-encodes` for
+  the client's request (the submit never fails as Unencodable).
 
 ## Worktrees and build outputs
 

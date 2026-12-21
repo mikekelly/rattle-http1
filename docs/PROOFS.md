@@ -425,3 +425,49 @@ X19 Bytes.antt: HEAD_MAX = 8192
 ```
 
 </details>
+
+## Roadmap item 7 plants (21 Dec 2026)
+
+Against the new theorems (`Respond.antt`, `Loop.antt`, `Drained.antt`, `Sendable.antt`). Each
+plant was an exact patch (the old text occurring once) in a disposable worktree of `roadmap` at
+`f80c2f4` (then `305b8e6` for the rerun), carrying the shared disk cache's `user.bazelrc`; built
+with `bazel build -k //rfc9112/kats:rfc9112kats //rfc9112/theorems:rfc9112theorems
+//engine:http1_engine //encode:http1_encode //wire:http1_wire` through rattle-http's
+`tools/slice-lock` (17–20 s each); restored by `git checkout` and the tree checked clean before
+the next. A green baseline came first. The script is `plants.py` in the stream's scratch
+directory (not committed); the patches are these:
+
+```
+R1 Engine.antt queue_response s _ (Ok b) = (server s.auth s.date SResponding b, …
+    → … SResponding (drop 1 b), …                       (Respond queues r's encoding without its first byte)
+R2 Engine.antt (server_written, SResponding) (cond (eqb (length (drop k s.out)) 0) ⏎ (… SClosed [], step 0 [ Close ])
+    → (cond (eqb (length (drop k s.out)) 1) …           (Close while one byte is still unacknowledged)
+L1 Engine.antt (client_body) (client c.auth CDone [], ⏎ step … [ Deliver
+    → (client c.auth CDone c.out, …                     (a delivering client keeps the unsent request)
+D1 Engine.antt (client_written, CRead) (client c.auth (CRead m h) (drop k c.out), step 0 (cond
+    → (client c.auth (CRead m h) c.out, …               (an acknowledgement drops nothing)
+S1 Encode.antt field_bytes f = f.name ++ (58 ∷ 32 ∷ f.value ++ CRLF)
+    → f.name ++ (58 ∷ f.value ++ CRLF)                  (field lines written without the SP after the colon)
+S2 Message.antt value_end buf c q = rskip Ows buf (value_start buf c q) q
+    → … (q - 1)                                         (a field value read without its last byte)
+```
+
+| # | KAT (at `f80c2f4`, 166) | KAT (at `305b8e6`, 171) | Theorems | Implementation |
+|---|---|---|---|---|
+| R1 | **none** | `kat-server-respond` | `queue-is` (Respond.antt), `queue_response-b` | `engine:server_respond` |
+| R2 | **none** | `kat-server-written-part`, `kat-server-written-all` | `server-ack` (Respond.antt), `written-nd`, `quiet-written`, `server_written-b`, `server_written-ff` | `engine:server_written` |
+| L1 | **none** | `kat-client-deliver-discards` | `cstep-body`, `cstep-head` (AgreeClient.antt), `client_body-b` | `engine:client_body` |
+| D1 | **none** | `kat-client-written-part` | `client-ack`, `cwritten-le`, `cwritten-live`, `client_written-b` | `engine:client_written` |
+| S1 | 15 (`kat-client-submit`, `kat-encode-200`, …) | the same | `fields-shape`, `field_bytes-length`, `crlf-pre` (Sendable.antt) | `encode:put_field`, `encode:fields_len` |
+| S2 | 66 (`kat-get`, `kat-200`, …) | the same | `field-line-at` (Sendable.antt), `field_at-ok` | `wire:field_line`, `wire:request_head` |
+
+**Findings.** R1, R2, L1 and D1 escaped every known answer at `f80c2f4`: nothing but the theorems
+and the implementation proof checked what `Respond` queues, when an acknowledgement closes, and
+what a delivery or an acknowledgement does to the client's queue. The five known answers of
+`305b8e6` refuse all four (rerun above). The theorems that fail are those whose proofs restate
+the planted definition (as in the note above the first twin table): `Loop.antt` and
+`Drained.antt` use the step lemmas (`server-respond`, `server-ack-step`, `client-step-agree`,
+`client-ack-after`) as black boxes, so a plant in the step twin is refused at those lemmas, not
+in Loop or Drained. No plant was made in the `Server::phase` / `Client::phase` bodies: every
+type-correct body that returns a reference to an `SPhase` (`CPhase`) inside `self` is the phase
+field itself.
