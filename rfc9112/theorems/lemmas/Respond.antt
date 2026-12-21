@@ -1,0 +1,422 @@
+-- Server response completion (the server's counterpart of Association.antt; rattle-cat HANDOFF
+-- obligation 8, "Proved HTTPS observations"). Events.antt shows that `Respond` and `Written`
+-- never dispatch; here is what they do. From `Dispatched m`:
+--
+--   * `Respond r` queues exactly `respond_queue m r d`: r's encoding for m when r fits the output
+--     queue and passes the send predicate (`response_ok`), and E's 500 exactly when it does not,
+--     with `[Write n]` for the whole queue (`server-respond`, `respond_queue-is`);
+--   * an acknowledgement of k bytes within the queue drops exactly those k bytes; the server
+--     emits `Close` (and is `Closed`, nothing queued) exactly at the acknowledgement that empties
+--     the queue, and `Write` of what is left before it (`server-ack-step`, `server-acks`);
+--   * composed with the read side: a request stream that completes `req`, then `Respond r`, then
+--     acknowledgements: one Dispatch of `req`, the queue of `req.method`'s answer, and one Close
+--     exactly when the acknowledgements cover the whole queue (`server-exchange`).
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, Ok, Result, [], cond, drop, eqb, false, leb, length, ltb, not, take, true, ℕ,
+    ◌&&◌, ◌+◌, ◌-◌, ◌++◌, ◌∷◌, ◌<◌, ◌≤◌, ◌≡◌, ◌⊎◌, inl, inr
+from native.Bool use eqb-eq-false_iff, eqb-eq-true_iff, leb-eq-false_iff, leb-eq-true_iff, ltb-eq-false_iff, ltb-eq-true_iff
+from native.List use drop-drop, length-append, length-drop, take-add, take-length
+from std.Bool use false≢true
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌
+from Rattle.rfc9112.specs.Bytes use CRLF, HTTP11, OUTPUT_MAX
+from Rattle.rfc9112.specs.Message use
+    GET, HEAD, Method, ReqComplete, Request, RespComplete, Response, ServerError, is_head, parse_request, parse_response
+from Rattle.rfc9112.specs.Encode use
+    EncodeError, NoCapacity, NotSendable, encode_response, error_message, error_response, fields_bytes, head_view,
+    response_send_ok, serialize_response, status_digits
+from Rattle.rfc9112.specs.Engine use
+    Action, Close, Deliver, Dispatch, Fail, NeedInput, SClosed, SDispatched, SEvent, SRespond, SResponding, SWritten,
+    Server, Step, Write, feed_server, queue_response, server, server_fail, server_new, server_step, step, Misuse
+from Rattle.rfc9112theorems.specs.Lemmas.Defs use concat
+from Rattle.rfc9112theorems.specs.Lemmas.Stability use bool-cases, cond-cases
+from Rattle.rfc9112theorems.specs.Lemmas.Agree use server-agree, server_state
+from Rattle.rfc9112theorems.specs.Lemmas.NoDispatch use dispatched, server-dispatch-once
+from Rattle.rfc9112theorems.specs.Lemmas.RoundTrip use and-true, encode-response-roundtrip
+from Rattle.rfc9112theorems.specs.Lemmas.Bound use server_run
+from Rattle.rfc9112theorems.specs.Lemmas.Events use server_trace
+from Rattle.rfc9112theorems.specs.Lemmas.Association use cond-true, err-ok, not-false, ok_or, total
+from Rattle.rfc9112theorems.specs.Lemmas.Idle use cond-false
+
+-- ---- What `Respond r` queues.
+
+-- The bytes that the server queues in answer to `Respond r`, for a dispatched request of method
+-- m on a connection whose date is d: r's encoding for m, or E's 500 when r has none.
+abbrev pub respond_queue : Method → Response → List ℕ → List ℕ
+respond_queue m r d = ok_or (error_response ServerError (is_head m) d) (encode_response m r OUTPUT_MAX)
+
+-- Whether r is sent as itself: its serialization fits the output queue and passes the send
+-- predicate (`encode_response`'s two checks).
+abbrev pub response_ok : Method → Response → Bool
+response_ok m r = leb (length (serialize_response m r)) OUTPUT_MAX && response_send_ok m r
+
+pub not-ltb : (a b : ℕ) → not (ltb a b) ≡ leb b a
+not-ltb a b =
+    elim (bool-cases (ltb a b)) [
+      inl h ↦ ap not h ∙ sym ((leb-eq-false_iff b a).1 ((ltb-eq-true_iff a b).0 h))
+    | inr h ↦ ap not h ∙ sym ((leb-eq-true_iff b a).1 ((ltb-eq-false_iff a b).0 h)) ]
+
+respond-cases : (e s : List ℕ) (big ok : Bool)
+    → ok_or e (cond big (Err NoCapacity) (cond (not ok) (Err NotSendable) (Ok s))) ≡ cond (not big && ok) s e
+respond-cases e s true ok = refl
+respond-cases e s false true = refl
+respond-cases e s false false = refl
+
+-- **The queue, exactly.** What `Respond r` queues is r's serialization if r fits and is
+-- sendable, and E's 500 (for m's head-ness, with the connection's date) exactly otherwise.
+pub respond_queue-is : (m : Method) (r : Response) (d : List ℕ)
+    → respond_queue m r d ≡ cond (response_ok m r) (serialize_response m r) (error_response ServerError (is_head m) d)
+respond_queue-is m r d =
+    respond-cases (error_response ServerError (is_head m) d) (serialize_response m r)
+        (ltb OUTPUT_MAX (length (serialize_response m r))) (response_send_ok m r)
+      ∙ ap (λ v. cond (v && response_send_ok m r) (serialize_response m r) (error_response ServerError (is_head m) d))
+          (not-ltb OUTPUT_MAX (length (serialize_response m r)))
+
+pub respond-sent-as-is : (m : Method) (r : Response) (d : List ℕ) → response_ok m r ≡ true
+    → respond_queue m r d ≡ serialize_response m r
+respond-sent-as-is m r d h =
+    respond_queue-is m r d ∙ cond-true (response_ok m r) (serialize_response m r) (error_response ServerError (is_head m) d) h
+
+pub respond-500 : (m : Method) (r : Response) (d : List ℕ) → response_ok m r ≡ false
+    → respond_queue m r d ≡ error_response ServerError (is_head m) d
+respond-500 m r d h =
+    respond_queue-is m r d ∙ cond-false (response_ok m r) (serialize_response m r) (error_response ServerError (is_head m) d) h
+
+-- The same, from `encode_response`'s answer: an `Ok b` is what is queued, and b is r's
+-- serialization, sendable and within the output limit; an `Err` queues E's 500.
+pub respond-ok : (m : Method) (r : Response) (d b : List ℕ) → encode_response m r OUTPUT_MAX ≡ Ok b
+    → (respond_queue m r d ≡ b) × (b ≡ serialize_response m r) × (response_send_ok m r ≡ true) × (length b ≤ OUTPUT_MAX)
+respond-ok m r d b h =
+    let q : respond_queue m r d ≡ b = ap (ok_or (error_response ServerError (is_head m) d)) h in
+    elim (cond-cases (ltb OUTPUT_MAX (length (serialize_response m r))) (Err NoCapacity)
+            (cond (not (response_send_ok m r)) (Err NotSendable) (Ok (serialize_response m r))) (Ok b) h) [
+      inl k ↦ absurd (err-ok k.1)
+    | inr k ↦
+        elim (cond-cases (not (response_send_ok m r)) (Err NotSendable) (Ok (serialize_response m r)) (Ok b) k.1) [
+          inl j ↦ absurd (err-ok j.1)
+        | inr j ↦
+            let eb : serialize_response m r ≡ b = ap (ok_or (serialize_response m r)) j.1 in
+            let le : length (serialize_response m r) ≤ OUTPUT_MAX =
+                (ltb-eq-false_iff OUTPUT_MAX (length (serialize_response m r))).0 k.0 in
+            (q, sym eb, not-false (response_send_ok m r) j.0, subst (λ w. length w ≤ OUTPUT_MAX) eb le) ] ]
+
+pub respond-err : (m : Method) (r : Response) (d : List ℕ) (e : EncodeError) → encode_response m r OUTPUT_MAX ≡ Err e
+    → respond_queue m r d ≡ error_response ServerError (is_head m) d
+respond-err m r d e h = ap (ok_or (error_response ServerError (is_head m) d)) h
+
+-- When r is sent as itself, `encode_response` answers its serialization, and a client that sent
+-- m reads exactly `head_view m r` back from the queue, taking all of it (RoundTrip.antt).
+pub response_ok-encodes : (m : Method) (r : Response) → response_ok m r ≡ true
+    → encode_response m r OUTPUT_MAX ≡ Ok (serialize_response m r)
+response_ok-encodes m r h =
+    let a = and-true (leb (length (serialize_response m r)) OUTPUT_MAX) (response_send_ok m r) h in
+    let lt : ltb OUTPUT_MAX (length (serialize_response m r)) ≡ false =
+        (ltb-eq-false_iff OUTPUT_MAX (length (serialize_response m r))).1
+          ((leb-eq-true_iff (length (serialize_response m r)) OUTPUT_MAX).0 a.0) in
+    cond-false (ltb OUTPUT_MAX (length (serialize_response m r))) (Err NoCapacity)
+        (cond (not (response_send_ok m r)) (Err NotSendable) (Ok (serialize_response m r))) lt
+      ∙ cond-false (not (response_send_ok m r)) (Err NotSendable) (Ok (serialize_response m r)) (ap not a.1)
+
+pub respond-roundtrip : (m : Method) (r : Response) (d : List ℕ) → response_ok m r ≡ true
+    → parse_response m (respond_queue m r d) ≡ RespComplete (head_view m r) (length (respond_queue m r d))
+respond-roundtrip m r d h =
+    subst (λ w. parse_response m w ≡ RespComplete (head_view m r) (length w)) (sym (respond-sent-as-is m r d h))
+      (encode-response-roundtrip m r OUTPUT_MAX (serialize_response m r) (response_ok-encodes m r h))
+
+-- The queue is never empty: every response E writes begins with its status line.
+pub length-app-le : (a b : List ℕ) → length a ≤ length (a ++ b)
+length-app-le a b = let l = length-append a b in omega
+
+pub serialize_response-pos : (m : Method) (r : Response) → 8 ≤ length (serialize_response m r)
+serialize_response-pos m r =
+    length-app-le HTTP11 (32 ∷ status_digits r.status ++ (32 ∷ r.reason ++ CRLF ++ fields_bytes r.fields ++ CRLF
+      ++ cond (is_head m) [] r.body))
+
+pub respond_queue-pos : (m : Method) (r : Response) (d : List ℕ) → 0 < length (respond_queue m r d)
+respond_queue-pos m r d =
+    elim (bool-cases (response_ok m r)) [
+      inl h ↦
+        let q : length (respond_queue m r d) ≡ length (serialize_response m r) = ap length (respond-sent-as-is m r d h) in
+        let p = serialize_response-pos m r in
+        omega
+    | inr h ↦
+        let q : length (respond_queue m r d) ≡ length (serialize_response (cond (is_head m) HEAD GET) (error_message ServerError d)) =
+            ap length (respond-500 m r d h) in
+        let p = serialize_response-pos (cond (is_head m) HEAD GET) (error_message ServerError d) in
+        omega ]
+
+-- **Respond, one step.** From `Dispatched m` (whatever is queued), `Respond r` moves the server to
+-- `Responding` with exactly `respond_queue m r d` queued, consumes nothing, and asks for all of it
+-- to be written.
+queue-is : (s : Server) (m : Method) (res : Result (List ℕ) EncodeError)
+    → queue_response s m res
+        ≡ (server s.auth s.date SResponding (ok_or (error_response ServerError (is_head m) s.date) res),
+           step 0 [ Write (length (ok_or (error_response ServerError (is_head m) s.date) res)) ])
+queue-is s m (Ok b) = refl
+queue-is s m (Err e) = refl
+
+pub server-respond : (a d o : List ℕ) (m : Method) (r : Response)
+    → server_step (server a d (SDispatched m) o) (SRespond r)
+        ≡ (server a d SResponding (respond_queue m r d), step 0 [ Write (length (respond_queue m r d)) ])
+server-respond a d o m r = queue-is (server a d (SDispatched m) o) m (encode_response m r OUTPUT_MAX)
+
+-- ---- Acknowledgements.
+
+abbrev pub sacks : List ℕ → List SEvent
+sacks [] = []
+sacks (k ∷ ks) = SWritten k ∷ sacks ks
+
+-- The server answering with the queue q, t bytes of it acknowledged: `Responding` with the rest
+-- queued while some is left, `Closed` with nothing queued once all of it is.
+abbrev pub responding : List ℕ → List ℕ → List ℕ → ℕ → Server
+responding a d q t = cond (leb (length q) t) (server a d SClosed []) (server a d SResponding (drop t q))
+
+-- What acknowledging k more bytes of a queue of n bytes, t of them already acknowledged, emits:
+-- nothing once all were; `Close` when these k complete it; else `Write` of what is left.
+abbrev pub ack_acts : ℕ → ℕ → ℕ → List Action
+ack_acts n t k = cond (leb n t) [] (cond (eqb (t + k) n) [ Close ] [ Write (n - (t + k)) ])
+
+-- A step's result, written as a function (for `ap`).
+abbrev pub ss_of : Server → List Action → Server × Step
+ss_of s acts = (s, step 0 acts)
+
+-- 1 if b, else 0.
+abbrev pub one_if : Bool → ℕ
+one_if b = cond b 1 0
+
+pub one_if-true : (b : Bool) → b ≡ true → one_if b ≡ 1
+one_if-true true h = refl
+one_if-true false h = absurd (false≢true h)
+
+pub one_if-false : (b : Bool) → b ≡ false → one_if b ≡ 0
+one_if-false true h = absurd (false≢true (sym h))
+one_if-false false h = refl
+
+pub responding-0 : (a d q : List ℕ) → 0 < length q → responding a d q 0 ≡ server a d SResponding q
+responding-0 a d q h =
+    cond-false (leb (length q) 0) (server a d SClosed []) (server a d SResponding q) ((leb-eq-false_iff (length q) 0).1 h)
+
+-- One acknowledgement of k ≤ |q| while responding with q.
+pub server-ack : (a d q : List ℕ) (k : ℕ) → k ≤ length q
+    → server_step (server a d SResponding q) (SWritten k)
+        ≡ cond (eqb (length (drop k q)) 0) (server a d SClosed [], step 0 [ Close ])
+            (server a d SResponding (drop k q), step 0 [ Write (length (drop k q)) ])
+server-ack a d q k hk =
+    cond-true (leb k (length q))
+      (cond (eqb (length (drop k q)) 0) (server a d SClosed [], step 0 [ Close ])
+        (server a d SResponding (drop k q), step 0 [ Write (length (drop k q)) ]))
+      (server_fail (server a d SResponding q) Misuse)
+      ((leb-eq-true_iff k (length q)).1 hk)
+
+-- **An acknowledgement within the queue.** t bytes acknowledged, then k more with t + k ≤ |q|:
+-- the server is the one with t + k acknowledged, and it emits `ack_acts |q| t k`: `Close`
+-- exactly when t < |q| = t + k, `Write` of the |q| − (t + k) bytes left when t + k < |q|, and
+-- nothing once closed.
+pub server-ack-step : (a d q : List ℕ) (t k : ℕ) → t + k ≤ length q
+    → server_step (responding a d q t) (SWritten k) ≡ (responding a d q (t + k), step 0 (ack_acts (length q) t k))
+server-ack-step a d q t k le =
+    let cases : (length q ≤ t) ⊎ (t < length q) = omega in
+    elim cases [
+      inl done ↦
+        let l1 : leb (length q) t ≡ true = (leb-eq-true_iff (length q) t).1 done in
+        let l2 : leb (length q) (t + k) ≡ true = (leb-eq-true_iff (length q) (t + k)).1 (omega) in
+        let s0 : responding a d q t ≡ server a d SClosed [] =
+            cond-true (leb (length q) t) (server a d SClosed []) (server a d SResponding (drop t q)) l1 in
+        let s1 : responding a d q (t + k) ≡ server a d SClosed [] =
+            cond-true (leb (length q) (t + k)) (server a d SClosed []) (server a d SResponding (drop (t + k) q)) l2 in
+        let a0 : ack_acts (length q) t k ≡ [] =
+            cond-true (leb (length q) t) [] (cond (eqb (t + k) (length q)) [ Close ] [ Write (length q - (t + k)) ]) l1 in
+        ap (λ s. server_step s (SWritten k)) s0 ∙ sym (ap₂ ss_of s1 a0)
+    | inr more ↦
+        let l1 : leb (length q) t ≡ false = (leb-eq-false_iff (length q) t).1 more in
+        let s0 : responding a d q t ≡ server a d SResponding (drop t q) =
+            cond-false (leb (length q) t) (server a d SClosed []) (server a d SResponding (drop t q)) l1 in
+        let ld : length (drop t q) ≡ length q - t = length-drop t q in
+        let dd : drop k (drop t q) ≡ drop (t + k) q = drop-drop k t q in
+        let ln : length (drop (t + k) q) ≡ length q - (t + k) = length-drop (t + k) q in
+        let w0 : server_step (responding a d q t) (SWritten k)
+                 ≡ cond (eqb (length (drop (t + k) q)) 0) (server a d SClosed [], step 0 [ Close ])
+                     (server a d SResponding (drop (t + k) q), step 0 [ Write (length (drop (t + k) q)) ]) =
+            ap (λ s. server_step s (SWritten k)) s0
+              ∙ server-ack a d (drop t q) k (omega)
+              ∙ ap (λ w. cond (eqb (length w) 0) (ss_of (server a d SClosed []) [ Close ])
+                           (ss_of (server a d SResponding w) [ Write (length w) ])) dd in
+        let a1 : ack_acts (length q) t k ≡ cond (eqb (t + k) (length q)) [ Close ] [ Write (length q - (t + k)) ] =
+            cond-false (leb (length q) t) [] (cond (eqb (t + k) (length q)) [ Close ] [ Write (length q - (t + k)) ]) l1 in
+        let fin : (t + k ≡ length q) ⊎ (t + k < length q) = omega in
+        elim fin [
+          inl full ↦
+            let e1 : eqb (length (drop (t + k) q)) 0 ≡ true = (eqb-eq-true_iff (length (drop (t + k) q)) 0).1 (omega) in
+            let e2 : eqb (t + k) (length q) ≡ true = (eqb-eq-true_iff (t + k) (length q)).1 full in
+            let e3 : leb (length q) (t + k) ≡ true = (leb-eq-true_iff (length q) (t + k)).1 (omega) in
+            w0
+              ∙ cond-true (eqb (length (drop (t + k) q)) 0) (server a d SClosed [], step 0 [ Close ])
+                  (server a d SResponding (drop (t + k) q), step 0 [ Write (length (drop (t + k) q)) ]) e1
+              ∙ sym (ap₂ ss_of
+                       (cond-true (leb (length q) (t + k)) (server a d SClosed []) (server a d SResponding (drop (t + k) q)) e3)
+                       (a1 ∙ cond-true (eqb (t + k) (length q)) [ Close ] [ Write (length q - (t + k)) ] e2))
+        | inr part ↦
+            let e1 : eqb (length (drop (t + k) q)) 0 ≡ false = (eqb-eq-false_iff (length (drop (t + k) q)) 0).1 (λ z. absurd (omega)) in
+            let e2 : eqb (t + k) (length q) ≡ false = (eqb-eq-false_iff (t + k) (length q)).1 (λ z. absurd (omega)) in
+            let e3 : leb (length q) (t + k) ≡ false = (leb-eq-false_iff (length q) (t + k)).1 part in
+            w0
+              ∙ cond-false (eqb (length (drop (t + k) q)) 0) (server a d SClosed [], step 0 [ Close ])
+                  (server a d SResponding (drop (t + k) q), step 0 [ Write (length (drop (t + k) q)) ]) e1
+              ∙ sym (ap₂ ss_of
+                       (cond-false (leb (length q) (t + k)) (server a d SClosed []) (server a d SResponding (drop (t + k) q)) e3)
+                       (a1 ∙ cond-false (eqb (t + k) (length q)) [ Close ] [ Write (length q - (t + k)) ] e2
+                          ∙ ap (λ j. [ Write j ]) (sym ln))) ] ]
+
+-- The actions of acknowledgements ws, t bytes of a queue of n having been acknowledged before.
+abbrev pub ack_trace : ℕ → ℕ → List ℕ → List Action
+ack_trace n t [] = []
+ack_trace n t (k ∷ ks) = ack_acts n t k ++ ack_trace n (t + k) ks
+
+-- **Acknowledgements within the queue.** From t acknowledged bytes, acknowledgements ws with
+-- t + total ws ≤ |q| leave the server with t + total ws acknowledged (the rest of q queued, or
+-- closed), and emit exactly `ack_trace |q| t ws`.
+pub server-acks : (a d q : List ℕ) (t : ℕ) (ws : List ℕ) → t + total ws ≤ length q
+    → (server_run (responding a d q t) (sacks ws) ≡ responding a d q (t + total ws))
+      × (server_trace (responding a d q t) (sacks ws) ≡ ack_trace (length q) t ws)
+server-acks a d q t [] le =
+    let z : t + 0 ≡ t = omega in
+    (sym (ap (responding a d q) z), refl)
+server-acks a d q t (k ∷ ks) le =
+    let le2 : t + (k + total ks) ≤ length q = le in
+    let st = server-ack-step a d q t k (omega) in
+    let ih = server-acks a d q (t + k) ks (omega) in
+    let s0 : (server_step (responding a d q t) (SWritten k)).0 ≡ responding a d q (t + k) = ap (λ R. R.0) st in
+    let j : t + k + total ks ≡ t + (k + total ks) = omega in
+    (ap (λ s. server_run s (sacks ks)) s0 ∙ ih.0 ∙ ap (responding a d q) j,
+     ap₂ (λ x y. x ++ y) (ap (λ R. R.1.actions) st) (ap (λ s. server_trace s (sacks ks)) s0 ∙ ih.1))
+
+-- How many `Close` actions a list holds.
+abbrev pub closes : List Action → ℕ
+closes [] = 0
+closes (NeedInput ∷ r) = closes r
+closes (Write _ ∷ r) = closes r
+closes (Dispatch _ ∷ r) = closes r
+closes (Deliver _ ∷ r) = closes r
+closes (Close ∷ r) = suc (closes r)
+closes (Fail _ ∷ r) = closes r
+
+pub closes-append : (x y : List Action) → closes (x ++ y) ≡ closes x + closes y
+closes-append [] y = omega
+closes-append (NeedInput ∷ x) y = closes-append x y
+closes-append (Write n ∷ x) y = closes-append x y
+closes-append (Dispatch q ∷ x) y = closes-append x y
+closes-append (Deliver q ∷ x) y = closes-append x y
+closes-append (Close ∷ x) y = let ih = closes-append x y in omega
+closes-append (Fail f ∷ x) y = closes-append x y
+
+-- Once closed, acknowledgements emit nothing.
+ack_trace-done : (n t : ℕ) (ws : List ℕ) → n ≤ t → closes (ack_trace n t ws) ≡ 0
+ack_trace-done n t [] h = refl
+ack_trace-done n t (k ∷ ks) h =
+    let l1 : leb n t ≡ true = (leb-eq-true_iff n t).1 h in
+    let a0 : ack_acts n t k ≡ [] = cond-true (leb n t) [] (cond (eqb (t + k) n) [ Close ] [ Write (n - (t + k)) ]) l1 in
+    let sp : closes (ack_trace n t (k ∷ ks)) ≡ closes (ack_acts n t k) + closes (ack_trace n (t + k) ks) =
+        closes-append (ack_acts n t k) (ack_trace n (t + k) ks) in
+    let c0 : closes (ack_acts n t k) ≡ 0 = ap closes a0 in
+    let ih : closes (ack_trace n (t + k) ks) ≡ 0 = ack_trace-done n (t + k) ks (omega) in
+    omega
+
+-- **Close, exactly when the queue empties.** Acknowledgements within the queue, from t < n
+-- acknowledged bytes, emit one `Close` if they acknowledge all n bytes, and none otherwise.
+pub ack_trace-closes : (n t : ℕ) (ws : List ℕ) → t < n → t + total ws ≤ n
+    → closes (ack_trace n t ws) ≡ one_if (eqb (t + total ws) n)
+ack_trace-closes n t [] h le =
+    let e : eqb (t + 0) n ≡ false = (eqb-eq-false_iff (t + 0) n).1 (λ z. absurd (omega)) in
+    sym (one_if-false (eqb (t + 0) n) e)
+ack_trace-closes n t (k ∷ ks) h le =
+    let le2 : t + (k + total ks) ≤ n = le in
+    let l1 : leb n t ≡ false = (leb-eq-false_iff n t).1 h in
+    let a1 : ack_acts n t k ≡ cond (eqb (t + k) n) [ Close ] [ Write (n - (t + k)) ] =
+        cond-false (leb n t) [] (cond (eqb (t + k) n) [ Close ] [ Write (n - (t + k)) ]) l1 in
+    let sp : closes (ack_trace n t (k ∷ ks)) ≡ closes (ack_acts n t k) + closes (ack_trace n (t + k) ks) =
+        closes-append (ack_acts n t k) (ack_trace n (t + k) ks) in
+    let fin : (t + k ≡ n) ⊎ (t + k < n) = omega in
+    elim fin [
+      inl full ↦
+        let c1 : closes (ack_acts n t k) ≡ 1 =
+            ap closes (a1 ∙ cond-true (eqb (t + k) n) [ Close ] [ Write (n - (t + k)) ] ((eqb-eq-true_iff (t + k) n).1 full)) in
+        let c2 : closes (ack_trace n (t + k) ks) ≡ 0 = ack_trace-done n (t + k) ks (omega) in
+        let e : eqb (t + (k + total ks)) n ≡ true = (eqb-eq-true_iff (t + (k + total ks)) n).1 (omega) in
+        let r : one_if (eqb (t + (k + total ks)) n) ≡ 1 = one_if-true (eqb (t + (k + total ks)) n) e in
+        let s : closes (ack_trace n t (k ∷ ks)) ≡ 1 = omega in
+        s ∙ sym r
+    | inr part ↦
+        let c1 : closes (ack_acts n t k) ≡ 0 =
+            ap closes (a1 ∙ cond-false (eqb (t + k) n) [ Close ] [ Write (n - (t + k)) ] ((eqb-eq-false_iff (t + k) n).1 (λ z. absurd (omega)))) in
+        let ih : closes (ack_trace n (t + k) ks) ≡ one_if (eqb (t + k + total ks) n) = ack_trace-closes n (t + k) ks part (omega) in
+        let j : t + k + total ks ≡ t + (k + total ks) = omega in
+        let s : closes (ack_trace n t (k ∷ ks)) ≡ closes (ack_trace n (t + k) ks) = omega in
+        s ∙ ih ∙ ap (λ v. one_if (eqb v n)) j ]
+
+-- **What an acknowledged queue sent.** The bytes acknowledged so far, t of q, then k more of
+-- what is queued, are the first t + k bytes of q; all of q once t = |q|.
+pub sent-grow : (q : List ℕ) (t k : ℕ) → take t q ++ take k (drop t q) ≡ take (t + k) q
+sent-grow q t k = sym (take-add t k q)
+
+pub sent-all : (q : List ℕ) (t : ℕ) → t ≡ length q → take t q ≡ q
+sent-all q t h = ap (λ j. take j q) h ∙ take-length q
+
+-- ---- Respond, then acknowledgements.
+
+respond-run-0 : (a d o : List ℕ) (m : Method) (r : Response)
+    → (server_step (server a d (SDispatched m) o) (SRespond r)).0 ≡ responding a d (respond_queue m r d) 0
+respond-run-0 a d o m r =
+    ap (λ R. R.0) (server-respond a d o m r) ∙ sym (responding-0 a d (respond_queue m r d) (respond_queue-pos m r d))
+
+-- **From `Dispatched m`, any queue o.** `Respond r` then acknowledgements ws within the queue
+-- q = `respond_queue m r d`: the server is the one with `total ws` bytes of q acknowledged, it
+-- emitted `Write |q|` then `ack_trace |q| 0 ws`, and among those actions exactly one `Close` if
+-- the acknowledgements cover q, none otherwise.
+pub server-respond-run : (a d o : List ℕ) (m : Method) (r : Response) (ws : List ℕ)
+    → total ws ≤ length (respond_queue m r d)
+    → (server_run (server a d (SDispatched m) o) (SRespond r ∷ sacks ws) ≡ responding a d (respond_queue m r d) (total ws))
+      × (server_trace (server a d (SDispatched m) o) (SRespond r ∷ sacks ws)
+           ≡ Write (length (respond_queue m r d)) ∷ ack_trace (length (respond_queue m r d)) 0 ws)
+      × (closes (server_trace (server a d (SDispatched m) o) (SRespond r ∷ sacks ws))
+           ≡ one_if (eqb (total ws) (length (respond_queue m r d))))
+server-respond-run a d o m r ws le =
+    let s0 = respond-run-0 a d o m r in
+    let acks = server-acks a d (respond_queue m r d) 0 ws (omega) in
+    let z : 0 + total ws ≡ total ws = omega in
+    let tr : server_trace (server a d (SDispatched m) o) (SRespond r ∷ sacks ws)
+             ≡ Write (length (respond_queue m r d)) ∷ ack_trace (length (respond_queue m r d)) 0 ws =
+        ap₂ (λ x y. x ++ y) (ap (λ R. R.1.actions) (server-respond a d o m r))
+          (ap (λ s. server_trace s (sacks ws)) s0 ∙ acks.1) in
+    let pos : 0 < length (respond_queue m r d) = respond_queue-pos m r d in
+    (ap (λ s. server_run s (sacks ws)) s0 ∙ acks.0 ∙ ap (responding a d (respond_queue m r d)) z,
+     tr,
+     ap closes tr ∙ ack_trace-closes (length (respond_queue m r d)) 0 ws pos (omega)
+       ∙ ap (λ v. one_if (eqb v (length (respond_queue m r d)))) z)
+
+-- **The server's whole exchange (I3, server side).** A new server fed, in any chunks cs, a stream
+-- that completes `req` (in n bytes) dispatches exactly `req` and waits in `Dispatched
+-- req.method` with nothing queued; then `Respond r` and acknowledgements ws within the queue
+-- q = `respond_queue req.method r date` (r's encoding for req's method, or E's 500) leave it with
+-- `total ws` bytes of q acknowledged, emitting `Write |q|` and `ack_trace |q| 0 ws`: one `Close`,
+-- and the server `Closed` with nothing queued, exactly when the acknowledgements cover q.
+pub server-exchange : (auth date : List ℕ) (cs : List (List ℕ)) (req : Request) (n : ℕ) (r : Response) (ws : List ℕ)
+    → parse_request auth (concat cs) ≡ ReqComplete req n
+    → total ws ≤ length (respond_queue req.method r date)
+    → (dispatched (feed_server (server_new auth date) [] cs).actions ≡ [ req ])
+      × ((feed_server (server_new auth date) [] cs).state ≡ server auth date (SDispatched req.method) [])
+      × (server_run (feed_server (server_new auth date) [] cs).state (SRespond r ∷ sacks ws)
+           ≡ responding auth date (respond_queue req.method r date) (total ws))
+      × (server_trace (feed_server (server_new auth date) [] cs).state (SRespond r ∷ sacks ws)
+           ≡ Write (length (respond_queue req.method r date)) ∷ ack_trace (length (respond_queue req.method r date)) 0 ws)
+      × (closes (server_trace (feed_server (server_new auth date) [] cs).state (SRespond r ∷ sacks ws))
+           ≡ one_if (eqb (total ws) (length (respond_queue req.method r date))))
+server-exchange auth date cs req n r ws h le =
+    let st : (feed_server (server_new auth date) [] cs).state ≡ server auth date (SDispatched req.method) [] =
+        (server-agree auth date cs).0 ∙ ap (server_state auth date (concat cs)) h in
+    let run = server-respond-run auth date [] req.method r ws le in
+    (server-dispatch-once auth date cs req n h,
+     st,
+     ap (λ s. server_run s (SRespond r ∷ sacks ws)) st ∙ run.0,
+     ap (λ s. server_trace s (SRespond r ∷ sacks ws)) st ∙ run.1,
+     ap (λ s. closes (server_trace s (SRespond r ∷ sacks ws))) st ∙ run.2)
