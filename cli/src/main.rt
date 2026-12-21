@@ -43,8 +43,10 @@
 //!   is `in=BYTES` (I3's adapter: the bytes presented and not consumed so far, then BYTES; the
 //!   unconsumed rest is kept), `raw=BYTES` (BYTES alone, the kept rest untouched), `eof`,
 //!   `w=N` (write completed), `respond=STATUS/REASON/FIELDS/BODY` (server),
-//!   `submit=METHOD/TARGET/FIELDS/BODY` (client), `out` (answers the output queue's bytes) or
-//!   `left` (answers the kept rest). A step's word is its consumed count, then `;` and each
+//!   `submit=METHOD/TARGET/FIELDS/BODY` (client), `out` (answers the output queue's bytes),
+//!   `left` (answers the kept rest) or `phase` (answers the engine's phase: `read`, `body`,
+//!   `dispatched`, `responding`, `failed` or `closed` for the server; `idle`, `read`, `body`,
+//!   `done`, `failed` or `closed` for the client). A step's word is its consumed count, then `;` and each
 //!   action: `need`, `write.N`, `close`, `fail.REASON`, `dispatch.METHOD.TARGET.FIELDS.BODY`,
 //!   `deliver.STATUS.REASON.FIELDS.BODY`; REASON is `refusal-CODE`, `broken-KIND`, `misuse` or
 //!   `unencodable`. `;overconsumed` follows a step that consumed more than it was presented.
@@ -586,7 +588,7 @@ mod parsing {
 /// The I3 engines: event runs and partitions.
 mod engines {
     use super::{form, parsing, text};
-    use http1_engine::{Action, Client, Reason, Server, Step};
+    use http1_engine::{Action, CPhase, Client, Reason, SPhase, Server, Step};
     use http1_types::{Field, Method, Request};
 
     /// I3's adapter: what was presented and not consumed, then the next chunk.
@@ -681,6 +683,30 @@ mod engines {
         }
     }
 
+    /// The server's phase, by name (`Server::phase`).
+    fn push_sphase(out: &mut Vec<u8>, p: &SPhase) {
+        match p {
+            SPhase::Read(_) => out.extend_from_slice(b"read"),
+            SPhase::Body(_, _, _, _, _) => out.extend_from_slice(b"body"),
+            SPhase::Dispatched(_) => out.extend_from_slice(b"dispatched"),
+            SPhase::Responding => out.extend_from_slice(b"responding"),
+            SPhase::Failed(_) => out.extend_from_slice(b"failed"),
+            SPhase::Closed => out.extend_from_slice(b"closed"),
+        }
+    }
+
+    /// The client's phase, by name (`Client::phase`).
+    fn push_cphase(out: &mut Vec<u8>, p: &CPhase) {
+        match p {
+            CPhase::Idle => out.extend_from_slice(b"idle"),
+            CPhase::Read(_, _) => out.extend_from_slice(b"read"),
+            CPhase::Body(_, _, _, _, _, _) => out.extend_from_slice(b"body"),
+            CPhase::Done => out.extend_from_slice(b"done"),
+            CPhase::Failed(_) => out.extend_from_slice(b"failed"),
+            CPhase::Closed => out.extend_from_slice(b"closed"),
+        }
+    }
+
     /// Runs the server through the events; None at a malformed event.
     pub fn server(auth: &[u8], date: &[u8], events: &[Vec<u8>]) -> Option<Vec<u8>> {
         let mut out = Vec::new();
@@ -704,6 +730,8 @@ mod engines {
                 push_step(&mut out, &st);
             } else if text::same(e, b"out") {
                 text::push_field(&mut out, s.output());
+            } else if text::same(e, b"phase") {
+                push_sphase(&mut out, s.phase());
             } else if text::same(e, b"left") {
                 text::push_field(&mut out, pending.as_slice());
             } else {
@@ -768,6 +796,8 @@ mod engines {
                 push_step(&mut out, &st);
             } else if text::same(e, b"out") {
                 text::push_field(&mut out, c.output());
+            } else if text::same(e, b"phase") {
+                push_cphase(&mut out, c.phase());
             } else if text::same(e, b"left") {
                 text::push_field(&mut out, pending.as_slice());
             } else {

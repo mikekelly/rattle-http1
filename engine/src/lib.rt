@@ -479,6 +479,15 @@ impl Server {
     {
         self.out.as_slice()
     }
+
+    /// The phase, read only: a proved projection of the state, so that an integrator can decide
+    /// its observations (dispatched, closed after its response) from E's own state, with the
+    /// theorems of `rfc9112theorems` (`Loop.antt`) giving their meaning.
+    pub fn phase(&self) -> &SPhase
+        ensures { result.now ≡ self.now.phase }
+    {
+        &self.phase
+    }
 }
 
 // ---- The client
@@ -703,5 +712,13 @@ impl Client {
         ensures { result.now ≡ self.now.out }
     {
         self.out.as_slice()
+    }
+
+    /// The phase, read only: a proved projection of the state (`Done` after a delivery; see
+    /// `rfc9112theorems`' `Loop.antt`).
+    pub fn phase(&self) -> &CPhase
+        ensures { result.now ≡ self.now.phase }
+    {
+        &self.phase
     }
 }

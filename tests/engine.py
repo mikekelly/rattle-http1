@@ -80,6 +80,15 @@ def main():
         ("server open: 254-byte host", f"server {hx(b'h' * 254 + b':1')} {d} eof", "unopened"),
         ("server open: date one byte short", f"server {a} {hx(DATE[:-1])} eof", "unopened"),
         ("server open: shortest authority", f"server {hx(b'a:1')} {d} eof", "0;close"),
+        # Server::phase, a projection of the state, in every phase.
+        ("server phase through an exchange",
+         f"{S} phase in={hx(G[:5])} phase in={hx(G[5:])} phase {R} phase w=10 phase w={N - 10} phase",
+         f"read 5;need read {disp.replace(str(len(G)), str(len(G) - 5), 1)} dispatched 0;write.{N} responding "
+         f"0;write.{N - 10} responding 0;close closed"),
+        ("server phase: body, then failed", f"{S} in={hx(POST[:-1])} phase eof phase",
+         f"{len(POST) - 1};need body 0;fail.broken-truncated;close failed"),
+        ("server phase: refused", f"{S} in={hx(BAD)} phase", f"{len(BAD)};fail.refusal-400;write.{len(E400)} failed"),
+        ("server phase: closed without a request", f"{S} eof phase", "0;close closed"),
     ]
     Q = request(b"GET", b"/", [(b"Connection", b"close")])
     QH = request(b"HEAD", b"/", [(b"Connection", b"close")])
@@ -118,6 +127,13 @@ def main():
         ("client open: no port", f"client {hx(b'example.test')} eof", "unopened"),
         ("client open: 253-byte host", f"client {hx(b'h' * 253 + b':443')} eof", "0;close"),
         ("client open: 254-byte host", f"client {hx(b'h' * 254 + b':443')} eof", "unopened"),
+        # Client::phase, a projection of the state, in every phase.
+        ("client phase through an exchange",
+         f"{C} phase {SUB} phase in={hx(OK[:7])} phase in={hx(OK[7:-1])} phase in={hx(OK[-1:])} phase",
+         f"idle 0;write.{len(Q)} read 7;need read {len(OK) - 8};need body "
+         f"1;deliver.200.4f4b.{fx([(b'Content-Length', b'5')])}.{hx(b'hello')};close done"),
+        ("client phase: failed", f"{C} {SUB} eof phase", f"0;write.{len(Q)} 0;fail.broken-truncated;close failed"),
+        ("client phase: closed", f"{C} eof phase", "0;close closed"),
     ]
     got = answers([line for _, line, _ in cases])
     for (label, line, want), g in zip(cases, got):
