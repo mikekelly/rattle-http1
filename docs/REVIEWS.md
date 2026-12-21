@@ -2,12 +2,17 @@
 
 Independent reviews of workstream E (rattle-http1), and what was done about each finding.
 
+Each review ran as a read-only session of the reviewer, Astra 6.3 (GPT-6.3); its question, event
+log and verdict are kept with the programme's review logs, outside this repository. Where a
+disposition below cites a section of the README, it means the README of that time: the claims
+table, the theorem list and "What is not claimed" are now in [CLAIMS.md](CLAIMS.md), and the build
+steps, hashes and test counts in [REPRODUCING.md](REPRODUCING.md).
+
 ## E-R1: Astra 6.3 (high), plan review of docs/PLAN.md revision 1
 
 **What was reviewed.** `rattle-http1@9eef202` (`docs/PLAN.md` revision 1), against rattle-http's
 frozen package (PROFILE revision 4, INTERFACES I3, WORKSTREAMS E, CONVENTIONS, THEOREM I-2) and
-Astra's programme review §9 and §3 I3. **The run:** `/home/ubuntu/code/rattle/logs/astra-http1-plan/`
-(`question.md`, `events.jsonl`, `verdict.md`), the read-only `codex exec` of CONVENTIONS.md, 20 Dec
+Astra's programme review §9 and §3 I3. **The run:** the read-only `codex exec` of CONVENTIONS.md, 20 Dec
 2026 15:25–15:30 UTC. Astra made no changes and ran no builds.
 
 **Verdict:** "Revise. Approve the architecture and the zero-consumption strategy, but correct the
@@ -58,8 +63,7 @@ at hand-off covers it.
 
 **What was reviewed.** `rattle-http1@f9e240f` (clean tree) against PROFILE revision 5, INTERFACES
 I3 with CR-1, WORKSTREAMS E, CONVENTIONS, THEOREM I-2, PLAN revision 2 and E-R1. **The run:**
-`/home/ubuntu/code/rattle/logs/astra-http1-conformance/` (`question.md`, `events.jsonl`,
-`verdict.md`), read-only `codex exec`, 20 Dec 17:36–17:40 UTC. Astra made no changes; it ran the
+read-only `codex exec`, 20 Dec 17:36–17:40 UTC. Astra made no changes; it ran the
 existing driver (five test files and 146 in-memory differential checks passed; loopback was
 blocked by its sandbox) and did not rerun AnTT.
 
@@ -90,8 +94,7 @@ results are sound on review." **Disposition:** every blocking item fixed and pro
 
 ## E-R2 re-review: Astra 6.3 (high), focused re-review of the dispositions at `3c13fa5`
 
-**The run:** `/home/ubuntu/code/rattle/logs/astra-http1-conformance-r2/` (`question.md`,
-`events.jsonl`, `verdict.md`), read-only `codex exec`, 20 Dec 18:31–18:35 UTC. Astra ran the
+**The run:** read-only `codex exec`, 20 Dec 18:31–18:35 UTC. Astra ran the
 existing driver's tests (all passed; loopback blocked by its sandbox) and no builds.
 
 **Verdict:** "Conformant with changes at `3c13fa5`. E-R2's four original blockers are resolved
@@ -107,18 +110,23 @@ sufficiently for F to proceed against the published contracts and theorems." No 
 | 6 | Claims and standards wording | **Fixed** (`8ef4dfb`): the cost row removed from the table (explained under "What is not claimed"); the partition row distinguishes EOF equality from the EOF rule's evidence; review attribution per review; the client's token-only coding grammar; GET/HEAD content at the sender; response Upgrade/Expect/Trailer; `error_response`'s date precondition documented (README, HANDOFF) |
 | Note | Two known-answer declarations repeat earlier equations | Recorded: 166 is a count of checked declarations, not of distinct cases |
 
-## CR-9: the final libraries review (Astra, `rattle/logs/astra-final-libraries/verdict.md`), findings 10 and 14
+## CR-9: the final libraries review (Astra), findings 10 and 14
 
 E was reopened for a documentation and script round under the orchestrator's CR-9 rulings.
 
 | # | Finding | Disposition |
 |---|---|---|
 | 10 | Two claims-table phrases (README rows on errors-never-dispatch and I-2, and the arbitrary-trace bullet) imply stronger trace guarantees than the theorems: arbitrary traces give **at most** one delivery; exactly one needs a successful encoding, admissible acknowledgements and a complete response feed; a failed server still emits `Write`/`Close` while draining its error response | **Fixed** in README: "nothing after a `Fail`" is now "no subsequent dispatch or delivery after a `Fail`", saying that a failed server may still emit `Write` and `Close` while it drains; the I-2 row states **at most one** delivery on any event list from `client_new` (`client-new-once`) and **exactly one** only under its conditions (successful `encode_request`, acknowledgements within the queue, Input chunks completing a response: `client-i2`, `client-i2-mixed-exact`); the arbitrary-trace bullet and the theorem list say the same. No theorem changed. |
-| 14 | Reproduction and status records stale: `tools/b`'s lock path, the reproduction commands, HANDOFF's CR-1/CR-4 status, historical against final hashes | **Fixed**: `tools/b` calls the sibling-relative `../rattle-http/tools/slice-lock` (no `/home/ubuntu` path; `SLICE=…` picks the slice; the fd-9 workaround is gone since F-CR4); the README's "Building and testing" lists the three sibling checkouts, the compiler check, the `user.bazelrc` to create, and the full commands, including the known answers' regeneration check (`git diff --exit-code`); HANDOFF records CR-1 and CR-4 as approved (no change request open) and every removed worktree; the README separates the final-pin driver hash from three historical ones, by revision; REVIEWS E-R2 S6 and the re-review's item 5 record CR-4. |
+| 14 | Reproduction and status records stale: `tools/b`'s lock path, the reproduction commands, HANDOFF's CR-1/CR-4 status, historical against final hashes | **Fixed**: `tools/b` calls the sibling-relative `../rattle-http/tools/slice-lock` (no absolute path; an environment variable picks the CPU set; the fd-9 workaround is gone since F-CR4); the README's "Building and testing" lists the three sibling checkouts, the compiler check, the `user.bazelrc` to create, and the full commands, including the known answers' regeneration check (`git diff --exit-code`); HANDOFF records CR-1 and CR-4 as approved (no change request open) and every removed worktree; the README separates the final-pin driver hash from three historical ones, by revision; REVIEWS E-R2 S6 and the re-review's item 5 record CR-4. |
 
 **Rebuild.** These changes touch no build input. The build was rerun with the new `tools/b` on
-slice 8-15 (the slice C shares), 20 Dec 22:23–22:49 UTC: `SLICE=8-15 tools/b build //...` exit 0
-(Rattle's own libraries were rechecked, since the slice changed the actions' environment); the
+another CPU set, 20 Dec 22:23–22:49 UTC: `tools/b build //...` exit 0
+(Rattle's own libraries were rechecked, since the CPU set changed the actions' environment); the
 driver's SHA-256 is unchanged, `fa092195c4c65910d6105080df20e148584ed5af82e18cb33cff3f5b6ca1cd30`;
 `python3 -I tests/run_all.py` 7 of 7 files pass; `python3 -I tools/kats.py` regenerates the
 known answers unchanged.
+
+**Since CR-9 (publication).** The README became a landing page: its claims went to
+[CLAIMS.md](CLAIMS.md) and its build steps, hashes and test counts to
+[REPRODUCING.md](REPRODUCING.md), unchanged in substance. `tools/b` no longer needs rattle-http:
+it runs `bazel` directly unless `RATTLE_CPUS` is set. No build input changed.

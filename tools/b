@@ -1,24 +1,23 @@
 #!/usr/bin/env bash
-# tools/b ARGS...: `bazel ARGS` through rattle-http's slice lock, with quiet output (errors,
-# open goals and the full log's path).
+# tools/b ARGS...: `bazel ARGS` with quiet output (errors, open goals and the full log's path).
+# An optional helper; plain `bazel` gives the same verdict.
 #
-# The lock is rattle-http's `tools/slice-lock` (CONVENTIONS.md, "Host rules"), found in the
-# sibling checkout `../rattle-http` next to this repository; it runs Bazel at nice 19 on one
-# 8-core slice, holding that slice's lock, and closes the lock's descriptor for the command (CR-1,
-# F-CR4), so a Bazel server never keeps the slice. The slice is 16-23 unless SLICE says otherwise
-# (`SLICE=8-15 tools/b build //...`). A Bazel server keeps the CPU affinity of the client that
-# started it: run `bazel shutdown` before building on another slice.
+# If RATTLE_CPUS is set (a `taskset` CPU list, such as `0-3`) and the sibling checkout
+# `../rattle-http` has `tools/slice-lock`, Bazel runs through
+# `../rattle-http/tools/slice-lock "$RATTLE_CPUS" -- bazel ARGS`, which pins it to those CPUs at
+# low priority under an exclusive lock. A Bazel server keeps the CPU affinity of the client that
+# started it: run `bazel shutdown` before changing RATTLE_CPUS. If RATTLE_CPUS is unset, or there
+# is no such file, Bazel runs directly.
 set -uo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$root"
-slice="${SLICE:-16-23}"
 lock="$root/../rattle-http/tools/slice-lock"
-if [ ! -x "$lock" ]; then
-  echo "tools/b: no slice-lock at $lock (check out rattle-http next to this repository)" >&2
-  exit 2
+log="$(mktemp "${TMPDIR:-/tmp}/rattle-http1-b.XXXXXX")"
+if [ -n "${RATTLE_CPUS:-}" ] && [ -x "$lock" ]; then
+  "$lock" "$RATTLE_CPUS" -- bazel "$@" >"$log" 2>&1
+else
+  bazel "$@" >"$log" 2>&1
 fi
-log="${TMPDIR:-/tmp}/rattle-http1-b.$$.log"
-"$lock" "$slice" -- bazel "$@" >"$log" 2>&1
 status=$?
 grep -E "^(error|warning: unused)|^ *--> |^    goal|^ERROR|^slice-lock" "$log" | grep -v "Use --sandbox_debug" | awk "!seen[\$0]++" | head -"${B_LINES:-60}"
 echo "exit $status (log $log)"

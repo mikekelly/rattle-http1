@@ -1,11 +1,11 @@
 # Handoff (workstream E, HTTP/1.1)
 
-**Reproduce the last result** (from this repository's root, on the shared host; the sibling
-checkouts and `user.bazelrc` that this needs are in the README's "Building and testing"):
+**Reproduce the last result** (from this repository's root; what a checkout needs is in
+[REPRODUCING.md](REPRODUCING.md)):
 
 ```sh
-tools/b build //...                    # exit 0: every crate, 166 known answers, the theorems, the driver verdict
-sha256sum bazel-bin/cli/http1cli       # fa092195c4c65910d6105080df20e148584ed5af82e18cb33cff3f5b6ca1cd30 (the final pin; README lists the historical hashes)
+bazel build //...                      # exit 0: every crate, 166 known answers, the theorems, the driver verdict
+sha256sum bazel-bin/cli/http1cli       # fa092195c4c65910d6105080df20e148584ed5af82e18cb33cff3f5b6ca1cd30 (the final pin; REPRODUCING.md lists the historical hashes)
 python3 -I tests/run_all.py            # 7 of 7 test files pass
 ```
 
@@ -25,9 +25,11 @@ standard reason phrase (44 bytes without CRLF).
 
 **Next smallest useful claim.** F's adapter loop with a contract that its sequence of `input`
 calls is the twin's `feed` (`feed_mixed` on the client), which mechanises the one paper step in
-the README's partition row; the `*-step-agree` lemmas are its loop invariant.
+the partition row of the [claims table](CLAIMS.md#claims-table); the `*-step-agree` lemmas are its loop invariant.
 
-**For F.** Import the theorems as `Rattle.rfc9112theorems.specs.Lemmas.<File>` (Bazel target
+## For integrators
+
+**For F** (the integration, in rattle-cat). Import the theorems as `Rattle.rfc9112theorems.specs.Lemmas.<File>` (Bazel target
 `@rattle_http1//rfc9112/theorems:rfc9112theorems`, public). Open a server with
 `Server::open(auth, date)`: `auth` is `host ":" port` built from the `DnsName` (≤ 253) and port, `date` the IMF-fixdate at connection start. While reading, the engine consumes
 every presented byte up to the end of the message; after `Dispatch`/`Deliver` the unconsumed
@@ -43,7 +45,8 @@ framing and evidence. Do not send content in a GET or HEAD. Call `error_response
 date that `Server::open` accepted (or leave it to the engine). Drain the request (acknowledge all of it) before relying on a delivery as proof
 that it was sent: an early response discards unsent request bytes (`Mixed.antt`).
 
-**Output bases.** One: this checkout's (`~/.cache/bazel/_bazel_ubuntu/e905c7e853cbc196c16c61d9e41293e7`,
-about 7.6 GB), kept until the orchestrator confirms verification. Every worker worktree
-(`../rattle-http1-w1`, `-w7`, `-w8`, `-plants`) was expunged and removed. Expunge this base
-(`bazel clean --expunge`) when E is handed over.
+## Worktrees and build outputs
+
+Every worker worktree used while E was built was expunged and removed. Nothing outside this
+repository and its sibling Rattle checkout is needed to resume; `bazel clean --expunge` removes
+this checkout's output base.

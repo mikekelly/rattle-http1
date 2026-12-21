@@ -6,15 +6,15 @@ the client's Transfer-Encoding classification, 205, the outgoing field rules, da
 authority bound. Workstream E of the rattle-cat / rattle-http programme: the bounded
 HTTP/1.1 request and response profile of `rattle-http/docs/PROFILE.md` (revision 4), as an AnTT
 twin, proved Rattle parsers and serializers, and the client and server I3 engines
-(`rattle-http/docs/INTERFACES.md` I3). Repository `~/code/rattle-http1`, Bazel module
+(`rattle-http/docs/INTERFACES.md` I3). Repository `rattle-http1`, Bazel module
 `rattle_http1`, MIT (Mike Kelly 2026), layout and house style of `rattle-tls`.
 
-Inputs: `rattle-http-plan.md` ("HTTP implementation notes", "Freeze a small profile before
+Inputs: the programme's planning notes ("HTTP implementation notes", "Freeze a small profile before
 coding", "Proof order and source map" steps 1–3, the HTTP library map); Astra's programme review
-(`rattle/logs/astra-http-plan/verdict.md` §9, §10, §3 I3); the frozen Wave 0 package
+(its verdict, §9, §10, §3 I3); the frozen Wave 0 package
 (PROFILE rev. 4, INTERFACES rev. 3 + W0-D2-1, THEOREM, CONVENTIONS, MANIFEST, WORKSTREAMS "E",
-DECISIONS); RFC 9110 and RFC 9112. Nothing in this plan is claimed as built: the README's claims
-table is the record of what is.
+DECISIONS); RFC 9110 and RFC 9112. Nothing in this plan is claimed as built: the claims
+table (`docs/CLAIMS.md`) is the record of what is.
 
 **Scope cuts (frozen by PROFILE, restated).** Origin-form only; GET, HEAD, POST; no chunked
 coding, trailers, `Expect`, `Upgrade`, persistence or pipelining; one request per connection and
@@ -32,8 +32,8 @@ clocks or entropy in any crate here (the adapter is F's). No layer algebra (Astr
 | `http1cli` (`//cli`) | proved whole program | the test driver; its verdict links the libraries |
 
 Rattle 3237c1496 by `local_path_override(path = "../rattle/rattle")` (compiler SHA-256
-`f33002fb…`); no other module dependency. Every Bazel command runs as
-`rattle-http/tools/slice-lock 16-23 -- bazel …`; one output base for the main checkout, at most
+`f33002fb…`); no other module dependency. Every Bazel command runs through
+rattle-http's `tools/slice-lock` (one build at a time on a fixed set of CPUs); one output base for the main checkout, at most
 one more for a worker worktree, expunged at handoff.
 
 **Configuration.** `Server::new(auth, date)` and `Client::new(auth)` take the authority bytes
@@ -333,7 +333,7 @@ undetected mutations are recorded as Open.
 ## 10. Delegation
 
 Senior workers (Opus 5.5, high effort), role Implementing, reporting to this lead; builds through
-the same slice lock. W1: `http1_wire` (scans, head, parse_request, parse_response) against the
+the same lock. W1: `http1_wire` (scans, head, parse_request, parse_response) against the
 frozen twin. W2: the fixture table, Python tests and differential harness, then the driver
 protocol. The lead keeps the twin, the lemmas, the engines and the plants.
 

@@ -2,7 +2,7 @@
 prints a summary; exits non-zero if any fails.
 
 Run: python3 -I tests/run_all.py (from the repository root), after
-`tools/b build //cli:http1cli`. $HTTP1CLI names another driver binary."""
+`bazel build //cli:http1cli`. $HTTP1CLI names another driver binary."""
 
 import hashlib
 import os

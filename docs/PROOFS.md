@@ -1,5 +1,8 @@
 # Planted bugs (E, HTTP/1.1)
 
+`tools/b ARGS` in the commands below is `bazel ARGS` with quiet output
+([REPRODUCING.md](REPRODUCING.md#build-and-test)).
+
 CONVENTIONS.md, "Twins, mutation and planted bugs": each bug below was planted as an exact patch,
 one at a time, in a disposable worktree of this repository at `main` `b410392`, then built,
 recorded and restored (`git checkout -- <file>`, tree clean before the next plant). No plant was
@@ -278,8 +281,8 @@ orchestrator before E is closed, because the campaign above was not rerun after 
 **How.** A disposable worktree of `05737e9`; a green baseline first (`bazel build -k
 //rfc9112/kats:rfc9112kats //rfc9112/theorems:rfc9112theorems //engine:http1_engine
 //fields:http1_fields`, exit 0); then each plant as an exact patch on `rfc9112/specs/` (every
-`old` text occurring exactly once; listed below), the same build through `rattle-http/tools/slice-lock
-16-23`, each refusal mapped from the build log's locations to its declaration, and the specs
+`old` text occurring exactly once; listed below), the same build through rattle-http's
+`tools/slice-lock`, each refusal mapped from the build log's locations to its declaration, and the specs
 restored (`git checkout -- rfc9112/specs`, tree clean) before the next. Each build took 11–22 s.
 The patches are the ones of the tables above, re-expressed against the current twin text: T2
 adds its `dup_next` helper; T9 and X18 edit `te_ok`, which only the request side uses since E-R2
