@@ -1,0 +1,391 @@
+-- The adapter's loop, packaged for the integrator (HANDOFF "Next smallest useful claim"; CLAIMS
+-- "The paper step"; rattle-cat HANDOFF obligation 8). An adapter holds E's engine h, the stream x
+-- of bytes it has admitted to h and the bytes p of x that h has not consumed, and only ever calls
+-- `input(p ++ c)`, keeping `drop consumed (p ++ c)` as the new p. The invariants below are what
+-- such an adapter keeps; the lemmas are one per call, plus what the invariant means (the twin's
+-- `feed` and `feed_mixed` over the admitted chunks: the paper step, mechanised) and what a
+-- step's Dispatch, Deliver, phase and queue say under it.
+--
+-- Each step lemma takes the step as an equation `(h', st) ≡ server_step h ev` (or
+-- `client_step`), which is exactly the `ensures` of E's engine methods, `(self.new, result) ≡
+-- eng.server_step self.old (eng.SInput buf.now)`; so the adapter's loop invariant is one
+-- application of one lemma per call.
+--
+--   * read (server): `server_reads`, from `server_open`/`server_new` (`server-reads-open`), kept by
+--     Input (`server-reads-input`), meaning `feed_server` (`server-reads-feed`); a step that
+--     dispatches q has completed q and left the server `Dispatched q.method` with nothing queued
+--     (`server-reads-dispatch`); a `Dispatched` phase means the stream completed a request
+--     (`server-reads-dispatched`);
+--   * write (server): `server_writes`, from `Respond` in `Dispatched` (`server-writes-respond`),
+--     kept by acknowledgements within the queue (`server-writes-ack`); a `Closed` phase means the
+--     whole of `respond_queue` was acknowledged (`server-writes-closed`);
+--   * client: `client_reads`, from a successful submit (`client-reads-submit`), kept by Input
+--     (`client-reads-input`) and by acknowledgements within the queue (`client-reads-ack`),
+--     meaning `feed_mixed` (`client-reads-feed_mixed`); a step that delivers q has completed q,
+--     and discarded exactly the unacknowledged rest of the request (`client-reads-deliver`), which
+--     is nothing when the request was fully acknowledged (`client-reads-drained`); a `Done` phase
+--     means the stream completed a response (`client-reads-done`).
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Some, [], cond, drop, eqb, false, leb, length, take, true, ℕ,
+    ◌+◌, ◌-◌, ◌++◌, ◌∷◌, ◌<◌, ◌≤◌, ◌≡◌, ◌⊎◌, inl, inr
+from native.Bool use leb-eq-false_iff, leb-eq-true_iff
+from native.List use drop-drop, drop-length, length-drop, take-length
+from std.Bool use false≢true
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌
+from Rattle.rfc9112.specs.Bytes use OUTPUT_MAX
+from Rattle.rfc9112.specs.Message use
+    Method, ReqComplete, ReqIncomplete, ReqOutcome, ReqTruncated, Refused, Request, RespComplete, RespFailed,
+    RespIncomplete, RespOutcome, Response, parse_request, parse_response
+from Rattle.rfc9112.specs.Encode use encode_request, serialize_request
+from Rattle.rfc9112.specs.Engine use
+    Action, CBody, CClosed, CDone, CFailed, CIdle, CInput, CPhase, CRead, CSubmit, CWritten, Client, SClosed, SDispatched, SInput, SPhase,
+    SBody, SFailed, SRead, SRespond, SResponding, SWritten, Server, Step, Write, client, client_new, client_open, client_step,
+    feed_server, server, server_new, server_open, server_step, step
+from Rattle.rfc9112theorems.specs.Lemmas.Defs use acts_of, concat, decided, resp_decided
+from Rattle.rfc9112theorems.specs.Lemmas.Stability use bool-cases, request-stable, response-stable
+from Rattle.rfc9112theorems.specs.Lemmas.Suffix use request-complete-prefix, response-complete-prefix
+from Rattle.rfc9112theorems.specs.Lemmas.Agree use
+    StepP, cons_of, parse-not-trunc, server-agree, server-step-agree, server_acts, server_after, server_state
+from Rattle.rfc9112theorems.specs.Lemmas.AgreeClient use
+    CStepP, ccons_of, client-step-agree, client_acts, client_after, client_state
+from Rattle.rfc9112theorems.specs.Lemmas.NoDispatch use
+    delivered, delivered-acts_of, delivered-client_acts, dispatched, dispatched-acts_of, dispatched-server_acts,
+    head_or, outcome_deliver, outcome_dispatch, tail_of
+from Rattle.rfc9112theorems.specs.Lemmas.Events use
+    clive, cpre-form, delivered-append, dispatched-append, live, pre-live
+from Rattle.rfc9112theorems.specs.Lemmas.Association use client-submit, encode-request-ok, nil-cons, only-o
+from Rattle.rfc9112theorems.specs.Lemmas.Idle use cond-false
+from Rattle.rfc9112theorems.specs.Lemmas.Mixed use Ev, acked, chunks, client-ack-after, client-mixed, feed_mixed
+from Rattle.rfc9112theorems.specs.Lemmas.Open use client-open-new, server-open-new
+from Rattle.rfc9112theorems.specs.Lemmas.Respond use
+    ack_acts, respond_queue, respond_queue-pos, responding, responding-0, server-ack-step, server-respond
+
+-- ---- Discriminating phases.
+
+abbrev pub is_closed : SPhase → Bool
+is_closed (SRead _) = false
+is_closed (SBody _ _ _ _ _) = false
+is_closed (SDispatched _) = false
+is_closed SResponding = false
+is_closed (SFailed _) = false
+is_closed SClosed = true
+
+abbrev pub dispatched_method : Method → SPhase → Method
+dispatched_method d (SDispatched m) = m
+dispatched_method d (SRead _) = d
+dispatched_method d (SBody _ _ _ _ _) = d
+dispatched_method d SResponding = d
+dispatched_method d (SFailed _) = d
+dispatched_method d SClosed = d
+
+abbrev pub is_disp : SPhase → Bool
+is_disp (SRead _) = false
+is_disp (SBody _ _ _ _ _) = false
+is_disp (SDispatched _) = true
+is_disp SResponding = false
+is_disp (SFailed _) = false
+is_disp SClosed = false
+
+abbrev pub is_done : CPhase → Bool
+is_done CIdle = false
+is_done (CRead _ _) = false
+is_done (CBody _ _ _ _ _ _) = false
+is_done CDone = true
+is_done (CFailed _) = false
+is_done CClosed = false
+
+-- ---- The server's read loop.
+
+-- **The invariant.** E's server h is the state that the admitted stream x determines, and p is
+-- x after the bytes that x determines h consumes.
+abbrev pub server_reads : List ℕ → List ℕ → Server → List ℕ → List ℕ → Type 0
+server_reads auth date h x p = (h ≡ server_after auth date x) × (p ≡ drop (cons_of auth x) x)
+
+pub server-reads-new : (auth date : List ℕ) → server_reads auth date (server_new auth date) [] []
+server-reads-new auth date = (refl, refl)
+
+pub server-reads-open : (auth date : List ℕ) (h : Server) → server_open auth date ≡ Some h → server_reads auth date h [] []
+server-reads-open auth date h o =
+    subst (λ s. server_reads auth date s [] []) (server-open-new auth date h o) (server-reads-new auth date)
+
+-- **One Input.** Presenting p ++ c keeps the invariant for x ++ c and the unconsumed rest, with
+-- the consumption and the actions (NeedInput aside) that x ++ c determines.
+pub server-reads-input : (auth date : List ℕ) (h : Server) (x p c : List ℕ) (h' : Server) (st : Step)
+    → server_reads auth date h x p → (h', st) ≡ server_step h (SInput (p ++ c))
+    → server_reads auth date h' (x ++ c) (drop st.consumed (p ++ c))
+      × (cons_of auth x + st.consumed ≡ cons_of auth (x ++ c))
+      × (server_acts date (parse_request auth x) ++ acts_of st.actions ≡ server_acts date (parse_request auth (x ++ c)))
+server-reads-input auth date h x p c h' st inv e =
+    let E : (h', st) ≡ server_step (server_after auth date x) (SInput (drop (cons_of auth x) x ++ c)) =
+        e ∙ ap₂ (λ s q. server_step s (SInput (q ++ c))) inv.0 inv.1 in
+    let g = subst (StepP auth date x (parse_request auth x) c (drop (cons_of auth x) x ++ c)) (sym E)
+              (server-step-agree auth date x c) in
+    ((g.0, ap (λ w. drop st.consumed w) (ap (λ q. q ++ c) inv.1) ∙ g.3), g.1, g.2)
+
+-- **The paper step, mechanised (server).** Under the invariant, for every cutting cs of x (the
+-- chunks the adapter admitted, in particular), h and p are what the twin's `feed_server` from a
+-- new server leaves; so every theorem about `feed_server` applies to the adapter's run.
+pub server-reads-feed : (auth date : List ℕ) (h : Server) (x p : List ℕ) → server_reads auth date h x p
+    → (cs : List (List ℕ)) → concat cs ≡ x
+    → (h ≡ (feed_server (server_new auth date) [] cs).state) × (p ≡ (feed_server (server_new auth date) [] cs).left)
+server-reads-feed auth date h x p inv cs e =
+    let g = server-agree auth date cs in
+    (inv.0 ∙ ap (server_after auth date) (sym e) ∙ sym g.0,
+     inv.1 ∙ ap (λ w. drop (cons_of auth w) w) (sym e) ∙ sym (g.3 ∙ ap (λ k. drop k (concat cs)) g.2))
+
+-- An outcome that dispatches before a further dispatch must have been undecided.
+undecided-r : (auth x c : List ℕ) (o : ReqOutcome) → parse_request auth x ≡ o → (q : Request) (qs : List Request)
+    → outcome_dispatch o ++ (q ∷ qs) ≡ outcome_dispatch (parse_request auth (x ++ c)) → o ≡ ReqIncomplete
+undecided-r auth x c ReqIncomplete e q qs d = refl
+undecided-r auth x c (ReqComplete r n) e q qs d =
+    let s : parse_request auth (x ++ c) ≡ ReqComplete r n = request-stable auth x c (ap decided e) ∙ e in
+    let d2 : r ∷ (q ∷ qs) ≡ [ r ] = d ∙ ap outcome_dispatch s in
+    let k : suc (suc (length qs)) ≡ 1 = ap length d2 in
+    absurd omega
+undecided-r auth x c (Refused cd hp) e q qs d =
+    let s : parse_request auth (x ++ c) ≡ Refused cd hp = request-stable auth x c (ap decided e) ∙ e in
+    let d2 : q ∷ qs ≡ [] = d ∙ ap outcome_dispatch s in
+    absurd (nil-cons (sym d2))
+undecided-r auth x c ReqTruncated e q qs d = absurd (parse-not-trunc auth x e)
+
+pub dispatch-only : (o : ReqOutcome) (q : Request) (qs : List Request) → outcome_dispatch o ≡ q ∷ qs
+    → ((n : ℕ) × (o ≡ ReqComplete q n)) × (qs ≡ [])
+dispatch-only (ReqComplete r n) q qs h = ((n, ap (λ w. ReqComplete w n) (ap (head_or r) h)), sym (ap tail_of h))
+dispatch-only ReqIncomplete q qs h = absurd (nil-cons h)
+dispatch-only (Refused c hp) q qs h = absurd (nil-cons h)
+dispatch-only ReqTruncated q qs h = absurd (nil-cons h)
+
+-- **A step that dispatches.** Under the invariant, an Input step that dispatches q dispatches
+-- nothing else; the stream was undecided before it, and x ++ c completes exactly q in some n
+-- bytes, which alone complete it; the server is then `Dispatched q.method` with nothing queued.
+pub server-reads-dispatch : (auth date : List ℕ) (h : Server) (x p c : List ℕ) (h' : Server) (st : Step)
+    (q : Request) (qs : List Request)
+    → server_reads auth date h x p → (h', st) ≡ server_step h (SInput (p ++ c)) → dispatched st.actions ≡ q ∷ qs
+    → (qs ≡ []) × (parse_request auth x ≡ ReqIncomplete)
+      × ((n : ℕ) × (parse_request auth (x ++ c) ≡ ReqComplete q n) × (parse_request auth (take n (x ++ c)) ≡ ReqComplete q n))
+      × (h' ≡ server auth date (SDispatched q.method) [])
+server-reads-dispatch auth date h x p c h' st q qs inv e d =
+    let g = server-reads-input auth date h x p c h' st inv e in
+    let D : outcome_dispatch (parse_request auth x) ++ (q ∷ qs) ≡ outcome_dispatch (parse_request auth (x ++ c)) =
+        ap (λ w. outcome_dispatch (parse_request auth x) ++ w) (sym d ∙ sym (dispatched-acts_of st.actions))
+          ∙ ap (λ w. w ++ dispatched (acts_of st.actions)) (sym (dispatched-server_acts date (parse_request auth x)))
+          ∙ sym (dispatched-append (server_acts date (parse_request auth x)) (acts_of st.actions))
+          ∙ ap dispatched g.2
+          ∙ dispatched-server_acts date (parse_request auth (x ++ c)) in
+    let u : parse_request auth x ≡ ReqIncomplete = undecided-r auth x c (parse_request auth x) refl q qs D in
+    let D1 : q ∷ qs ≡ outcome_dispatch (parse_request auth (x ++ c)) =
+        ap (λ o. outcome_dispatch o ++ (q ∷ qs)) (sym u) ∙ D in
+    let o = dispatch-only (parse_request auth (x ++ c)) q qs (sym D1) in
+    let pc : parse_request auth (x ++ c) ≡ ReqComplete q o.0.0 = o.0.1 in
+    (o.1, u, (o.0.0, pc, request-complete-prefix auth (x ++ c) q o.0.0 pc),
+     g.0.0 ∙ ap (server_state auth date (x ++ c)) pc)
+
+dispatched-o : (auth date x : List ℕ) (m : Method) (o : ReqOutcome) → parse_request auth x ≡ o
+    → (server_after auth date x).phase ≡ SDispatched m
+    → (q : Request) × (n : ℕ) × (parse_request auth x ≡ ReqComplete q n) × (q.method ≡ m)
+dispatched-o auth date x m (ReqComplete q n) e hp =
+    let ph : SDispatched q.method ≡ SDispatched m = sym (ap (λ o. (server_state auth date x o).phase) e) ∙ hp in
+    (q, n, e, ap (dispatched_method m) ph)
+dispatched-o auth date x m (Refused c hp0) e hp =
+    absurd (false≢true (sym (ap (λ o. is_disp (server_state auth date x o).phase) e) ∙ ap is_disp hp))
+dispatched-o auth date x m ReqIncomplete e hp =
+    absurd (false≢true (sym (ap live hp) ∙ pre-live auth date x e))
+dispatched-o auth date x m ReqTruncated e hp = absurd (parse-not-trunc auth x e)
+
+-- **A dispatched server.** Under the invariant, a server whose phase is `Dispatched m` has read a
+-- stream that completes a request q of method m; it is `Dispatched m` with nothing queued.
+pub server-reads-dispatched : (auth date : List ℕ) (h : Server) (x p : List ℕ) (m : Method)
+    → server_reads auth date h x p → h.phase ≡ SDispatched m
+    → (q : Request) × (n : ℕ) × (parse_request auth x ≡ ReqComplete q n) × (q.method ≡ m)
+        × (h ≡ server auth date (SDispatched m) [])
+server-reads-dispatched auth date h x p m inv hp =
+    let k = dispatched-o auth date x m (parse_request auth x) refl (sym (ap (λ s. s.phase) inv.0) ∙ hp) in
+    (k.0, k.1, k.2, k.3,
+     inv.0 ∙ ap (server_state auth date x) k.2 ∙ ap (λ w. server auth date (SDispatched w) []) k.3)
+
+-- ---- The server's write loop.
+
+-- **The invariant.** After `Respond r` to a request of method m, with t bytes of the queue
+-- acknowledged: E's server is `responding` with t bytes of q = `respond_queue m r date` sent.
+abbrev pub server_writes : List ℕ → List ℕ → Method → Response → Server → ℕ → Type 0
+server_writes auth date m r h t = (h ≡ responding auth date (respond_queue m r date) t) × (t ≤ length (respond_queue m r date))
+
+pub server-writes-respond : (auth date o : List ℕ) (m : Method) (r : Response) (h h' : Server) (st : Step)
+    → h ≡ server auth date (SDispatched m) o → (h', st) ≡ server_step h (SRespond r)
+    → server_writes auth date m r h' 0 × (st ≡ step 0 [ Write (length (respond_queue m r date)) ])
+server-writes-respond auth date o m r h h' st hd e =
+    let E : (h', st) ≡ (server auth date SResponding (respond_queue m r date), step 0 [ Write (length (respond_queue m r date)) ]) =
+        e ∙ ap (λ s. server_step s (SRespond r)) hd ∙ server-respond auth date o m r in
+    let pos = respond_queue-pos m r date in
+    ((ap (λ R. R.0) E ∙ sym (responding-0 auth date (respond_queue m r date) pos), omega), ap (λ R. R.1) E)
+
+-- **One acknowledgement within the queue.** k more bytes, with t + k ≤ |q|: the invariant for
+-- t + k, and the step emits `ack_acts |q| t k` (Close exactly when these k complete q).
+pub server-writes-ack : (auth date : List ℕ) (m : Method) (r : Response) (h h' : Server) (st : Step) (t k : ℕ)
+    → server_writes auth date m r h t → t + k ≤ length (respond_queue m r date) → (h', st) ≡ server_step h (SWritten k)
+    → server_writes auth date m r h' (t + k) × (st ≡ step 0 (ack_acts (length (respond_queue m r date)) t k))
+server-writes-ack auth date m r h h' st t k inv le e =
+    let E = e ∙ ap (λ s. server_step s (SWritten k)) inv.0 ∙ server-ack-step auth date (respond_queue m r date) t k le in
+    ((ap (λ R. R.0) E, le), ap (λ R. R.1) E)
+
+-- **A closed server.** Under the invariant, a `Closed` server has had the whole queue
+-- acknowledged: the bytes sent, `take t q`, are q (`sent-all`).
+pub server-writes-closed : (auth date : List ℕ) (m : Method) (r : Response) (h : Server) (t : ℕ)
+    → server_writes auth date m r h t → h.phase ≡ SClosed → t ≡ length (respond_queue m r date)
+server-writes-closed auth date m r h t inv hp =
+    elim (bool-cases (leb (length (respond_queue m r date)) t)) [
+      inl l ↦ let a : length (respond_queue m r date) ≤ t = (leb-eq-true_iff (length (respond_queue m r date)) t).0 l in
+              let b = inv.1 in omega
+    | inr l ↦
+        let s0 : h ≡ server auth date SResponding (drop t (respond_queue m r date)) =
+            inv.0 ∙ cond-false (leb (length (respond_queue m r date)) t) (server auth date SClosed [])
+                      (server auth date SResponding (drop t (respond_queue m r date))) l in
+        absurd (false≢true (sym (ap (λ s. is_closed s.phase) s0) ∙ ap is_closed hp)) ]
+
+-- ---- The client.
+
+-- **The invariant.** E's client, after submitting a request whose encoding is b, with a bytes of
+-- b acknowledged and the response stream x admitted: the state that x determines with the rest
+-- of b queued, p the unconsumed rest of x, and a within b.
+abbrev pub client_reads : List ℕ → Method → List ℕ → ℕ → Client → List ℕ → List ℕ → Type 0
+client_reads auth m b a h x p =
+    (h ≡ client_after auth m (drop a b) x) × (p ≡ drop (ccons_of m x) x) × (a ≤ length b)
+
+-- **The submit.** A new client's successful submit of r, encoded as b, starts the invariant
+-- with nothing acknowledged or admitted; b is r's serialization, queued, and announced.
+pub client-reads-submit : (auth : List ℕ) (r : Request) (b : List ℕ) (h : Client) (st : Step)
+    → encode_request auth r OUTPUT_MAX ≡ Ok b → (h, st) ≡ client_step (client_new auth) (CSubmit r)
+    → client_reads auth r.method b 0 h [] [] × (st ≡ step 0 [ Write (length b) ]) × (b ≡ serialize_request r) × (h.out ≡ b)
+client-reads-submit auth r b h st enc e =
+    let E = e ∙ client-submit auth r b enc in
+    let h0 : h ≡ client auth (CRead r.method []) b = ap (λ R. R.0) E in
+    ((h0, refl, omega), ap (λ R. R.1) E, (encode-request-ok auth r OUTPUT_MAX b enc).0, ap (λ c. c.out) h0)
+
+pub client-reads-open-submit : (auth : List ℕ) (c : Client) (r : Request) (b : List ℕ) (h : Client) (st : Step)
+    → client_open auth ≡ Some c → encode_request auth r OUTPUT_MAX ≡ Ok b → (h, st) ≡ client_step c (CSubmit r)
+    → client_reads auth r.method b 0 h [] [] × (st ≡ step 0 [ Write (length b) ]) × (b ≡ serialize_request r) × (h.out ≡ b)
+client-reads-open-submit auth c r b h st o enc e =
+    client-reads-submit auth r b h st enc (e ∙ ap (λ k. client_step k (CSubmit r)) (sym (client-open-new auth c o)))
+
+-- **One Input (client).**
+pub client-reads-input : (auth : List ℕ) (m : Method) (b : List ℕ) (a : ℕ) (h : Client) (x p c : List ℕ) (h' : Client) (st : Step)
+    → client_reads auth m b a h x p → (h', st) ≡ client_step h (CInput (p ++ c))
+    → client_reads auth m b a h' (x ++ c) (drop st.consumed (p ++ c))
+      × (ccons_of m x + st.consumed ≡ ccons_of m (x ++ c))
+      × (client_acts (parse_response m x) ++ acts_of st.actions ≡ client_acts (parse_response m (x ++ c)))
+client-reads-input auth m b a h x p c h' st inv e =
+    let E : (h', st) ≡ client_step (client_after auth m (drop a b) x) (CInput (drop (ccons_of m x) x ++ c)) =
+        e ∙ ap₂ (λ s q. client_step s (CInput (q ++ c))) inv.0 inv.1 in
+    let g = subst (CStepP auth m (drop a b) x (parse_response m x) c (drop (ccons_of m x) x ++ c)) (sym E)
+              (client-step-agree auth m (drop a b) x c) in
+    ((g.0, ap (λ w. drop st.consumed w) (ap (λ q. q ++ c) inv.1) ∙ g.3, inv.2), g.1, g.2)
+
+-- **One acknowledgement within the request.** k more bytes, with a + k ≤ |b|: the invariant for
+-- a + k (before the response is decided the queue loses those k bytes; after it, nothing
+-- changes); nothing is delivered or consumed.
+pub client-reads-ack : (auth : List ℕ) (m : Method) (b : List ℕ) (a k : ℕ) (h : Client) (x p : List ℕ) (h' : Client) (st : Step)
+    → client_reads auth m b a h x p → a + k ≤ length b → (h', st) ≡ client_step h (CWritten k)
+    → client_reads auth m b (a + k) h' x p × (delivered st.actions ≡ []) × (st.consumed ≡ 0)
+client-reads-ack auth m b a k h x p h' st inv le e =
+    let ld : length (drop a b) ≡ length b - a = length-drop a b in
+    let ak = client-ack-after auth m (drop a b) x k (omega) in
+    let E : (h', st) ≡ client_step (client_after auth m (drop a b) x) (CWritten k) =
+        e ∙ ap (λ s. client_step s (CWritten k)) inv.0 in
+    ((ap (λ R. R.0) E ∙ ak.0 ∙ ap (λ w. client_after auth m w x) (drop-drop k a b), inv.1, le),
+     ap (λ R. delivered R.1.actions) E ∙ ak.1,
+     ap (λ R. R.1.consumed) E ∙ ak.2)
+
+-- **The paper step, mechanised (client).** Under the invariant, for every interleaving es of
+-- chunks and acknowledgements whose chunks are x and whose acknowledgements sum to a (the
+-- adapter's own calls, in particular), h and p are what the twin's `feed_mixed` from the client
+-- that queued b leaves.
+pub client-reads-feed_mixed : (auth : List ℕ) (m : Method) (b : List ℕ) (a : ℕ) (h : Client) (x p : List ℕ)
+    → client_reads auth m b a h x p
+    → (es : List Ev) → chunks es ≡ x → acked es ≡ a
+    → (h ≡ (feed_mixed (client auth (CRead m []) b) [] es).state) × (p ≡ (feed_mixed (client auth (CRead m []) b) [] es).left)
+client-reads-feed_mixed auth m b a h x p inv es ex ea =
+    let le : acked es ≤ length b = let q = inv.2 in omega in
+    let g = client-mixed auth m b es le in
+    (inv.0 ∙ ap (λ k. client_after auth m (drop k b) x) (sym ea) ∙ ap (client_after auth m (drop (acked es) b)) (sym ex) ∙ sym g.0,
+     inv.1 ∙ ap (λ w. drop (ccons_of m w) w) (sym ex) ∙ sym (g.3 ∙ ap (λ k. drop k (chunks es)) g.2))
+
+-- While the response is undecided, the request's unacknowledged rest is what is queued.
+pub client-reads-queue : (auth : List ℕ) (m : Method) (b : List ℕ) (a : ℕ) (h : Client) (x p : List ℕ)
+    → client_reads auth m b a h x p → parse_response m x ≡ RespIncomplete → h.out ≡ drop a b
+client-reads-queue auth m b a h x p inv u = ap (λ c. c.out) (inv.0 ∙ (cpre-form auth m (drop a b) x u).0)
+
+undecided-c : (m : Method) (x c : List ℕ) (o : RespOutcome) → parse_response m x ≡ o → (q : Response) (qs : List Response)
+    → outcome_deliver o ++ (q ∷ qs) ≡ outcome_deliver (parse_response m (x ++ c)) → o ≡ RespIncomplete
+undecided-c m x c RespIncomplete e q qs d = refl
+undecided-c m x c (RespComplete r n) e q qs d =
+    let s : parse_response m (x ++ c) ≡ RespComplete r n = response-stable m x c (ap resp_decided e) ∙ e in
+    let d2 : r ∷ (q ∷ qs) ≡ [ r ] = d ∙ ap outcome_deliver s in
+    let k : suc (suc (length qs)) ≡ 1 = ap length d2 in
+    absurd omega
+undecided-c m x c (RespFailed f) e q qs d =
+    let s : parse_response m (x ++ c) ≡ RespFailed f = response-stable m x c (ap resp_decided e) ∙ e in
+    let d2 : q ∷ qs ≡ [] = d ∙ ap outcome_deliver s in
+    absurd (nil-cons (sym d2))
+
+-- **A step that delivers.** Under the invariant, an Input step that delivers q delivers nothing
+-- else; the stream was undecided before it, x ++ c completes exactly q in some n bytes, which
+-- alone complete it; the client is then `Done` with nothing queued; and what it discarded is
+-- exactly the unacknowledged rest of the request, `drop a b`, which was queued until then.
+pub client-reads-deliver : (auth : List ℕ) (m : Method) (b : List ℕ) (a : ℕ) (h : Client) (x p c : List ℕ) (h' : Client) (st : Step)
+    (q : Response) (qs : List Response)
+    → client_reads auth m b a h x p → (h', st) ≡ client_step h (CInput (p ++ c)) → delivered st.actions ≡ q ∷ qs
+    → (qs ≡ []) × (parse_response m x ≡ RespIncomplete)
+      × ((n : ℕ) × (parse_response m (x ++ c) ≡ RespComplete q n) × (parse_response m (take n (x ++ c)) ≡ RespComplete q n))
+      × (h.out ≡ drop a b) × (h' ≡ client auth CDone [])
+client-reads-deliver auth m b a h x p c h' st q qs inv e d =
+    let g = client-reads-input auth m b a h x p c h' st inv e in
+    let D : outcome_deliver (parse_response m x) ++ (q ∷ qs) ≡ outcome_deliver (parse_response m (x ++ c)) =
+        ap (λ w. outcome_deliver (parse_response m x) ++ w) (sym d ∙ sym (delivered-acts_of st.actions))
+          ∙ ap (λ w. w ++ delivered (acts_of st.actions)) (sym (delivered-client_acts (parse_response m x)))
+          ∙ sym (delivered-append (client_acts (parse_response m x)) (acts_of st.actions))
+          ∙ ap delivered g.2
+          ∙ delivered-client_acts (parse_response m (x ++ c)) in
+    let u : parse_response m x ≡ RespIncomplete = undecided-c m x c (parse_response m x) refl q qs D in
+    let D1 : q ∷ qs ≡ outcome_deliver (parse_response m (x ++ c)) =
+        ap (λ o. outcome_deliver o ++ (q ∷ qs)) (sym u) ∙ D in
+    let o = only-o (parse_response m (x ++ c)) q qs (sym D1) in
+    let pc : parse_response m (x ++ c) ≡ RespComplete q o.0.0 = o.0.1 in
+    (o.1, u, (o.0.0, pc, response-complete-prefix m (x ++ c) q o.0.0 pc),
+     client-reads-queue auth m b a h x p inv u,
+     g.0.0 ∙ ap (client_state auth m (drop a b) (x ++ c)) pc)
+
+-- **Delivered after the whole request was acknowledged.** If a = |b| when a step delivers q,
+-- then every byte of the request was acknowledged (`take a b ≡ b`, which is r's serialization
+-- when b came from `client-reads-submit`) and the delivery discarded nothing; q is completed by
+-- x ++ c as `client-reads-deliver` says.
+pub client-reads-drained : (auth : List ℕ) (m : Method) (b : List ℕ) (a : ℕ) (h : Client) (x p c : List ℕ) (h' : Client) (st : Step)
+    (q : Response) (qs : List Response)
+    → client_reads auth m b a h x p → a ≡ length b → (h', st) ≡ client_step h (CInput (p ++ c)) → delivered st.actions ≡ q ∷ qs
+    → (take a b ≡ b) × (h.out ≡ []) × (qs ≡ [])
+      × ((n : ℕ) × (parse_response m (x ++ c) ≡ RespComplete q n) × (parse_response m (take n (x ++ c)) ≡ RespComplete q n))
+client-reads-drained auth m b a h x p c h' st q qs inv ab e d =
+    let k = client-reads-deliver auth m b a h x p c h' st q qs inv e d in
+    (ap (λ j. take j b) ab ∙ take-length b,
+     k.3 ∙ ap (λ j. drop j b) ab ∙ drop-length b,
+     k.0,
+     k.2)
+
+pub done-o : (auth : List ℕ) (m : Method) (b x : List ℕ) (o : RespOutcome) → parse_response m x ≡ o
+    → (client_after auth m b x).phase ≡ CDone
+    → (q : Response) × (n : ℕ) × (parse_response m x ≡ RespComplete q n)
+done-o auth m b x (RespComplete q n) e hp = (q, n, e)
+done-o auth m b x (RespFailed f) e hp =
+    absurd (false≢true (sym (ap (λ o. is_done (client_state auth m b x o).phase) e) ∙ ap is_done hp))
+done-o auth m b x RespIncomplete e hp =
+    let f = cpre-form auth m b x e in
+    absurd (false≢true (sym (ap clive (sym (ap (λ c. c.phase) f.0) ∙ hp)) ∙ f.1))
+
+-- **A done client.** Under the invariant, a client whose phase is `Done` has read a response
+-- stream that completes a response q (it delivered q, once: `client-reads-deliver`).
+pub client-reads-done : (auth : List ℕ) (m : Method) (b : List ℕ) (a : ℕ) (h : Client) (x p : List ℕ)
+    → client_reads auth m b a h x p → h.phase ≡ CDone
+    → (q : Response) × (n : ℕ) × (parse_response m x ≡ RespComplete q n)
+client-reads-done auth m b a h x p inv hp =
+    done-o auth m (drop a b) x (parse_response m x) refl (sym (ap (λ c. c.phase) inv.0) ∙ hp)

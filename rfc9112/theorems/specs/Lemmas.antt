@@ -16,3 +16,4 @@ pub mod AfterFail
 pub mod Open
 pub mod Idle
 pub mod Respond
+pub mod Loop
