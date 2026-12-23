@@ -145,3 +145,11 @@ The review led to two documentation corrections at this revision. The line numbe
 - `docs/HANDOFF.md:75` should say `t < |q| = t + k` for a new `Close`. After closure, acknowledging zero emits nothing (`ack_acts`).
 
 The documentation commit records a successful build, seven passing test files and unchanged regeneration at parent `305b8e6`. The reviewer counted 171 known-answer declarations. `docs/PROOFS.md` records five additions catching four previously missed mutations across six plants.
+
+## CR-13 acknowledgement, 23 December 2026
+
+The [I5 observation rule](https://github.com/mikekelly/rattle-http/blob/935ce40cd5472c8e1a3879c0a9a06ccf738dc525/docs/INTERFACES.md)
+uses this library's existing completion, response and acknowledgement results.
+CAT checks four local HTTPS observations. Delivery on the intended connection,
+driver transcription and both socket observations remain outside these proofs.
+No HTTP/1.1 contract or implementation changed.
