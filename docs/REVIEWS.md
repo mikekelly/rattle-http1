@@ -130,3 +130,18 @@ known answers unchanged.
 [CLAIMS.md](CLAIMS.md) and its build steps, hashes and test counts to
 [REPRODUCING.md](REPRODUCING.md), unchanged in substance. `tools/b` no longer needs rattle-http:
 it runs `bazel` directly unless `RATTLE_CPUS` is set. No build input changed.
+
+## Focused review of the roadmap changes, 23 December 2026
+
+Astra 6.3 reviewed `035478dda4948a3703af4dfe3f744a85e7e7af43`, pinned by CAT `e400506`, against its local claims and sources. Astra’s E-R2 re-review covered `3c13fa5`. CR-9 clarified trace claims and reproduction. This independent source review covers the later functional changes. It used local sources and recorded results only.
+
+The engine methods retain their `server_step` and `client_step` equations. Both new `phase` accessors return the modeled phase. `server-reads-feed` and `client-reads-feed_mixed` require the adapter to preserve unconsumed input. `server-exchange` requires a complete request and acknowledgements within the response queue. `respond_queue-is` selects the serialization or fallback 500. `request_sendable-encodes` and `response_sendable-queue` give sufficient conditions only. The request predicate excludes percent triplets.
+
+`client-new-once` allows zero deliveries. `client-i2-mixed-exact` accounts for consumption and suffix on delivery. Early delivery discards the queued remainder. `client-i2-drained` requires successful encoding, full acknowledgement while the response remains incomplete and zero further acknowledged bytes. Transport delivery remains outside these contracts.
+
+The review led to two documentation corrections at this revision. The line numbers refer to the reviewed commit.
+
+- `docs/CLAIMS.md:138` omits the additional `length date ≤ 29` premise of `server-reachable-bounded` from `server_new`. Successful `server_open` supplies both bounds.
+- `docs/HANDOFF.md:75` should say `t < |q| = t + k` for a new `Close`. After closure, acknowledging zero emits nothing (`ack_acts`).
+
+The documentation commit records a successful build, seven passing test files and unchanged regeneration at parent `305b8e6`. The reviewer counted 171 known-answer declarations. `docs/PROOFS.md` records five additions catching four previously missed mutations across six plants.

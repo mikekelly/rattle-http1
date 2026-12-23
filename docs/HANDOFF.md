@@ -72,7 +72,8 @@ unacknowledged rest (`client-reads-deliver`).
 - *Write loop (server).* From `Dispatched m`, `server-writes-respond` gives
   `server_writes auth date m r h 0` after `respond(r)`; each accepted send of k bytes with
   t + k ≤ |q| applies `server-writes-ack` (the step's actions are `ack_acts |q| t k`, so `Close`
-  exactly when t + k = |q|); keep the sent witness as `take t q` with `sent-grow`; at `Closed`
+  exactly when t < |q| = t + k). A zero acknowledgement after closure emits nothing.
+  Keep the sent witness as `take t q` with `sent-grow`. At `Closed`
   (`server-writes-closed`) t = |q| and `sent-all` gives sent ≡ q. q is `respond_queue m r date`:
   `respond_queue-is` says when it is r's serialization and when E's 500.
 - *Never the 500.* If the response the adapter builds satisfies `response_sendable r`

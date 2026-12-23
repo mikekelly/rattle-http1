@@ -135,7 +135,8 @@ RoundTrip   encode-request-roundtrip   encode_request auth r cap ≡ Ok s → pa
 Bound       server-step-bounded, client-step-bounded, *-open-reachable-bounded
                                 every state reachable by any event list from an opened engine keeps head < 8,192, body < cl ≤ 65,536,
                                 target ≤ 2,048, ≤ 32 fields each with |name| + 1 + |value| ≤ 4,096, reason ≤ 512, queue ≤ 73,728,
-                                date ≤ 29, authority ≤ 259 (from server_new/client_new: given |auth| ≤ 259)
+                                date ≤ 29, authority ≤ 259. Starting from client_new requires |auth| ≤ 259.
+                                Starting from server_new also requires |date| ≤ 29.
 Open        the trace and submit theorems from server_open / client_open
 Respond     server-respond      from Dispatched m (any queue), Respond r queues q = respond_queue m r d and emits [Write |q|]
             respond_queue-is    q ≡ cond (response_ok m r) (serialize_response m r) (error_response ServerError (is_head m) d):
