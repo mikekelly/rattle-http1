@@ -31,9 +31,8 @@ The status words are those of the [claims table](docs/CLAIMS.md#claims-table).
   hypothesis, only on Rattle's trusted base.
 - **Proved** about the twin: stability under extension, suffix preservation, the partition
   theorem for both roles, round trips of every successful encoding, and bounded retained state
-  (T-BOUND) for every state reachable from an opened engine. Carrying the partition theorem
-  from the proved per-event equations to a whole run of the executable is one argument on
-  paper ([the paper step](docs/CLAIMS.md#the-paper-step)).
+  (T-BOUND) for every state reachable from an opened engine. The [loop lemmas](docs/CLAIMS.md#the-paper-step)
+  carry the partition theorem across calls for an adapter preserving the read invariants.
 - **Proved** (errors never dispatch): no event other than an Input that completes a request
   dispatches; there is no subsequent dispatch or delivery after a `Fail` (a failed server may
   still emit `Write` and `Close` while it drains its error response); any event trace has **at
@@ -51,7 +50,11 @@ The status words are those of the [claims table](docs/CLAIMS.md#claims-table).
   not a characterisation.
 - **Proved** (for integrators): the adapter's loop invariants with one lemma per engine call,
   what a dispatch, a delivery and the engines' phase mean under them, and I-2 when the request
-  was fully acknowledged before the response was decided.
+  was fully acknowledged before the response was decided. After an input decision, the
+  unconsumed suffix is exactly the rest of the final chunk and every later byte. Under
+  the loop invariants and prefix delivery of acknowledged, successfully encoded messages,
+  [both directions of an exchange](docs/HANDOFF.md#stopping-after-one-message) agree on the
+  request and its response.
 - **Proved** by kernel evaluation: 171 known answers for the twin, written by hand from the plan
   and the RFCs. That the twin states the RFCs' subset is **Reviewed**, not proved.
 - **Tested only**, on the executable: each limit on both sides of its boundary; every split and

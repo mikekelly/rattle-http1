@@ -471,3 +471,37 @@ the planted definition (as in the note above the first twin table): `Loop.antt` 
 in Loop or Drained. No plant was made in the `Server::phase` / `Client::phase` bodies: every
 type-correct body that returns a reference to an `SPhase` (`CPhase`) inside `self` is the phase
 field itself.
+
+## Stream correspondence checks (23 December 2026)
+
+The new proofs are about the existing HTTP twin. To reproduce the negative
+checks from the repository root, run
+
+```sh
+bazel build //rfc9112/theorems:rfc9112theorems.dev
+python3 -I tools/stream_plants.py
+```
+
+The script first checks the original declarations. It then copies the trial's
+runfiles into a temporary directory, substitutes a scratch `Stream.antt` and
+checks nine altered conclusions alongside the originals. Each proof still
+uses the original supporting lemmas. Each row requires a diagnostic within
+that proof. A successful `bazel build //...` on the unmodified declarations
+provides the verdict. The script changes no twin or checkout file.
+
+| False conclusion | Proof that rejected it |
+|---|---|
+| A server's pending bytes stay p after including later y | `server-stream` |
+| A client's pending bytes reduce to y alone, losing the suffix already in x | `client-stream` |
+| Dispatch consumes an extra byte | `server-stream-dispatch` |
+| Even an early delivery discards an empty request queue | `client-stream-deliver` |
+| The unacknowledged suffix is the submitted request's serialization | `server-stream-request` |
+| Delivery includes the entire representation even on HEAD | `client-stream-response` |
+| An incomplete request stays incomplete at EOF | `server-stream-reading` |
+| The first Input after client EOF consumes a byte | `client-stream-reading` |
+| The exchange delivers r without applying the method's HEAD rule | `stream-exchange` |
+
+`tests/engine.py` adds eight checks of suffix handling, early delivery,
+refusal and EOF. Six more checks pass the driver's actual GET and HEAD request
+bytes into the server and its response bytes back into the client. The
+line-oriented driver replays the client submit for that last operation.

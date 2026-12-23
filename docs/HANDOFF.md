@@ -28,11 +28,10 @@ extended, D-H4, D-H5; I3's `error_response e head date`). E-CR4 was approved as 
 `cd78255`): PROFILE's generated maximum for the status line is now "< 48", and E's 431 keeps the
 standard reason phrase (44 bytes without CRLF).
 
-**Next smallest useful claim.** rattle-cat's HTTPS observations (its HANDOFF obligation 8),
-computed in `cat_https` from E's state with the lemmas of `Loop.antt`, `Respond.antt`,
-`Drained.antt` and `Sendable.antt` (below, "For F"). The paper step's induction is now lemmas
-(`server-reads-feed`, `client-reads-feed_mixed`); rattle-cat's `ServerRead` / `ClientRead` keep
-the invariant already.
+**Next integration step.** R-APP needs the adapter to connect its TLS actions and
+accepted sends to the HTTP streams on the same connection. The `Stream.antt` lemmas
+below supply the HTTP side. The connection loop and application association stay
+open in F.
 
 ## For integrators
 
@@ -80,6 +79,34 @@ unacknowledged rest (`client-reads-deliver`).
   (`Sendable.antt`; evaluable on the parts it builds), `response_sendable-queue` gives
   `respond_queue m r date ≡ serialize_response m r`; likewise `request_sendable-encodes` for
   the client's request (the submit never fails as Unencodable).
+
+### Stopping after one message
+
+Import `Rattle.rfc9112theorems.specs.Lemmas.Stream`. Keep the admitted bytes `x`,
+their pending suffix `p` and the concatenation `y` of ignored chunks separate.
+The stream on the client starts when it submits its request. Track any earlier
+application data separately.
+
+- With `server_reads` or `client_reads` and a live read phase, `server-stream-reading`
+  or `client-stream-reading` gives `p ≡ []` and `length x < 73728`. A further chunk of
+  at most 16,384 bytes thus fits a 98,304-byte admission buffer. EOF at this point
+  means truncation, except that an empty server closes quietly. In both cases EOF
+  ends this input stream. Keep any later bytes outside that parse.
+- At the Input that dispatches or delivers, use `server-stream-dispatch` or
+  `client-stream-deliver`. If it consumes k bytes of chunk c, the unconsumed suffix
+  of the full stream is `drop k c ++ y`. Even an early delivery has this property.
+- At a read decision, including refusal, `server-stream` or `client-stream` extends
+  the invariant to `x ++ y` with `p ++ y` unconsumed. Apply the feed lemmas above for
+  any partition. This is a comparison with feeding all bytes. The adapter can
+  retain just x and account separately for y. With n consumed, `Split` gives the
+  full length as `n + length p + length y`.
+- For `stream-exchange`, supply the two read invariants, the server's dispatched
+  phase and write invariant for that method, the client's decision and successful
+  encodings. Each direction needs a byte equality `(x ++ y) ++ missing ≡ take k wire`
+  where k is the peer's acknowledged count. The theorem forces k to cover all of
+  wire, x to equal wire and p, y and missing to be empty. It gives the submitted
+  request and the corresponding `head_view` response for every matching partition.
+  Use `server-stream-request` or `client-stream-response` for one direction alone.
 
 ## Worktrees and build outputs
 

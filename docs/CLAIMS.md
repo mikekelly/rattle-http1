@@ -15,9 +15,8 @@ rattle-cat / rattle-http programme: the HTTP engines that CAT's ACME and health 
 through, between proved processes, over TLS (D) and sockets (F). No socket, TLS, clock or entropy
 is in any crate here.
 
-**Status, 21 December 2026 (roadmap item 7: server response completion, the adapter's loop
-lemmas, I-2 drained, syntactic sendability, phase accessors; no independent review since E-R2's
-re-review and CR-9).** Every library crate passes
+**Status, 23 December 2026.** The stream lemmas below follow the focused
+review of roadmap item 7 at `035478d` ([review notes](REVIEWS.md)). Every library crate passes
 Rattle's proof check with no axioms, no `unproved` declarations, no `proved = False` and no raised
 limits, and the proved test driver `cli/http1cli` links them. This is a test subset of HTTP/1.1,
 not a general implementation: origin-form GET, HEAD and POST, Content-Length or no body, one
@@ -156,6 +155,15 @@ Loop        server_reads, client_reads, server_writes   the adapter's loop invar
             server-reads-dispatch, client-reads-deliver   a step that dispatches q / delivers q: q only, the stream undecided
                                   before and completing q after; a delivery discards exactly the unacknowledged request rest
             server-reads-dispatched, server-writes-closed, client-reads-done   what Dispatched / Closed / Done (the phase) mean
+Stream      server-stream, client-stream   after a read decision the invariant holds for x ++ y with pending p ++ y.
+                                  x includes p. y is arbitrary later input. The parser and consumption are unchanged.
+            server-stream-dispatch, client-stream-deliver   the decisive Input consumes n − |prior stream| bytes,
+                                  and only its remaining bytes precede y in the suffix
+            server-stream-reading, client-stream-reading   live readers have p = [], |x| < 73,728, and an exact EOF rule
+            server-stream-request, client-stream-response   a stopped reader on a prefix of an acknowledged successful
+                                  encoding consumed all of it. No pending, later or missing bytes remain.
+            stream-exchange     both directions with the same method. Every matching partition dispatches the submitted
+                                  request once and delivers the response's head_view once.
 Drained     client-i2-drained   a successful submit of r, then events pre acknowledging all of b with the response undecided:
                                   the acknowledged bytes are serialize_request r, nothing delivered or held, and the whole
                                   exchange delivers exactly what the stream completes for r.method (client-i2-drained-exact)
@@ -179,11 +187,13 @@ Sendable    response_sendable-parse, -ok, -fits, -queue   response_sendable r (s
 | Every event of both engines equals the twin's step (PLAN §5's tables) | **Proved** | `engine/src/lib.rt` |
 | A decided outcome never changes with more bytes; a completion takes no more bytes than are there | **Proved** | `Stability.antt` |
 | **Suffix preservation**: a complete message is exactly head then body; consumption is its length; what follows is untouched | **Proved** | `Suffix.antt`, `server-agree` (`left`) |
-| **The I3 partition theorem**, both roles, EOF compared separately | **Proved** for the twin's `feed` (the EOF step after any partition equals the one after a single Input; what that EOF step does is the twin's `eof` rule, tested against `parse_*_eof` on the executable at every position). For the executable, each event is proved equal to the twin's step; the induction of the paper step (below) is proved as lemmas (`Loop.antt`: an adapter that keeps `server_reads` / `client_reads` runs the twin's `feed_server` / `feed_mixed`); that a given adapter keeps the invariant is that adapter's contract (rattle-cat's `ServerRead` / `ClientRead` prove theirs) | `Partition.antt`, `Agree*.antt`, `Loop.antt`, `tests/framing.py` |
+| **The I3 partition theorem**, both roles, EOF compared separately | **Proved** for the twin's `feed`. The EOF step after any partition equals the one after a single Input. While reading, the proofs cover both the EOF parse and the actions, including quiet closure of an empty server. Each executable event equals the twin's step. The induction below applies to adapters that keep `server_reads` or `client_reads`, as rattle-cat's `ServerRead` and `ClientRead` do. | `Partition.antt`, `Agree*.antt`, `Loop.antt`, `Stream.antt`, `tests/framing.py` |
 | **Errors never dispatch**: no event other than an Input that completes a request dispatches; refusals queue exactly E's error response; a failed engine stays failed (a failed server only drains its queued error response, which may emit `Write` and `Close`); no subsequent dispatch or delivery after a `Fail`; at most one dispatch in any trace, of the request that the consumed bytes parse to | **Proved** | `NoDispatch.antt`, `Events.antt`, `AfterFail.antt` |
 | E's part of THEOREM.md I-2: a successful submit queues exactly `serialize_request r` of the client's one request and keeps `r.method`; on any event list from `client_new` there is **at most one** delivery, and a delivered response is the one that `parse_response r.method` reads from the bytes consumed after the submit (`client-new-once`). **Exactly one** delivery when the request encodes (`encode_request … ≡ Ok b`), the acknowledgements stay within the queue, and the Input chunks complete a response: then it is delivered once, consuming exactly that response's bytes, with acknowledgements before or interleaved (`client-i2`, `client-i2-mixed-exact`) | **Proved** (TLS AppData exactness and the health request's construction are D2's and F's) | `Association.antt`, `Mixed.antt`, `Idle.antt` |
 | **Server response completion**: `Respond r` from `Dispatched m` queues exactly `serialize_response m r` when r fits OUTPUT_MAX and passes `response_send_ok`, and E's 500 exactly otherwise; acknowledgements within the queue drop exactly what was sent; `Close` (and `Closed`, nothing queued) exactly when the acknowledgements cover the queue; composed with the read side from `server_new` | **Proved** | `Respond.antt` |
 | **The adapter's loop, packaged**: one lemma per engine call keeps the read and write invariants; under them a dispatching or delivering step, and the phases `Dispatched`, `Closed` and `Done`, mean what the stream completes; a delivery discards exactly the unacknowledged rest of the request | **Proved** (lemmas for F's adapter; F's loop is F's) | `Loop.antt` |
+| Under the read invariant, an adapter stopping at a parse decision (including refusal) leaves exactly the pending suffix of the admitted chunk followed by every later byte. A live reader has no pending bytes and fewer than 73,728 admitted bytes. EOF consumes zero and leaves later input untouched. | **Proved** | `Stream.antt`, `Split`, `server-stream`, `client-stream`, `*-reading`, `*-dispatch` and `*-deliver` |
+| For successful request and response encodings, given both read invariants at server dispatch and client decision, the server write invariant for the dispatched method and prefix delivery of acknowledged bytes in both directions, both encodings were fully acknowledged and consumed. All matching feeds dispatch the submitted request and deliver its response once, with the HEAD rule. | **Proved** as an implication on HTTP streams | `Stream.antt`, `Whole`, `server-stream-request`, `client-stream-response`, `stream-exchange` |
 | **I-2, drained**: when the whole request was acknowledged before the response was decided, the acknowledged bytes are exactly `serialize_request r`, nothing is discarded, and the delivery is the one the stream completes | **Proved** | `Drained.antt`, `Loop.antt` (`client-reads-drained`) |
 | `Server::phase`, `Client::phase` are the state's phase | **Proved** (read-only projections; the driver calls both) | `engine/src/lib.rt` |
 | Bounded retained state (T-BOUND) for every state reachable by any event list from an opened engine: head, body, target, fields (name, colon and value ≤ 4,096 each), reason, queue, date and authority | **Proved** | `Bound.antt` |
@@ -205,7 +215,12 @@ twin and its 166 known answers, every one of the 37 twin plants is refused by a 
 Roadmap item 7 (21 Dec 2026) planted 6 twin bugs against its new theorems: each is refused by a
 new theorem (`Respond.antt`, `Sendable.antt`) or the earlier ones it builds on, and by the
 implementation proof; 4 of them (in responding, acknowledging and delivering) escaped every
-known answer, and the 5 known answers added for them refuse them (PROOFS.md, last section).
+known answer, and the 5 known answers added for them refuse them (PROOFS.md, roadmap item 7).
+
+On 23 December, `tools/stream_plants.py` checked nine false conclusions in
+disposable copies of the nine public stream theorems. AnTT rejected every
+altered declaration. [PROOFS.md](PROOFS.md#stream-correspondence-checks-23-december-2026)
+lists the changes and their diagnostics by proof.
 
 ### The paper step
 
@@ -249,6 +264,10 @@ adapter that keeps `server_reads` / `client_reads` needs no paper step.
   (`server-dispatches`); for the client, a successful encoding, acknowledgements within the
   queue, and Input chunks that complete a response (`client-i2`, `client-i2-mixed-exact`). In
   an arbitrary list, EOF, misuse or a failed encoding can come first.
-- **Socket delivery and the adapter.** I3's adapter, TLS and sockets are F's and D's
-  (THEOREM.md A-TRANS); the paper step above.
+- **Socket delivery and the adapter.** The prefix equations in `stream-exchange` are premises for
+  the two HTTP streams. Establishing them on one actual connection, preserving the invariants
+  in the connection loop and linking the chosen response to the application are outside E.
+  The client stream starts at submit. Any earlier bytes must be accounted for separately.
+  The exchange theorem excludes the server's fallback 500. The stream split alone holds
+  for arbitrary later bytes, including another message, with no prefix premise.
 - **The driver's own text handling**, which has no contract.
