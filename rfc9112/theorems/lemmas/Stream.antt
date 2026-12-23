@@ -1,0 +1,413 @@
+-- An adapter can stop admitting chunks as soon as the engine decides.
+-- x is the admitted stream, p its unconsumed suffix, y the later bytes.
+-- The client stream starts at submit. Bytes received before that belong
+-- in a separate prefix, outside the stream offered to the client.
+
+from RattleGenerated.Prelude use
+    List, None, Ok, Option, Some, [], drop, false, inl, inr, leb, length, take, true, ℕ, ◌++◌, ◌+◌, ◌∷◌, ◌<◌, ◌≤◌, ◌≡◌
+from native.Bool use leb-eq-false_iff, leb-eq-true_iff
+from native.List use
+    drop-append_of_le, drop-length, length-append, length-eq-zero_iff, length-take_of_le,
+    take-append-drop, take-append_of_le, take-length, take_left
+from std.Bool use false≢true
+from std.List use append_assoc
+from std.Path use ap, refl, subst, sym, ◌∙◌
+from Rattle.rfc9112.specs.Bytes use BODY_MAX, HEAD_MAX, OUTPUT_MAX, head_end, slice
+from Rattle.rfc9112.specs.Message use
+    FieldsTooLarge, HeadFailed, HeadOk, HeadRefused, Method, ReqComplete, ReqHead, ReqIncomplete, ReqOutcome,
+    ReqTruncated, Refused, Request, RespComplete, RespFailed, RespHead, RespHeadOk, RespIncomplete, RespOutcome,
+    Response, TooLarge, Truncated, decide_request, decide_response, eof_request, eof_response, finish_request,
+    finish_response, head_prefix, parse_request, parse_request_eof, parse_response, parse_response_eof,
+    request, request_head, response, response_head
+from Rattle.rfc9112.specs.Encode use
+    encode_request, encode_response, head_view, serialize_request, serialize_response
+from Rattle.rfc9112.specs.Engine use
+    Broken, CBody, CClosed, CDone, CEof, CFailed, CIdle, CInput, CPhase, CRead, CSubmit, Client, Close, Fail,
+    SClosed, SDispatched, SEof, SFailed, SInput, SRead, SResponding, Server, Step, client, client_new, client_step,
+    feed_server, server, server_new, server_step, step
+from Rattle.rfc9112theorems.specs.Lemmas.Defs use concat, decided, resp_decided
+from Rattle.rfc9112theorems.specs.Lemmas.Stability use
+    cond-cases, head_end-bounds, request-complete-le, request-stable, response-complete-le, response-stable
+from Rattle.rfc9112theorems.specs.Lemmas.Agree use
+    body_state, cons_of, parse-not-trunc, pending_state, refused-facts, server_consumed, server_state, tag
+from Rattle.rfc9112theorems.specs.Lemmas.AgreeClient use
+    cbody_state, ccons_of, client_consumed, client_state, cpending_state, failed-facts, rtag
+from Rattle.rfc9112theorems.specs.Lemmas.NoDispatch use delivered, dispatched, outcome_deliver, server-dispatch-once
+from Rattle.rfc9112theorems.specs.Lemmas.Events use
+    cdone, client-done-absorbs, clive, cpre-form, live, pre-live, server-quiet-input
+from Rattle.rfc9112theorems.specs.Lemmas.Loop use
+    client-reads-deliver, client-reads-input, client_reads, dispatched_method, server-reads-dispatch, server-reads-input,
+    server_reads, server_writes
+from Rattle.rfc9112theorems.specs.Lemmas.Mixed use Ev, acked, chunks, client-i2-mixed, feed_mixed
+from Rattle.rfc9112theorems.specs.Lemmas.RoundTrip use encode-request-roundtrip, encode-response-roundtrip
+from Rattle.rfc9112theorems.specs.Lemmas.Association use cond-true, encode-request-ok
+from Rattle.rfc9112theorems.specs.Lemmas.Respond use respond-ok, respond_queue, sent-all
+from Rattle.rfc9112theorems.specs.Lemmas.Bound use
+    accepted-facts, req_head_ok, request_head-ok, resp-accepted-facts, resp_head_ok, response_head-ok
+
+-- x includes p. Adding p to |x| would count those bytes twice.
+abbrev pub Split : List ℕ → List ℕ → List ℕ → ℕ → Type 0
+Split x p y n =
+    (n ≤ length x) × (p ≡ drop n x)
+      × (take n (x ++ y) ≡ take n x)
+      × (drop n (x ++ y) ≡ p ++ y)
+      × (x ++ y ≡ take n x ++ (p ++ y))
+      × (length (x ++ y) ≡ n + length p + length y)
+
+split : (x p y : List ℕ) (n : ℕ) → n ≤ length x → p ≡ drop n x → Split x p y n
+split x p y n le rest =
+    let e : drop n (x ++ y) ≡ p ++ y = drop-append_of_le n x y le ∙ ap (λ s. s ++ y) (sym rest) in
+    let t : take n (x ++ y) ≡ take n x = take-append_of_le n x y le in
+    let all : x ++ y ≡ take n x ++ (p ++ y) =
+        sym (take-append-drop n (x ++ y)) ∙ ap (λ s. s ++ drop n (x ++ y)) t ∙ ap (λ s. take n x ++ s) e in
+    (le, rest, t, e, all,
+     ap length all ∙ length-append (take n x) (p ++ y)
+       ∙ omega only (length-take_of_le n x le, length-append p y))
+
+-- Include refusals. A failed parse consumes through the head or HEAD_MAX,
+-- whereas a successful one consumes the entire framed message.
+server-stop : (auth date : List ℕ) (h : Server) (x p : List ℕ) (o : ReqOutcome)
+    → server_reads auth date h x p → live h.phase ≡ false → parse_request auth x ≡ o
+    → (decided o ≡ true) × (server_consumed x o ≤ length x)
+server-stop auth date h x p (ReqComplete q n) inv quiet e = (refl, request-complete-le auth x q n e)
+server-stop auth date h x p (Refused c hp) inv quiet e = (refl, (refused-facts auth x c hp e).0)
+server-stop auth date h x p ReqTruncated inv quiet e = absurd (parse-not-trunc auth x e)
+server-stop auth date h x p ReqIncomplete inv quiet e =
+    absurd (false≢true (sym quiet ∙ ap (λ s. live s.phase) inv.0 ∙ pre-live auth date x e))
+
+client-quiet : (phase : CPhase) → cdone phase ≡ true → clive phase ≡ false
+client-quiet CIdle d = refl
+client-quiet (CRead _ _) d = absurd (false≢true d)
+client-quiet (CBody _ _ _ _ _ _) d = absurd (false≢true d)
+client-quiet (CFailed _) d = refl
+client-quiet CDone d = refl
+client-quiet CClosed d = refl
+
+client-stop : (auth : List ℕ) (m : Method) (b : List ℕ) (a : ℕ) (h : Client) (x p : List ℕ) (o : RespOutcome)
+    → client_reads auth m b a h x p → cdone h.phase ≡ true → parse_response m x ≡ o
+    → (resp_decided o ≡ true) × (client_consumed x o ≤ length x)
+client-stop auth m b a h x p (RespComplete q n) inv done e = (refl, response-complete-le m x q n e)
+client-stop auth m b a h x p (RespFailed f) inv done e = (refl, (failed-facts m x f e).0)
+client-stop auth m b a h x p RespIncomplete inv done e =
+    let pre = cpre-form auth m (drop a b) x e in
+    absurd (false≢true (sym (client-quiet h.phase done) ∙ ap (λ c. clive c.phase) (inv.0 ∙ pre.0) ∙ pre.1))
+
+-- A single hypothetical Input of all ignored chunks consumes zero and
+-- emits no action. The resulting invariant applies to every partition of
+-- the full stream by Loop.server-reads-feed and client-reads-feed_mixed.
+pub server-stream : (auth date : List ℕ) (h : Server) (x p y : List ℕ)
+    → server_reads auth date h x p → live h.phase ≡ false
+    → server_reads auth date h (x ++ y) (p ++ y)
+      × Split x p y (cons_of auth x)
+      × (parse_request auth (x ++ y) ≡ parse_request auth x)
+      × (cons_of auth (x ++ y) ≡ cons_of auth x)
+server-stream auth date h x p y inv quiet =
+    let stop = server-stop auth date h x p (parse_request auth x) inv quiet refl in
+    let g = server-reads-input auth date h x p y h (step 0 []) inv (sym (server-quiet-input h (p ++ y) quiet)) in
+    (g.0, split x p y (cons_of auth x) stop.1 inv.1, request-stable auth x y stop.0,
+     sym g.1 ∙ omega)
+
+pub client-stream : (auth : List ℕ) (m : Method) (b : List ℕ) (a : ℕ) (h : Client) (x p y : List ℕ)
+    → client_reads auth m b a h x p → cdone h.phase ≡ true
+    → client_reads auth m b a h (x ++ y) (p ++ y)
+      × Split x p y (ccons_of m x)
+      × (parse_response m (x ++ y) ≡ parse_response m x)
+      × (ccons_of m (x ++ y) ≡ ccons_of m x)
+client-stream auth m b a h x p y inv done =
+    let stop = client-stop auth m b a h x p (parse_response m x) inv done refl in
+    let g = client-reads-input auth m b a h x p y h (step 0 []) inv (sym (client-done-absorbs h (CInput (p ++ y)) done)) in
+    (g.0, split x p y (ccons_of m x) stop.1 inv.1, response-stable m x y stop.0,
+     sym g.1 ∙ omega)
+
+-- The Input that ends reading. No byte was pending before this step.
+-- Split the last admitted chunk at exactly st.consumed. Report the parse
+-- of its consumed prefix and the parse even with all later bytes included.
+pub server-stream-dispatch : (auth date : List ℕ) (h : Server) (x p c y : List ℕ)
+    (h' : Server) (st : Step) (q : Request) (qs : List Request)
+    → server_reads auth date h x p → (h', st) ≡ server_step h (SInput (p ++ c))
+    → dispatched st.actions ≡ q ∷ qs
+    → (p ≡ []) × (qs ≡ []) × (h'.phase ≡ SDispatched q.method)
+      × ((n : ℕ) × (n ≡ length x + st.consumed)
+          × Split (x ++ c) (drop st.consumed c) y n
+          × (parse_request auth (take n (x ++ c)) ≡ ReqComplete q n)
+          × (parse_request auth ((x ++ c) ++ y) ≡ ReqComplete q n))
+server-stream-dispatch auth date h x p c y h' st q qs inv e d =
+    let k = server-reads-dispatch auth date h x p c h' st q qs inv e d in
+    let g = server-reads-input auth date h x p c h' st inv e in
+    let n = k.2.0 in
+    let pre : cons_of auth x ≡ length x = ap (server_consumed x) k.1 in
+    let post : cons_of auth (x ++ c) ≡ n = ap (server_consumed (x ++ c)) k.2.1 in
+    let empty : p ≡ [] = inv.1 ∙ ap (λ i. drop i x) pre ∙ drop-length x in
+    let rest : drop st.consumed c ≡ drop n (x ++ c) =
+        ap (λ w. drop st.consumed (w ++ c)) (sym empty) ∙ g.0.1 ∙ ap (λ i. drop i (x ++ c)) post in
+    (empty, k.0, ap (λ s. s.phase) k.3,
+     (n, sym post ∙ sym g.1 ∙ ap (λ i. i + st.consumed) pre,
+      split (x ++ c) (drop st.consumed c) y n (request-complete-le auth (x ++ c) q n k.2.1) rest,
+      k.2.2, request-stable auth (x ++ c) y (ap decided k.2.1) ∙ k.2.1))
+
+-- This also covers early delivery. The queue h.out, discarded at this step,
+-- is empty exactly when the client had already acknowledged the whole request.
+pub client-stream-deliver : (auth : List ℕ) (m : Method) (b : List ℕ) (a : ℕ) (h : Client)
+    (x p c y : List ℕ) (h' : Client) (st : Step) (q : Response) (qs : List Response)
+    → client_reads auth m b a h x p → (h', st) ≡ client_step h (CInput (p ++ c))
+    → delivered st.actions ≡ q ∷ qs
+    → (p ≡ []) × (qs ≡ []) × (h'.phase ≡ CDone) × (h.out ≡ drop a b)
+      × ((n : ℕ) × (n ≡ length x + st.consumed)
+          × Split (x ++ c) (drop st.consumed c) y n
+          × (parse_response m (take n (x ++ c)) ≡ RespComplete q n)
+          × (parse_response m ((x ++ c) ++ y) ≡ RespComplete q n))
+client-stream-deliver auth m b a h x p c y h' st q qs inv e d =
+    let k = client-reads-deliver auth m b a h x p c h' st q qs inv e d in
+    let g = client-reads-input auth m b a h x p c h' st inv e in
+    let n = k.2.0 in
+    let pre : ccons_of m x ≡ length x = ap (client_consumed x) k.1 in
+    let post : ccons_of m (x ++ c) ≡ n = ap (client_consumed (x ++ c)) k.2.1 in
+    let empty : p ≡ [] = inv.1 ∙ ap (λ i. drop i x) pre ∙ drop-length x in
+    let rest : drop st.consumed c ≡ drop n (x ++ c) =
+        ap (λ w. drop st.consumed (w ++ c)) (sym empty) ∙ g.0.1 ∙ ap (λ i. drop i (x ++ c)) post in
+    (empty, k.0, ap (λ s. s.phase) k.4, k.3,
+     (n, sym post ∙ sym g.1 ∙ ap (λ i. i + st.consumed) pre,
+      split (x ++ c) (drop st.consumed c) y n (response-complete-le m (x ++ c) q n k.2.1) rest,
+      k.2.2, response-stable m (x ++ c) y (ap resp_decided k.2.1) ∙ k.2.1))
+
+-- A connection may deliver only a prefix of what the peer acknowledged.
+-- Suppose the latter was itself a prefix of an encoding that must parse
+-- to completion at its very end. Once the receiver decides, both prefixes
+-- are the whole encoding. No delivery or transport property is assumed
+-- by the preceding results.
+abbrev pub Whole : List ℕ → List ℕ → List ℕ → List ℕ → List ℕ → ℕ → Type 0
+Whole x p y missing wire k =
+    (x ≡ wire) × (p ≡ []) × (y ≡ []) × (missing ≡ [])
+      × (k ≡ length wire) × (take k wire ≡ wire)
+
+expand : (x y missing wire : List ℕ) (k : ℕ) → (x ++ y) ++ missing ≡ take k wire
+    → x ++ (y ++ (missing ++ drop k wire)) ≡ wire
+expand x y missing wire k link =
+    sym (append_assoc x y (missing ++ drop k wire))
+      ∙ sym (append_assoc (x ++ y) missing (drop k wire))
+      ∙ ap (λ s. s ++ drop k wire) link ∙ take-append-drop k wire
+
+whole : (x p y missing wire : List ℕ) (k : ℕ)
+    → k ≤ length wire → (x ++ y) ++ missing ≡ take k wire
+    → length wire ≤ length x → p ≡ drop (length wire) x
+    → Whole x p y missing wire k
+whole x p y missing wire k le link bound rest =
+    let l : length x + length y + length missing ≡ k =
+        sym (ap (λ i. i + length missing) (length-append x y)) ∙ sym (length-append (x ++ y) missing)
+          ∙ ap length link ∙ length-take_of_le k wire le in
+    let eq : length x ≡ length wire = omega in
+    let full : k ≡ length wire = omega in
+    let xb : x ≡ wire =
+        sym (take_left x (y ++ (missing ++ drop k wire)))
+          ∙ ap (take (length x)) (expand x y missing wire k link)
+          ∙ ap (λ i. take i wire) eq ∙ take-length wire in
+    (xb, rest ∙ ap (λ i. drop i x) (sym eq) ∙ drop-length x,
+     (length-eq-zero_iff y).0 omega, (length-eq-zero_iff missing).0 omega,
+     full, sent-all wire k full)
+
+-- The request the server dispatched is exactly the one the peer encoded.
+-- A stopped reader suffices. In particular refusal is impossible in this case.
+pub server-stream-request : (auth date : List ℕ) (h : Server) (x p y missing : List ℕ)
+    (q : Request) (b : List ℕ) (a : ℕ)
+    → server_reads auth date h x p → live h.phase ≡ false
+    → encode_request auth q OUTPUT_MAX ≡ Ok b → a ≤ length b
+    → (x ++ y) ++ missing ≡ take a b
+    → Whole x p y missing b a
+      × (take a b ≡ serialize_request q)
+      × (parse_request auth x ≡ ReqComplete q (length b))
+      × (h ≡ server auth date (SDispatched q.method) [])
+server-stream-request auth date h x p y missing q b a inv quiet enc le link =
+    let g = server-stream auth date h x p (y ++ (missing ++ drop a b)) inv quiet in
+    let e : parse_request auth x ≡ ReqComplete q (length b) =
+        sym g.2 ∙ ap (parse_request auth) (expand x y missing b a link) ∙ encode-request-roundtrip auth q OUTPUT_MAX b enc in
+    let rest : p ≡ drop (length b) x = inv.1 ∙ ap (λ o. drop (server_consumed x o) x) e in
+    let w = whole x p y missing b a le link (request-complete-le auth x q (length b) e) rest in
+    (w, w.5 ∙ (encode-request-ok auth q OUTPUT_MAX b enc).0, e, inv.0 ∙ ap (server_state auth date x) e)
+
+-- For the reverse direction use the server's actual queue and write
+-- invariant. The encoding premise excludes the fallback 500. The client
+-- sees head_view, so a response to HEAD never includes the representation.
+-- Delivery can be early. No conclusion here requires a drained request.
+pub client-stream-response : (auth date : List ℕ) (m : Method) (b : List ℕ) (a : ℕ)
+    (h : Client) (x p y missing : List ℕ) (r : Response) (z : List ℕ) (s : Server) (t : ℕ)
+    → client_reads auth m b a h x p → cdone h.phase ≡ true
+    → server_writes auth date m r s t → encode_response m r OUTPUT_MAX ≡ Ok z
+    → (x ++ y) ++ missing ≡ take t (respond_queue m r date)
+    → Whole x p y missing (respond_queue m r date) t
+      × (take t (respond_queue m r date) ≡ serialize_response m r)
+      × (parse_response m x ≡ RespComplete (head_view m r) (length z))
+      × (h ≡ client auth CDone [])
+      × (s ≡ server auth date SClosed [])
+client-stream-response auth date m b a h x p y missing r z s t inv done writes enc link =
+    let wire = respond_queue m r date in
+    let ok = respond-ok m r date z enc in
+    let g = client-stream auth m b a h x p (y ++ (missing ++ drop t wire)) inv done in
+    let e : parse_response m x ≡ RespComplete (head_view m r) (length z) =
+        sym g.2 ∙ ap (parse_response m) (expand x y missing wire t link ∙ ok.0) ∙ encode-response-roundtrip m r OUTPUT_MAX z enc in
+    let n : length wire ≡ length z = ap length ok.0 in
+    let le : length wire ≤ length x = omega only (n, response-complete-le m x (head_view m r) (length z) e) in
+    let rest : p ≡ drop (length wire) x =
+        inv.1 ∙ ap (λ o. drop (client_consumed x o) x) e ∙ ap (λ i. drop i x) (sym n) in
+    let w = whole x p y missing wire t writes.1 link le rest in
+    let full : leb (length wire) t ≡ true = (leb-eq-true_iff (length wire) t).1 (omega only (w.4)) in
+    (w, w.5 ∙ ok.0 ∙ ok.1, e, inv.0 ∙ ap (client_state auth m (drop a b) x) e,
+     writes.0 ∙ cond-true (leb (length wire) t) (server auth date SClosed []) (server auth date SResponding (drop t wire)) full)
+
+-- While reading, no bytes are pending and the admitted stream itself is
+-- strictly shorter than HEAD_MAX + BODY_MAX. Thus a caller can reserve
+-- room for one more chunk without retaining later, ignored chunks.
+-- EOF ends this input stream. Bytes *after* EOF must stay separate:
+-- an incomplete parse without EOF is not stable under extension.
+
+abbrev pub server_end : List ℕ → List ℕ → List ℕ → Server × Step
+server_end auth date [] = (server auth date SClosed [], step 0 [ Close ])
+server_end auth date (_ ∷ _) =
+    (server auth date (SFailed (Broken Truncated)) [], step 0 [ Fail (Broken Truncated), Close ])
+
+end-read : (auth date x : List ℕ) → server_step (server auth date (SRead x) []) SEof ≡ server_end auth date x
+end-read auth date [] = refl
+end-read auth date (_ ∷ _) = refl
+
+end-body : (auth date x : List ℕ) → 4 ≤ length x →
+    (server auth date (SFailed (Broken Truncated)) [], step 0 [ Fail (Broken Truncated), Close ]) ≡ server_end auth date x
+end-body auth date [] le = absurd omega
+end-body auth date (_ ∷ _) le = refl
+
+end-quiet : (auth date x : List ℕ) → live (server_end auth date x).0.phase ≡ false
+end-quiet auth date [] = refl
+end-quiet auth date (_ ∷ _) = refl
+
+server-body : (auth date x : List ℕ) (e : ℕ) (hd : ReqHead)
+    → head_end x ≡ Some e → req_head_ok hd → finish_request x e hd ≡ ReqIncomplete
+    → (length x < HEAD_MAX + BODY_MAX) × (server_step (body_state auth date x e hd) SEof ≡ server_end auth date x)
+server-body auth date x e (HeadRefused c) he ok h = let k : 2 ≡ 0 = ap tag h in absurd omega
+server-body auth date x e (HeadOk m t fs cl) he ok h =
+    let bounds = head_end-bounds x e he in
+    let size = (accepted-facts m t fs cl ok).0 in
+    elim (cond-cases (leb (e + cl) (length x)) (ReqComplete (request m t fs (slice x e (e + cl))) (e + cl))
+            ReqIncomplete ReqIncomplete h) [
+      inl k ↦ let q : 1 ≡ 0 = ap tag k.1 in absurd omega
+    | inr k ↦
+        let short = (leb-eq-false_iff (e + cl) (length x)).0 k.0 in
+        (omega only (short, bounds.2, size), end-body auth date x (omega only (bounds.0, bounds.1))) ]
+
+server-pending : (auth date x : List ℕ) (o : Option ℕ)
+    → head_end x ≡ o → decide_request auth x o ≡ ReqIncomplete
+    → (length x < HEAD_MAX + BODY_MAX) × (server_step (pending_state auth date x o) SEof ≡ server_end auth date x)
+server-pending auth date x None he h =
+    elim (cond-cases (leb HEAD_MAX (length x)) (Refused FieldsTooLarge (head_prefix (take HEAD_MAX x)))
+            ReqIncomplete ReqIncomplete h) [
+      inl k ↦ let q : 2 ≡ 0 = ap tag k.1 in absurd omega
+    | inr k ↦ (omega only ((leb-eq-false_iff HEAD_MAX (length x)).0 k.0), end-read auth date x) ]
+server-pending auth date x (Some e) he h =
+    server-body auth date x e (request_head auth (take e x) e) he (request_head-ok auth (take e x) e) h
+
+server-awaits : (auth date x : List ℕ) (o : ReqOutcome) → parse_request auth x ≡ o
+    → live (server_state auth date x o).phase ≡ true → o ≡ ReqIncomplete
+server-awaits auth date x ReqIncomplete e l = refl
+server-awaits auth date x ReqTruncated e l = absurd (parse-not-trunc auth x e)
+server-awaits auth date x (ReqComplete q n) e l = absurd (false≢true l)
+server-awaits auth date x (Refused c hp) e l = absurd (false≢true l)
+
+-- EOF on an empty server closes quietly. On every other incomplete
+-- request it reports truncation. The parser classifies both as truncated.
+pub server-stream-reading : (auth date : List ℕ) (h : Server) (x p : List ℕ)
+    → server_reads auth date h x p → live h.phase ≡ true
+    → (parse_request auth x ≡ ReqIncomplete) × (p ≡ []) × (length x < HEAD_MAX + BODY_MAX)
+      × (parse_request_eof auth x ≡ ReqTruncated)
+      × (server_step h SEof ≡ server_end auth date x)
+      × ((y : List ℕ) → server_step (server_step h SEof).0 (SInput y) ≡ ((server_step h SEof).0, step 0 []))
+server-stream-reading auth date h x p inv l =
+    let u : parse_request auth x ≡ ReqIncomplete =
+        server-awaits auth date x (parse_request auth x) refl (sym (ap (λ s. live s.phase) inv.0) ∙ l) in
+    let k = server-pending auth date x (head_end x) refl u in
+    let e : server_step h SEof ≡ server_end auth date x =
+        ap (λ s. server_step s SEof) (inv.0 ∙ ap (server_state auth date x) u) ∙ k.1 in
+    (u, inv.1 ∙ ap (λ o. drop (server_consumed x o) x) u ∙ drop-length x, k.0, ap eof_request u, e,
+     λ y. server-quiet-input (server_step h SEof).0 y (ap (λ r. live r.0.phase) e ∙ end-quiet auth date x))
+
+abbrev pub client_end : List ℕ → Client × Step
+client_end auth =
+    (client auth (CFailed (Broken Truncated)) [], step 0 [ Fail (Broken Truncated), Close ])
+
+client-body : (auth : List ℕ) (m : Method) (b x : List ℕ) (e : ℕ) (hd : RespHead)
+    → head_end x ≡ Some e → resp_head_ok hd → finish_response x e hd ≡ RespIncomplete
+    → (length x < HEAD_MAX + BODY_MAX) × (client_step (cbody_state auth m b x e hd) CEof ≡ client_end auth)
+client-body auth m b x e (HeadFailed f) he ok h = let k : 2 ≡ 0 = ap rtag h in absurd omega
+client-body auth m b x e (RespHeadOk st reason fs cl) he ok h =
+    let size = (resp-accepted-facts st reason fs cl ok).0 in
+    elim (cond-cases (leb (e + cl) (length x)) (RespComplete (response st reason fs (slice x e (e + cl))) (e + cl))
+            RespIncomplete RespIncomplete h) [
+      inl k ↦ let q : 1 ≡ 0 = ap rtag k.1 in absurd omega
+    | inr k ↦
+        let short = (leb-eq-false_iff (e + cl) (length x)).0 k.0 in
+        (omega only (short, (head_end-bounds x e he).2, size), refl) ]
+
+client-pending : (auth : List ℕ) (m : Method) (b x : List ℕ) (o : Option ℕ)
+    → head_end x ≡ o → decide_response m x o ≡ RespIncomplete
+    → (length x < HEAD_MAX + BODY_MAX) × (client_step (cpending_state auth m b x o) CEof ≡ client_end auth)
+client-pending auth m b x None he h =
+    elim (cond-cases (leb HEAD_MAX (length x)) (RespFailed TooLarge) RespIncomplete RespIncomplete h) [
+      inl k ↦ let q : 2 ≡ 0 = ap rtag k.1 in absurd omega
+    | inr k ↦ (omega only ((leb-eq-false_iff HEAD_MAX (length x)).0 k.0), refl) ]
+client-pending auth m b x (Some e) he h =
+    client-body auth m b x e (response_head m (take e x) e) he (response_head-ok m (take e x) e) h
+
+client-awaits : (auth : List ℕ) (m : Method) (b x : List ℕ) (o : RespOutcome)
+    → clive (client_state auth m b x o).phase ≡ true → o ≡ RespIncomplete
+client-awaits auth m b x RespIncomplete l = refl
+client-awaits auth m b x (RespComplete q n) l = absurd (false≢true l)
+client-awaits auth m b x (RespFailed f) l = absurd (false≢true l)
+
+pub client-stream-reading : (auth : List ℕ) (m : Method) (b : List ℕ) (a : ℕ) (h : Client) (x p : List ℕ)
+    → client_reads auth m b a h x p → clive h.phase ≡ true
+    → (parse_response m x ≡ RespIncomplete) × (p ≡ []) × (length x < HEAD_MAX + BODY_MAX)
+      × (parse_response_eof m x ≡ RespFailed Truncated)
+      × (client_step h CEof ≡ client_end auth)
+      × ((y : List ℕ) → client_step (client_step h CEof).0 (CInput y) ≡ ((client_step h CEof).0, step 0 []))
+client-stream-reading auth m b a h x p inv l =
+    let u : parse_response m x ≡ RespIncomplete =
+        client-awaits auth m (drop a b) x (parse_response m x) (sym (ap (λ c. clive c.phase) inv.0) ∙ l) in
+    let k = client-pending auth m (drop a b) x (head_end x) refl u in
+    let e : client_step h CEof ≡ client_end auth =
+        ap (λ c. client_step c CEof) (inv.0 ∙ ap (client_state auth m (drop a b) x) u) ∙ k.1 in
+    (u, inv.1 ∙ ap (λ o. drop (client_consumed x o) x) u ∙ drop-length x, k.0, ap eof_response u, e,
+     λ y. client-done-absorbs (client_step h CEof).0 (CInput y) (ap (λ r. cdone r.0.phase) e))
+
+-- Both directions on one exchange. sr is the server at dispatch, sw
+-- the writer for its method. The client has submitted q. The two link
+-- equations describe prefix delivery of the acknowledged bytes, each
+-- allowing a missing suffix. Under these premises *both* streams are
+-- complete. In every partition the peer gets exactly the submitted q,
+-- and the client gets precisely r's response for that method.
+pub stream-exchange : (auth date : List ℕ) (q : Request) (b : List ℕ) (a : ℕ)
+    (sr : Server) (sx sp sy sm : List ℕ) (m : Method)
+    (r : Response) (z : List ℕ) (sw : Server) (t : ℕ)
+    (h : Client) (cx cp cy cm : List ℕ)
+    → encode_request auth q OUTPUT_MAX ≡ Ok b
+    → server_reads auth date sr sx sp → sr.phase ≡ SDispatched m
+    → encode_response m r OUTPUT_MAX ≡ Ok z → server_writes auth date m r sw t
+    → client_reads auth q.method b a h cx cp → cdone h.phase ≡ true
+    → (sx ++ sy) ++ sm ≡ take a b
+    → (cx ++ cy) ++ cm ≡ take t (respond_queue m r date)
+    → (q.method ≡ m)
+      × Whole sx sp sy sm b a × Whole cx cp cy cm (respond_queue m r date) t
+      × (take a b ≡ serialize_request q)
+      × (take t (respond_queue m r date) ≡ serialize_response q.method r)
+      × (sw ≡ server auth date SClosed []) × (h ≡ client auth CDone [])
+      × ((cs : List (List ℕ)) → concat cs ≡ sx →
+          dispatched (feed_server (server_new auth date) [] cs).actions ≡ [ q ])
+      × ((es : List Ev) → chunks es ≡ cx → acked es ≡ a →
+          delivered ((client_step (client_new auth) (CSubmit q)).1.actions
+            ++ (feed_mixed (client_step (client_new auth) (CSubmit q)).0 [] es).actions) ≡ [ head_view q.method r ])
+stream-exchange auth date q b a sr sx sp sy sm m r z sw t h cx cp cy cm enc reads phase ok writes inv done req resp =
+    let s = server-stream-request auth date sr sx sp sy sm q b a reads (ap live phase) enc inv.2 req in
+    let eq : q.method ≡ m = ap (dispatched_method m) (sym (ap (λ v. v.phase) s.3) ∙ phase) in
+    let c = client-stream-response auth date m b a h cx cp cy cm r z sw t
+              (subst (λ j. client_reads auth j b a h cx cp) eq inv) done writes ok resp in
+    let e : parse_response q.method cx ≡ RespComplete (head_view q.method r) (length z) =
+        subst (λ j. parse_response j cx ≡ RespComplete (head_view j r) (length z)) (sym eq) c.2 in
+    (eq, s.0, c.0, s.1, c.1 ∙ ap (λ j. serialize_response j r) (sym eq), c.4, c.3,
+     λ cs same. server-dispatch-once auth date cs q (length b) (ap (parse_request auth) same ∙ s.2),
+     λ es same count. client-i2-mixed auth q b es enc (omega only (count, inv.2))
+       ∙ ap outcome_deliver (ap (parse_response q.method) same ∙ e))

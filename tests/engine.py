@@ -11,7 +11,7 @@ import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from driver import AUTH, DATE, Tally, answers, fx, hx, request, response, trimmed  # noqa: E402
+from driver import AUTH, DATE, Tally, answers, fx, hx, request, response, trimmed, unhx  # noqa: E402
 from framing import error_response  # noqa: E402
 
 
@@ -135,9 +135,66 @@ def main():
         ("client phase: failed", f"{C} {SUB} eof phase", f"0;write.{len(Q)} 0;fail.broken-truncated;close failed"),
         ("client phase: closed", f"{C} eof phase", "0;close closed"),
     ]
+    # A full feed is the comparison run for an adapter that stops on the
+    # decisive Input. Keep a piece of a second message in that chunk, then
+    # offer the rest in separate chunks, with an empty chunk and EOF too.
+    # "left" includes both parts, in order, even while the server writes.
+    cases += [
+        ("server dispatch keeps the split second request through response completion",
+         f"{S} in={hx(G + HG[:5])} left in=- in={hx(HG[5:9])} eof {R} w=5 in={hx(HG[9:])} w={N - 5} left phase",
+         f"{disp} {hx(HG[:5])} 0 0 0 0;write.{N} 0;write.{N - 5} 0 0;close {hx(HG)} closed"),
+        ("server refusal keeps the split second request while draining its error",
+         f"{S} in={hx(BAD + G[:2])} left in={hx(G[2:])} eof w={len(E400)} left phase",
+         f"{len(BAD)};fail.refusal-400;write.{len(E400)} {hx(G[:2])} 0 0 0;close {hx(G)} failed"),
+        ("server EOF decides before later input",
+         f"{S} in={hx(G[:-1])} eof in={hx(G[-1:] + HG)} left phase",
+         f"{len(G) - 1};need 0;fail.broken-truncated;close 0 {hx(G[-1:] + HG)} failed"),
+        ("client delivery keeps the split second response after a drained request",
+         f"{C} {SUB} w={len(Q)} in={hx(OK + RB[:3])} left in=- in={hx(RB[3:])} eof left phase",
+         f"0;write.{len(Q)} 0 {deliver} {hx(RB[:3])} 0 0 0 {hx(RB)} done"),
+        ("client early delivery discards only the request queue",
+         f"{C} {SUB} w=5 in={hx(OK + RB[:3])} out in={hx(RB[3:])} left phase",
+         f"0;write.{len(Q)} 0;write.{len(Q) - 5} {deliver} - 0 {hx(RB)} done"),
+        ("client HEAD keeps the representation followed by later responses",
+         f"{C} {SUBH} w={len(QH)} in={hx(OK)} in={hx(RB)} left phase",
+         f"0;write.{len(QH)} 0 {len(OK) - 5};deliver.200.4f4b.{fx([(b'Content-Length', b'5')])}.-;close "
+         f"0 {hx(b'hello' + RB)} done"),
+        ("client failure keeps both parts of the unconsumed suffix",
+         f"{C} {SUB} in={hx(response(b'100', b'Continue') + OK[:4])} left in={hx(OK[4:])} left phase",
+         f"0;write.{len(Q)} {len(response(b'100', b'Continue'))};fail.broken-unsupported;close "
+         f"{hx(OK[:4])} 0 {hx(OK)} failed"),
+        ("client EOF decides before later input",
+         f"{C} {SUB} in={hx(OK[:-1])} eof in={hx(OK[-1:] + RB)} left phase",
+         f"0;write.{len(Q)} {len(OK) - 1};need 0;fail.broken-truncated;close 0 {hx(OK[-1:] + RB)} failed"),
+    ]
     got = answers([line for _, line, _ in cases])
     for (label, line, want), g in zip(cases, got):
         t.check(label, want, g, line[:200])
+    # Exercise both directions of stream-exchange. Pass the actual bytes
+    # from each engine's output to the other, checking them independently.
+    # The driver starts a fresh engine per line, so replay the client submit.
+    for method, expected_request, dispatch, expected_reply, body in [
+        ("GET", G, disp, RB, b"ok"),
+        ("HEAD", HG, hdisp, RB[:-2], b""),
+    ]:
+        sub = f"submit={method}/{hx(b'/health')}/{fx(trimmed([(b'Connection', b'close')]))}/-"
+        n, m = len(expected_request), len(expected_reply)
+        start = f"{C} {sub}"
+        sent = answers([f"{start} out"])[0]
+        if not t.check(f"{method} submitted bytes", f"0;write.{n} {hx(expected_request)}", sent):
+            continue
+        req = unhx(sent.split()[1])
+        line = f"{S} in={hx(req[:-1])} in={hx(req[-1:])} left {R} out w=5 out w={m - 5} phase"
+        server = answers([line])[0]
+        want = (f"{n - 1};need 1;{dispatch.split(';', 1)[1]} - 0;write.{m} {hx(expected_reply)} "
+                f"0;write.{m - 5} {hx(expected_reply[5:])} 0;close closed")
+        if not t.check(f"{method} dispatch and complete response", want, server):
+            continue
+        reply = unhx(server.split()[4])[:5] + unhx(server.split()[6])
+        line = f"{start} w=5 in={hx(reply[:5])} w={n - 5} in={hx(reply[5:])} left phase"
+        want = (f"0;write.{n} 0;write.{n - 5} 5;need 0 "
+                f"{m - 5};deliver.200.4f4b.{fx(rf)}.{hx(body)};close - done")
+        t.check(f"{method} associated delivery", want, answers([line])[0])
     t.done()
 
 

@@ -19,3 +19,4 @@ pub mod Respond
 pub mod Loop
 pub mod Drained
 pub mod Sendable
+pub mod Stream
